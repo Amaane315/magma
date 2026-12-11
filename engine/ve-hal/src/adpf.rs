@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::sync::Mutex;
 
 type GetManagerFn = unsafe extern "C" fn() -> *mut c_void;
 type CreateSessionFn = unsafe extern "C" fn(*mut c_void, *const i32, usize, i64) -> *mut c_void;
@@ -19,9 +20,11 @@ pub struct AdpfSession {
     session: *mut c_void,
     report_fn: ReportWorkFn,
     close_fn: CloseSessionFn,
+    call_lock: Mutex<()>,
 }
 
 unsafe impl Send for AdpfSession {}
+unsafe impl Sync for AdpfSession {}
 
 impl AdpfSession {
     pub fn start(tids: &[i32], target_work_ns: i64) -> Option<Self> {
@@ -61,6 +64,7 @@ impl AdpfSession {
                 session,
                 report_fn,
                 close_fn,
+                call_lock: Mutex::new(()),
             })
         }
     }
@@ -68,8 +72,10 @@ impl AdpfSession {
     #[inline]
     pub fn report_work_ns(&self, actual_ns: i64) {
         if actual_ns > 0 {
-            unsafe {
-                let _ = (self.report_fn)(self.session, actual_ns);
+            if let Ok(_g) = self.call_lock.lock() {
+                unsafe {
+                    let _ = (self.report_fn)(self.session, actual_ns);
+                }
             }
         }
     }

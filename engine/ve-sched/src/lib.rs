@@ -44,6 +44,7 @@ struct PoolShared {
 
 pub struct PersistentWorkerPool {
     shared: Arc<PoolShared>,
+    dispatch_lock: Mutex<()>,
     core_ids: Vec<usize>,
     fastest_core_id: usize,
     _adpf: Option<AdpfSession>,
@@ -161,6 +162,7 @@ impl PersistentWorkerPool {
 
         Self {
             shared,
+            dispatch_lock: Mutex::new(()),
             core_ids,
             fastest_core_id: topo.fastest_core_id,
             _adpf: adpf,
@@ -169,6 +171,7 @@ impl PersistentWorkerPool {
     }
 
     pub fn run_work_stealing_stress(&self) -> SchedBenchReport {
+        let _serial = self.dispatch_lock.lock().unwrap();
         let total_tiles: u64 = 256;
         let iters_per_tile: u64 = 16_000;
         let total_iters: u64 = total_tiles * iters_per_tile; // 4,096,000 NEON FMA iterations
