@@ -24,7 +24,7 @@ pub struct SchedBenchReport {
 }
 
 struct JobControl {
-    gen: u64,
+    epoch: u64,
     shutdown: bool,
     total_tiles: u64,
     iters_per_tile: u64,
@@ -63,7 +63,7 @@ impl PersistentWorkerPool {
 
         let shared = Arc::new(PoolShared {
             job_mu: Mutex::new(JobControl {
-                gen: 0,
+                epoch: 0,
                 shutdown: false,
                 total_tiles: 0,
                 iters_per_tile: 0,
@@ -101,17 +101,17 @@ impl PersistentWorkerPool {
                     }
                 }
 
-                let mut local_gen = 0u64;
+                let mut local_epoch = 0u64;
                 loop {
                     let (total_tiles, iters_per_tile) = {
                         let mut g = sh.job_mu.lock().unwrap();
-                        while g.gen == local_gen && !g.shutdown {
+                        while g.epoch == local_epoch && !g.shutdown {
                             g = sh.job_cv.wait(g).unwrap();
                         }
                         if g.shutdown {
                             break;
                         }
-                        local_gen = g.gen;
+                        local_epoch = g.epoch;
                         (g.total_tiles, g.iters_per_tile)
                     };
 
@@ -233,7 +233,7 @@ impl PersistentWorkerPool {
             let mut g = self.shared.job_mu.lock().unwrap();
             g.total_tiles = total_tiles;
             g.iters_per_tile = iters_per_tile;
-            g.gen = g.gen.wrapping_add(1);
+            g.epoch = g.epoch.wrapping_add(1);
             self.shared.job_cv.notify_all();
         }
         let mut dg = self.shared.done_mu.lock().unwrap();
