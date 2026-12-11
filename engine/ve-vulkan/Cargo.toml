@@ -1,0 +1,8 @@
+[package]
+name = "ve-vulkan"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ash.workspace = true
+ve-hal = { path = "../ve-hal" }

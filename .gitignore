@@ -1,0 +1,16 @@
+# Signing keys (NEVER commit)
+*.jks
+*.keystore
+*.p12
+*.pem
+
+# Rust & Gradle build artifacts
+/engine/target/
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/app/src/main/jniLibs/
+/android/local.properties
+*.apk
+*.aab
+*.tmp

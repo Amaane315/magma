@@ -1,0 +1,193 @@
+name: Build Tensomic Magma APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+concurrency:
+  group: magma-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Persistent Signing Secrets
+        env:
+          MAGMA_KEYSTORE_BASE64: ${{ secrets.MAGMA_KEYSTORE_BASE64 }}
+          MAGMA_KEYSTORE_PASSWORD: ${{ secrets.MAGMA_KEYSTORE_PASSWORD }}
+          MAGMA_KEY_ALIAS: ${{ secrets.MAGMA_KEY_ALIAS }}
+          MAGMA_KEY_PASSWORD: ${{ secrets.MAGMA_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in MAGMA_KEYSTORE_BASE64 MAGMA_KEYSTORE_PASSWORD MAGMA_KEY_ALIAS MAGMA_KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then
+              echo "FATAL: Missing GitHub Secret $var"
+              exit 1
+            fi
+          done
+          echo "Persistent signing secrets verified."
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Ensure Required Host Tools (Check-Before-Install)
+        run: |
+          set -euo pipefail
+          REQUIRED_PKGS=(binutils file glslang-tools)
+          MISSING_PKGS=()
+          for pkg in "${REQUIRED_PKGS[@]}"; do
+            if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+              MISSING_PKGS+=("$pkg")
+            fi
+          done
+          if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+            echo "Installing missing host packages: ${MISSING_PKGS[*]}"
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 -o Acquire::Retries=3
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 -o Acquire::Retries=3 \
+              "${MISSING_PKGS[@]}"
+          else
+            echo "All required host packages already installed."
+          fi
+
+          for bin in readelf file glslangValidator; do
+            command -v "$bin" >/dev/null || { echo "FATAL: Missing host tool $bin"; exit 1; }
+          done
+          echo "Host tools verified."
+
+      - name: Ensure Rust Stable Toolchain & Android ARM64 Target
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain list | grep -q "^stable" || rustup toolchain install stable --profile minimal
+          rustup default stable
+          INSTALLED_TARGETS=$(rustup target list --installed)
+          if ! echo "$INSTALLED_TARGETS" | grep -qx "aarch64-linux-android"; then
+            rustup target add aarch64-linux-android
+          fi
+          rustc --version && cargo --version
+
+      - name: Cache Rust Workspace (Smart Incremental + Auto-Prune)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine -> target
+          cache-on-failure: true
+
+      - name: Compile Magma Native Engine (Android arm64-v8a, API 29+)
+        working-directory: engine
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}}"
+          if [ -z "$NDK_DIR" ] \vert{}\vert{} [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          test -d "$NDK_DIR" || { echo "FATAL: Android NDK not found"; exit 1; }
+          echo "Using Android NDK: $NDK_DIR"
+
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          LINKER="$TOOLCHAIN/aarch64-linux-android29-clang"
+          AR_BIN="$TOOLCHAIN/llvm-ar"
+          test -x "$LINKER" || { echo "FATAL: Missing NDK linker $LINKER"; exit 1; }
+          test -x "$AR_BIN" || { echo "FATAL: Missing NDK ar $AR_BIN"; exit 1; }
+
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER"
+          export CC_aarch64_linux_android="$LINKER"
+          export AR_aarch64_linux_android="$AR_BIN"
+
+          cargo build --package ve-android --target aarch64-linux-android --release
+
+          JNI="../android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JNI"
+          cp target/aarch64-linux-android/release/libmagma_engine.so "$JNI/libmagma_engine.so"
+
+      - name: Strict Zero-C-Bloat ELF & JNI Symbol Gate
+        run: |
+          set -euo pipefail
+          SO="android/app/src/main/jniLibs/arm64-v8a/libmagma_engine.so"
+          test -f "$SO" \vert{}\vert{} { echo "FATAL: Missing $SO"; exit 1; }
+          file "$SO" | grep -q "ARM aarch64" || { echo "FATAL: $SO is not ARM64 ELF"; exit 1; }
+
+          echo "=== NEEDED Libraries ==="
+          readelf -d "$SO" | grep NEEDED || true
+          for lib in $(readelf -d "$SO" | awk -F'[][]' '/NEEDED/{print $2}'); do
+            case "$lib" in
+              libc.so|libm.so|libdl.so|liblog.so|libandroid.so|libvulkan.so|libmediandk.so|libaaudio.so) ;;
+              *) echo "FATAL: Forbidden non-OS dependency: $lib"; exit 1 ;;
+            esac
+          done
+
+          for sym in \
+            Java_com_amaane_magma_MainActivity_nativeProbeHardware \
+            Java_com_amaane_magma_MainActivity_nativeStartVulkan \
+            Java_com_amaane_magma_MainActivity_nativeStopVulkan \
+            Java_com_amaane_magma_MainActivity_nativeGetTelemetry; do
+            readelf -W --dyn-syms "$SO" \vert{} grep -q " ${sym}\$" || readelf -W --dyn-syms "$SO" \vert{} grep -q " ${sym}@" \
+              || { echo "FATAL: Missing exported JNI symbol $sym"; exit 1; }
+          done
+
+          ls -lh "$SO"
+          echo "All ELF, NEEDED, and JNI symbol gates PASSED!"
+
+      - name: Setup Gradle 8.7 (Built-in Caching)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Decode Persistent Signing Keystore
+        env:
+          MAGMA_KEYSTORE_BASE64: ${{ secrets.MAGMA_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$MAGMA_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > /tmp/magma-release.jks
+          chmod 600 /tmp/magma-release.jks
+          test -s /tmp/magma-release.jks || { echo "FATAL: Decoded keystore is empty"; exit 1; }
+
+      - name: Build Signed Release APK
+        working-directory: android
+        env:
+          MAGMA_KEYSTORE_PATH: /tmp/magma-release.jks
+          MAGMA_KEYSTORE_PASSWORD: ${{ secrets.MAGMA_KEYSTORE_PASSWORD }}
+          MAGMA_KEY_ALIAS: ${{ secrets.MAGMA_KEY_ALIAS }}
+          MAGMA_KEY_PASSWORD: ${{ secrets.MAGMA_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          gradle assembleRelease --build-cache --no-daemon
+
+      - name: Verify APK Signature (Persistent Key Check)
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK" \vert{}\vert{} { echo "FATAL: Missing $APK"; exit 1; }
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          test -x "$APKSIGNER" || { echo "FATAL: apksigner not found"; exit 1; }
+          "$APKSIGNER" verify --print-certs "$APK"
+          OUT="android/app/build/outputs/apk/release/Tensomic-Magma-M0-b${GITHUB_RUN_NUMBER}.apk"
+          cp "$APK" "$OUT"
+          ls -lh "$OUT"
+
+      - name: Cleanup Keystore (Always)
+        if: always()
+        run: rm -f /tmp/magma-release.jks
+
+      - name: Publish Signed Release APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: m0-b${{ github.run_number }}
+          name: Tensomic Magma M0 #${{ github.run_number }}
+          files: android/app/build/outputs/apk/release/Tensomic-Magma-M0-b${{ github.run_number }}.apk
