@@ -33,6 +33,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     public static native void nativeStopVulkan();
     public static native String nativeGetFpsHud();
     public static native String nativeGetKernelConsole(int minLevel);
+    public static native long nativeGetKernelSeq();
     public static native void nativeRunStressTest();
     public static native void nativeClearConsole();
 
@@ -40,7 +41,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private TextView consoleView;
     private ScrollView consoleScroll;
     private boolean consoleOpen = true;
-    private int filterLevel = 0; // 0=ALL, 1=WARN+, 2=ERR+
+    private int filterLevel = 0;
+    private long lastRenderedSeq = -1L;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable ticker = new Runnable() {
@@ -48,10 +50,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         public void run() {
             fpsView.setText(nativeGetFpsHud());
             if (consoleOpen) {
-                consoleView.setText(nativeGetKernelConsole(filterLevel));
-                consoleScroll.post(() -> consoleScroll.fullScroll(View.FOCUS_DOWN));
+                long seq = nativeGetKernelSeq();
+                if (seq != lastRenderedSeq) {
+                    lastRenderedSeq = seq;
+                    consoleView.setText(nativeGetKernelConsole(filterLevel));
+                    consoleScroll.post(() -> consoleScroll.fullScroll(View.FOCUS_DOWN));
+                }
             }
-            handler.postDelayed(this, 250);
+            handler.postDelayed(this, 500);
         }
     };
 
@@ -95,7 +101,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         overlay.setOrientation(LinearLayout.VERTICAL);
         overlay.setPadding(16, 12, 16, 12);
 
-        // Top Row: Real-Time FPS Monitor + Kernel Controls
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.TOP);
@@ -116,11 +121,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         btnBar.addView(makeBtn("KLOG", v -> {
             consoleOpen = !consoleOpen;
             consoleScroll.setVisibility(consoleOpen ? View.VISIBLE : View.GONE);
+            if (consoleOpen) {
+                lastRenderedSeq = -1L;
+            }
         }));
         final Button filterBtn = makeBtn("ALL", null);
         filterBtn.setOnClickListener(v -> {
             filterLevel = (filterLevel + 1) % 3;
             filterBtn.setText(filterLevel == 0 ? "ALL" : (filterLevel == 1 ? "WARN+" : "ERR+"));
+            lastRenderedSeq = -1L;
         });
         btnBar.addView(filterBtn);
         btnBar.addView(makeBtn("STRESS", v -> nativeRunStressTest()));
@@ -132,12 +141,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 Toast.makeText(this, "Copied KLog", Toast.LENGTH_SHORT).show();
             }
         }));
-        btnBar.addView(makeBtn("CLR", v -> nativeClearConsole()));
+        btnBar.addView(makeBtn("CLR", v -> {
+            nativeClearConsole();
+            lastRenderedSeq = -1L;
+        }));
         topBar.addView(btnBar);
 
         overlay.addView(topBar);
 
-        // Bottom: True Kernel-Style Live Console
         consoleView = new TextView(this);
         consoleView.setTextColor(Color.parseColor("#F4DFD0"));
         consoleView.setTypeface(Typeface.MONOSPACE);

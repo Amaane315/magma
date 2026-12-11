@@ -59,6 +59,7 @@ struct KRing {
 }
 
 static BOOT_TICKS: AtomicU64 = AtomicU64::new(0);
+static LIVE_SEQ: AtomicU64 = AtomicU64::new(0);
 static RING: std::sync::OnceLock<Mutex<KRing>> = std::sync::OnceLock::new();
 
 fn ring() -> &'static Mutex<KRing> {
@@ -83,6 +84,10 @@ pub fn uptime_us() -> u64 {
     let boot = BOOT_TICKS.load(Ordering::Relaxed);
     let now = read_ticks();
     ticks_to_ns(now.saturating_sub(boot)) / 1_000
+}
+
+pub fn live_seq() -> u64 {
+    LIVE_SEQ.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -113,6 +118,7 @@ pub fn log(level: KLevel, subsys: &str, msg: &str) {
     if let Ok(mut g) = ring().lock() {
         let seq = g.write_seq;
         g.write_seq = seq.wrapping_add(1);
+        LIVE_SEQ.store(g.write_seq, Ordering::Relaxed);
         match level {
             KLevel::Warn => g.warn_count += 1,
             KLevel::Err | KLevel::Crit => g.err_count += 1,
@@ -134,6 +140,7 @@ pub fn log(level: KLevel, subsys: &str, msg: &str) {
 pub fn clear() {
     if let Ok(mut g) = ring().lock() {
         g.clear_floor_seq = g.write_seq;
+        LIVE_SEQ.fetch_add(1, Ordering::Relaxed);
     }
 }
 

@@ -1,3 +1,4 @@
+pub mod adpf;
 pub mod android_api;
 pub mod cpu;
 pub mod timer;
@@ -5,7 +6,7 @@ pub mod timer;
 pub fn format_cpu_report(topo: &cpu::CpuTopology, api: &android_api::AndroidApiCaps) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "=== TENSOMIC MAGMA M1 | API {} | ADPF:{} THRM:{} VPU:{} AAUDIO:{} ===\n",
+        "=== TENSOMIC MAGMA | API {} | ADPF:{} THRM:{} VPU:{} AAUDIO:{} ===\n",
         api.sdk_int, api.has_adpf, api.has_thermal, api.has_mediandk, api.has_aaudio
     ));
     out.push_str(&format!(

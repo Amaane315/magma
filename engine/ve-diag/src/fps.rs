@@ -1,7 +1,29 @@
 use crate::klog::{self, KLevel};
-use std::sync::Mutex;
+use std::fs;
+use std::sync::{Mutex, OnceLock};
+use ve_hal::adpf::ThermalMonitor;
 
 const WINDOW: usize = 120;
+
+static THERMAL: OnceLock<Option<ThermalMonitor>> = OnceLock::new();
+
+fn thermal_label() -> &'static str {
+    THERMAL
+        .get_or_init(ThermalMonitor::open)
+        .as_ref()
+        .map(|t| t.status_label())
+        .unwrap_or("N/A")
+}
+
+fn read_process_rss_mb() -> f64 {
+    let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    if let Ok(s) = fs::read_to_string("/proc/self/statm") {
+        if let Some(rss_pages) = s.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()) {
+            return (rss_pages * page_sz) as f64 / (1024.0 * 1024.0);
+        }
+    }
+    0.0
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct FrameSample {
@@ -16,6 +38,7 @@ pub struct FrameSample {
 pub struct FpsSnapshot {
     pub total_frames: u64,
     pub pinned_core: usize,
+    pub adpf_active: bool,
     pub target_hz: f64,
     pub fps_avg: f64,
     pub fps_1pct_low: f64,
@@ -39,6 +62,7 @@ struct FpsState {
     filled: usize,
     total_frames: u64,
     pinned_core: usize,
+    adpf_active: bool,
     target_ns: u64,
     spikes: u64,
     drops: u64,
@@ -65,7 +89,8 @@ impl FpsMonitor {
                 filled: 0,
                 total_frames: 0,
                 pinned_core: 0,
-                target_ns: 16_666_667, // default 60Hz, auto-calibrated
+                adpf_active: false,
+                target_ns: 16_666_667,
                 spikes: 0,
                 drops: 0,
                 flickers: 0,
@@ -74,9 +99,10 @@ impl FpsMonitor {
         }
     }
 
-    pub fn set_pinned_core(&self, core_id: usize) {
+    pub fn set_render_context(&self, core_id: usize, adpf_active: bool) {
         if let Ok(mut g) = self.inner.lock() {
             g.pinned_core = core_id;
+            g.adpf_active = adpf_active;
         }
     }
 
@@ -105,17 +131,16 @@ impl FpsMonitor {
             }
             g.total_frames += 1;
 
-            // Auto-detect display refresh target (60/90/120Hz) after initial warmup
             if g.total_frames == 60 {
                 let mut sorted: Vec<u64> = g.samples[..g.filled].iter().map(|x| x.total_ns).collect();
                 sorted.sort_unstable();
                 let med = sorted[sorted.len() / 2];
                 g.target_ns = if med < 9_800_000 {
-                    8_333_333 // 120Hz
+                    8_333_333
                 } else if med < 13_000_000 {
-                    11_111_111 // 90Hz
+                    11_111_111
                 } else {
-                    16_666_667 // 60Hz
+                    16_666_667
                 };
                 let hz = 1_000_000_000.0 / g.target_ns as f64;
                 klog::log(
@@ -125,9 +150,9 @@ impl FpsMonitor {
                 );
             }
 
-            if g.total_frames > 15 {
-                let spike_thresh = (g.target_ns * 135) / 100; // +35%
-                let drop_thresh = (g.target_ns * 180) / 100;  // +80% (missed VSync)
+            if g.total_frames > 20 {
+                let spike_thresh = (g.target_ns * 135) / 100;
+                let drop_thresh = (g.target_ns * 180) / 100;
                 if s.total_ns >= drop_thresh {
                     g.drops += 1;
                     g.spikes += 1;
@@ -177,6 +202,7 @@ impl FpsMonitor {
         if let Ok(g) = self.inner.lock() {
             out.total_frames = g.total_frames;
             out.pinned_core = g.pinned_core;
+            out.adpf_active = g.adpf_active;
             out.target_hz = 1_000_000_000.0 / g.target_ns.max(1) as f64;
             out.spikes = g.spikes;
             out.drops = g.drops;
@@ -209,7 +235,6 @@ impl FpsMonitor {
             let p99_ns = totals[(n * 99 / 100).min(n - 1)] as f64;
             let max_ns = *totals.last().unwrap_or(&1) as f64;
 
-            // Mean absolute deviation from avg = jitter
             let mut jitter_sum = 0.0f64;
             for &v in &totals {
                 jitter_sum += (v as f64 - avg_ns).abs();
@@ -226,13 +251,27 @@ impl FpsMonitor {
             out.gpu_hw_us = (sum_gpu as f64 / n as f64) / 1e3;
             out.pres_us = (sum_pres as f64 / n as f64) / 1e3;
 
-            // Encode last 32 frames into 0..7 bar levels relative to target_ns
             let base = g.target_ns.max(1) as f64;
             for k in 0..32 {
                 if k < n {
                     let pos = (g.cursor + WINDOW - 1 - (31 - k).min(n - 1)) % WINDOW;
                     let ratio = g.samples[pos].total_ns as f64 / base;
-                    let lvl = ((ratio * 4.0).round() as i32).clamp(0, 7) as u8;
+                    // 0..3 = under/at target, 4..5 = mild jitter, 6..7 = spike/drop
+                    let lvl = if ratio <= 0.85 {
+                        0
+                    } else if ratio <= 1.03 {
+                        2
+                    } else if ratio <= 1.15 {
+                        3
+                    } else if ratio <= 1.30 {
+                        4
+                    } else if ratio <= 1.50 {
+                        5
+                    } else if ratio <= 1.80 {
+                        6
+                    } else {
+                        7
+                    };
                     out.last_bar[k] = lvl;
                 }
             }
@@ -242,27 +281,34 @@ impl FpsMonitor {
 
     pub fn format_hud(&self) -> String {
         let s = self.snapshot();
-        const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-        let mut graph = String::with_capacity(64);
+        // Pure ASCII levels guaranteed visible on every Android 9-17+ monospace font
+        const BARS: [char; 8] = ['_', '.', '-', '=', '+', '*', '#', '!'];
+        let mut graph = String::with_capacity(32);
         for b in s.last_bar {
             graph.push(BARS[(b as usize).min(7)]);
         }
         let (total_logs, warns, errs) = klog::counts();
+        let rss_mb = read_process_rss_mb();
+        let therm = thermal_label();
+        let adpf_tag = if s.adpf_active { "ON" } else { "OFF" };
         format!(
-            "FPS: {:>5.1} (1%Low:{:>5.1}) | Target:{:.0}Hz | Core:C{} | F#{}\n\
-             FRAME: Avg {:>5.2}ms | P99 {:>5.2}ms | Max {:>5.2}ms | Jit ±{:.2}ms\n\
+            "FPS:{:>5.1} (1%Low:{:>5.1}) | {:.0}Hz C{} ADPF:{} | RSS:{:.1}MB THRM:{}\n\
+             FRAME: Avg {:>5.2}ms | P99 {:>5.2}ms | Max {:>5.2}ms | Jit ±{:.2}ms | F#{}\n\
              STAGE: CPU {:>4.0}us | GPU-HW {:>4.0}us | ACQ {:>5.2}ms | PRES {:>4.0}us\n\
              ALERT: Spikes:{} Drops:{} Flicker:{} | KLOG:{} (W:{} E:{})\n\
-             GRAPH: [{}]",
+             GRAPH: [{}] (-=OK +=Jit #=Spike !=Drop)",
             s.fps_avg,
             s.fps_1pct_low,
             s.target_hz,
             s.pinned_core,
-            s.total_frames,
+            adpf_tag,
+            rss_mb,
+            therm,
             s.avg_ms,
             s.p99_ms,
             s.max_ms,
             s.jitter_ms,
+            s.total_frames,
             s.cpu_rec_us,
             s.gpu_hw_us,
             s.acq_wait_ms,

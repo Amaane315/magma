@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use ve_diag::{FpsMonitor, KLevel, klog};
 use ve_hal::cpu::CpuTopology;
+use ve_sched::PersistentWorkerPool;
 
 #[link(name = "android")]
 unsafe extern "C" {
@@ -22,6 +23,7 @@ struct EngineRuntime {
 }
 
 static TOPO: OnceLock<CpuTopology> = OnceLock::new();
+static WORKER_POOL: OnceLock<Arc<PersistentWorkerPool>> = OnceLock::new();
 static FPS_MON: OnceLock<Arc<FpsMonitor>> = OnceLock::new();
 static RUNTIME: OnceLock<Mutex<Option<EngineRuntime>>> = OnceLock::new();
 
@@ -56,7 +58,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
             let cache_path = cache_dir.try_to_string(env)?;
             let prev_crash = ve_diag::crash::install_blackbox(&cache_path);
 
-            klog::log(KLevel::Info, "BOOT", "Tensomic Magma M1.5 Engine Booting...");
+            klog::log(KLevel::Info, "BOOT", "Tensomic Magma M1.6 Engine Booting...");
             let api = ve_hal::android_api::probe_android_api();
             klog::log(
                 KLevel::Info,
@@ -67,7 +69,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
                 ),
             );
 
-            let cpu = ve_hal::cpu::probe_cpu_topology();
+            let cpu = TOPO.get_or_init(ve_hal::cpu::probe_cpu_topology).clone();
             for c in &cpu.cores {
                 klog::log(
                     KLevel::Info,
@@ -83,7 +85,6 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
                     ),
                 );
             }
-            let _ = TOPO.set(cpu.clone());
 
             let mem = ve_mem::run_m1_mem_benchmark(&cache_path);
             let mem_lvl = if mem.tlsf_leaked_bytes == 0 && mem.cold_tmp_status.starts_with("OK") {
@@ -105,14 +106,16 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
                 ),
             );
 
-            let sched = ve_sched::run_all_core_weighted_stress(&cpu);
+            let pool = WORKER_POOL.get_or_init(|| Arc::new(PersistentWorkerPool::spawn(&cpu)));
+            let sched = pool.run_work_stealing_stress();
             let skew_ms = sched.skew_ns as f64 / 1e6;
-            let sched_lvl = if skew_ms > 2.0 { KLevel::Warn } else { KLevel::Info };
+            let sched_lvl = if skew_ms > 1.0 { KLevel::Warn } else { KLevel::Info };
             klog::log(
                 sched_lvl,
                 "SCHED",
                 &format!(
-                    "1xBig={:.2}ms All{}={:.2}ms Speedup={:.2}x Skew={:.2}ms",
+                    "PersistentPool(ADPF={}) 1xBig={:.2}ms All{}={:.2}ms Speedup={:.2}x Skew={:.2}ms",
+                    sched.adpf_workers,
                     sched.single_big_ns as f64 / 1e6,
                     sched.per_core.len(),
                     sched.all_core_wall_ns as f64 / 1e6,
@@ -243,20 +246,33 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeGetKernelConsole
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeGetKernelSeq<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> i64 {
+    klog::live_seq() as i64
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeRunStressTest<'local>(
     _unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) {
-    if let Some(topo) = TOPO.get().cloned() {
+    if let Some(pool) = WORKER_POOL.get().cloned() {
         std::thread::spawn(move || {
-            klog::log(KLevel::Info, "STRESS", "Running live All-Core Weighted NEON stress...");
-            let r = ve_sched::run_all_core_weighted_stress(&topo);
+            klog::log(KLevel::Info, "STRESS", "Dispatching 256-tile Work-Stealing NEON stress...");
+            let r = pool.run_work_stealing_stress();
             let mut per = String::new();
             for c in &r.per_core {
-                per.push_str(&format!("C{}:{:.2} ", c.core_id, c.elapsed_ns as f64 / 1e6));
+                per.push_str(&format!(
+                    "C{}:{}t/{:.2}ms ",
+                    c.core_id,
+                    c.tiles_done,
+                    c.elapsed_ns as f64 / 1e6
+                ));
             }
             let skew = r.skew_ns as f64 / 1e6;
-            let lvl = if skew > 2.0 { KLevel::Warn } else { KLevel::Info };
+            let lvl = if skew > 1.0 { KLevel::Warn } else { KLevel::Info };
             klog::log(
                 lvl,
                 "STRESS",
