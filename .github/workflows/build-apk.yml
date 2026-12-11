@@ -63,7 +63,10 @@ jobs:
           fi
 
           for bin in readelf file glslangValidator; do
-            command -v "$bin" >/dev/null || { echo "FATAL: Missing host tool $bin"; exit 1; }
+            if ! command -v "$bin" >/dev/null; then
+              echo "FATAL: Missing host tool $bin"
+              exit 1
+            fi
           done
           echo "Host tools verified."
 
@@ -75,7 +78,9 @@ jobs:
             curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          rustup toolchain list | grep -q "^stable" || rustup toolchain install stable --profile minimal
+          if ! rustup toolchain list | grep -q "^stable"; then
+            rustup toolchain install stable --profile minimal
+          fi
           rustup default stable
           INSTALLED_TARGETS=$(rustup target list --installed)
           if ! echo "$INSTALLED_TARGETS" | grep -qx "aarch64-linux-android"; then
@@ -94,17 +99,22 @@ jobs:
         run: |
           set -euo pipefail
           NDK_DIR="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}}"
-          if [ -z "$NDK_DIR" ] \vert{}\vert{} [ ! -d "$NDK_DIR" ]; then
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
             NDK_DIR=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
           fi
-          test -d "$NDK_DIR" || { echo "FATAL: Android NDK not found"; exit 1; }
+          if [ ! -d "$NDK_DIR" ]; then
+            echo "FATAL: Android NDK not found"
+            exit 1
+          fi
           echo "Using Android NDK: $NDK_DIR"
 
           TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
           LINKER="$TOOLCHAIN/aarch64-linux-android29-clang"
           AR_BIN="$TOOLCHAIN/llvm-ar"
-          test -x "$LINKER" || { echo "FATAL: Missing NDK linker $LINKER"; exit 1; }
-          test -x "$AR_BIN" || { echo "FATAL: Missing NDK ar $AR_BIN"; exit 1; }
+          if [ ! -x "$LINKER" ] || [ ! -x "$AR_BIN" ]; then
+            echo "FATAL: Missing NDK clang/ar in $TOOLCHAIN"
+            exit 1
+          fi
 
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER"
           export CC_aarch64_linux_android="$LINKER"
@@ -120,15 +130,24 @@ jobs:
         run: |
           set -euo pipefail
           SO="android/app/src/main/jniLibs/arm64-v8a/libmagma_engine.so"
-          test -f "$SO" \vert{}\vert{} { echo "FATAL: Missing $SO"; exit 1; }
-          file "$SO" | grep -q "ARM aarch64" || { echo "FATAL: $SO is not ARM64 ELF"; exit 1; }
+          if [ ! -f "$SO" ]; then
+            echo "FATAL: Missing $SO"
+            exit 1
+          fi
+          if ! file "$SO" | grep -q "ARM aarch64"; then
+            echo "FATAL: $SO is not ARM64 ELF"
+            exit 1
+          fi
 
           echo "=== NEEDED Libraries ==="
           readelf -d "$SO" | grep NEEDED || true
           for lib in $(readelf -d "$SO" | awk -F'[][]' '/NEEDED/{print $2}'); do
             case "$lib" in
               libc.so|libm.so|libdl.so|liblog.so|libandroid.so|libvulkan.so|libmediandk.so|libaaudio.so) ;;
-              *) echo "FATAL: Forbidden non-OS dependency: $lib"; exit 1 ;;
+              *)
+                echo "FATAL: Forbidden non-OS dependency: $lib"
+                exit 1
+                ;;
             esac
           done
 
@@ -137,8 +156,11 @@ jobs:
             Java_com_amaane_magma_MainActivity_nativeStartVulkan \
             Java_com_amaane_magma_MainActivity_nativeStopVulkan \
             Java_com_amaane_magma_MainActivity_nativeGetTelemetry; do
-            readelf -W --dyn-syms "$SO" \vert{} grep -q " ${sym}\$" || readelf -W --dyn-syms "$SO" \vert{} grep -q " ${sym}@" \
-              || { echo "FATAL: Missing exported JNI symbol $sym"; exit 1; }
+            if ! readelf -W --dyn-syms "$SO" | grep -Eq "[[:space:]]${sym}($|@)"; then
+              echo "FATAL: Missing exported JNI symbol $sym"
+              readelf -W --dyn-syms "$SO" | grep Java_ || true
+              exit 1
+            fi
           done
 
           ls -lh "$SO"
@@ -156,7 +178,10 @@ jobs:
           set -euo pipefail
           printf '%s' "$MAGMA_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > /tmp/magma-release.jks
           chmod 600 /tmp/magma-release.jks
-          test -s /tmp/magma-release.jks || { echo "FATAL: Decoded keystore is empty"; exit 1; }
+          if [ ! -s /tmp/magma-release.jks ]; then
+            echo "FATAL: Decoded keystore is empty"
+            exit 1
+          fi
 
       - name: Build Signed Release APK
         working-directory: android
@@ -173,9 +198,15 @@ jobs:
         run: |
           set -euo pipefail
           APK="android/app/build/outputs/apk/release/app-release.apk"
-          test -f "$APK" \vert{}\vert{} { echo "FATAL: Missing $APK"; exit 1; }
+          if [ ! -f "$APK" ]; then
+            echo "FATAL: Missing $APK"
+            exit 1
+          fi
           APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
-          test -x "$APKSIGNER" || { echo "FATAL: apksigner not found"; exit 1; }
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "FATAL: apksigner not found"
+            exit 1
+          fi
           "$APKSIGNER" verify --print-certs "$APK"
           OUT="android/app/build/outputs/apk/release/Tensomic-Magma-M0-b${GITHUB_RUN_NUMBER}.apk"
           cp "$APK" "$OUT"
