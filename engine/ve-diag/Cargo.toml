@@ -1,0 +1,8 @@
+[package]
+name = "ve-diag"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+libc.workspace = true
+ve-hal = { path = "../ve-hal" }

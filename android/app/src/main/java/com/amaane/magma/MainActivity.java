@@ -1,18 +1,26 @@
 package com.amaane.magma;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.view.WindowManager;
+import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 public final class MainActivity extends Activity implements SurfaceHolder.Callback {
 
@@ -20,21 +28,53 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         System.loadLibrary("magma_engine");
     }
 
-    public static native String nativeInitM1(String cacheDir);
+    public static native String nativeInitEngine(String cacheDir);
     public static native void nativeStartVulkan(Surface surface);
     public static native void nativeStopVulkan();
-    public static native String nativeGetTelemetry();
+    public static native String nativeGetFpsHud();
+    public static native String nativeGetKernelConsole(int minLevel);
+    public static native void nativeRunStressTest();
+    public static native void nativeClearConsole();
 
-    private TextView hudView;
-    private String staticReport = "";
+    private TextView fpsView;
+    private TextView consoleView;
+    private ScrollView consoleScroll;
+    private boolean consoleOpen = true;
+    private int filterLevel = 0; // 0=ALL, 1=WARN+, 2=ERR+
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable ticker = new Runnable() {
         @Override
         public void run() {
-            hudView.setText(nativeGetTelemetry() + "\n\n" + staticReport);
-            handler.postDelayed(this, 500);
+            fpsView.setText(nativeGetFpsHud());
+            if (consoleOpen) {
+                consoleView.setText(nativeGetKernelConsole(filterLevel));
+                consoleScroll.post(() -> consoleScroll.fullScroll(View.FOCUS_DOWN));
+            }
+            handler.postDelayed(this, 250);
         }
     };
+
+    private Button makeBtn(String label, View.OnClickListener onClick) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(10f);
+        b.setTextColor(Color.parseColor("#FFE8D6"));
+        b.setBackgroundColor(Color.parseColor("#AA2B1410"));
+        b.setPadding(16, 6, 16, 6);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        lp.setMargins(6, 0, 0, 0);
+        b.setLayoutParams(lp);
+        b.setOnClickListener(onClick);
+        return b;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -44,31 +84,82 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             getWindow().setSustainedPerformanceMode(true);
         } catch (Throwable ignored) {}
 
-        staticReport = nativeInitM1(getCacheDir().getAbsolutePath());
+        String bootStatus = nativeInitEngine(getCacheDir().getAbsolutePath());
 
         FrameLayout root = new FrameLayout(this);
         SurfaceView surfaceView = new SurfaceView(this);
         surfaceView.getHolder().addCallback(this);
-
-        hudView = new TextView(this);
-        hudView.setTextColor(Color.parseColor("#FFE8D6"));
-        hudView.setTypeface(Typeface.MONOSPACE);
-        hudView.setTextSize(10.5f);
-        hudView.setPadding(24, 20, 24, 20);
-        hudView.setText(staticReport);
-
-        ScrollView scroller = new ScrollView(this);
-        scroller.setBackgroundColor(Color.parseColor("#66000000"));
-        scroller.addView(hudView);
-
         root.addView(surfaceView);
-        root.addView(scroller);
+
+        LinearLayout overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.VERTICAL);
+        overlay.setPadding(16, 12, 16, 12);
+
+        // Top Row: Real-Time FPS Monitor + Kernel Controls
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.TOP);
+
+        fpsView = new TextView(this);
+        fpsView.setTextColor(Color.parseColor("#7CFFB2"));
+        fpsView.setBackgroundColor(Color.parseColor("#AA000000"));
+        fpsView.setTypeface(Typeface.MONOSPACE);
+        fpsView.setTextSize(10f);
+        fpsView.setPadding(14, 10, 14, 10);
+        fpsView.setText("BOOT: " + bootStatus);
+        LinearLayout.LayoutParams fpsLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        fpsView.setLayoutParams(fpsLp);
+        topBar.addView(fpsView);
+
+        LinearLayout btnBar = new LinearLayout(this);
+        btnBar.setOrientation(LinearLayout.HORIZONTAL);
+        btnBar.addView(makeBtn("KLOG", v -> {
+            consoleOpen = !consoleOpen;
+            consoleScroll.setVisibility(consoleOpen ? View.VISIBLE : View.GONE);
+        }));
+        final Button filterBtn = makeBtn("ALL", null);
+        filterBtn.setOnClickListener(v -> {
+            filterLevel = (filterLevel + 1) % 3;
+            filterBtn.setText(filterLevel == 0 ? "ALL" : (filterLevel == 1 ? "WARN+" : "ERR+"));
+        });
+        btnBar.addView(filterBtn);
+        btnBar.addView(makeBtn("STRESS", v -> nativeRunStressTest()));
+        btnBar.addView(makeBtn("COPY", v -> {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                String dump = nativeGetFpsHud() + "\n--- MAGMA KERNEL CONSOLE ---\n" + nativeGetKernelConsole(0);
+                cm.setPrimaryClip(ClipData.newPlainText("MagmaKLog", dump));
+                Toast.makeText(this, "Copied KLog", Toast.LENGTH_SHORT).show();
+            }
+        }));
+        btnBar.addView(makeBtn("CLR", v -> nativeClearConsole()));
+        topBar.addView(btnBar);
+
+        overlay.addView(topBar);
+
+        // Bottom: True Kernel-Style Live Console
+        consoleView = new TextView(this);
+        consoleView.setTextColor(Color.parseColor("#F4DFD0"));
+        consoleView.setTypeface(Typeface.MONOSPACE);
+        consoleView.setTextSize(9.5f);
+        consoleView.setPadding(14, 10, 14, 10);
+
+        consoleScroll = new ScrollView(this);
+        consoleScroll.setBackgroundColor(Color.parseColor("#99080606"));
+        LinearLayout.LayoutParams csLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        csLp.setMargins(0, 8, 0, 0);
+        consoleScroll.setLayoutParams(csLp);
+        consoleScroll.addView(consoleView);
+        overlay.addView(consoleScroll);
+
+        root.addView(overlay);
         setContentView(root);
     }
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
-        nativeStartVulkan(holder.getSurface());
+        nativeStartVulkan(holder.surface);
         handler.post(ticker);
     }
 

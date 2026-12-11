@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "ve-hal",
+    "ve-diag",
     "ve-mem",
     "ve-sched",
     "ve-vulkan",
@@ -9,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.5"
 edition = "2024"
 authors = ["Amaane <Tensomic>"]
 
@@ -25,7 +26,6 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-# Keep hot engine crates at opt-level = 3 while shrinking thin FFI wrapper crates
 [profile.release.package.jni]
 opt-level = "z"
 

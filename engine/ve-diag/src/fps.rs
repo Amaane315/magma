@@ -1,0 +1,279 @@
+use crate::klog::{self, KLevel};
+use std::sync::Mutex;
+
+const WINDOW: usize = 120;
+
+#[derive(Clone, Copy, Default)]
+pub struct FrameSample {
+    pub total_ns: u64,
+    pub cpu_rec_ns: u64,
+    pub acq_wait_ns: u64,
+    pub gpu_hw_ns: u64,
+    pub pres_ns: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct FpsSnapshot {
+    pub total_frames: u64,
+    pub pinned_core: usize,
+    pub target_hz: f64,
+    pub fps_avg: f64,
+    pub fps_1pct_low: f64,
+    pub avg_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+    pub jitter_ms: f64,
+    pub cpu_rec_us: f64,
+    pub acq_wait_ms: f64,
+    pub gpu_hw_us: f64,
+    pub pres_us: f64,
+    pub spikes: u64,
+    pub drops: u64,
+    pub flickers: u64,
+    pub last_bar: [u8; 32],
+}
+
+struct FpsState {
+    samples: [FrameSample; WINDOW],
+    cursor: usize,
+    filled: usize,
+    total_frames: u64,
+    pinned_core: usize,
+    target_ns: u64,
+    spikes: u64,
+    drops: u64,
+    flickers: u64,
+    last_spike_log_frame: u64,
+}
+
+pub struct FpsMonitor {
+    inner: Mutex<FpsState>,
+}
+
+impl Default for FpsMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FpsMonitor {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(FpsState {
+                samples: [FrameSample::default(); WINDOW],
+                cursor: 0,
+                filled: 0,
+                total_frames: 0,
+                pinned_core: 0,
+                target_ns: 16_666_667, // default 60Hz, auto-calibrated
+                spikes: 0,
+                drops: 0,
+                flickers: 0,
+                last_spike_log_frame: 0,
+            }),
+        }
+    }
+
+    pub fn set_pinned_core(&self, core_id: usize) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.pinned_core = core_id;
+        }
+    }
+
+    pub fn record_flicker(&self, reason: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.flickers += 1;
+            let f = g.total_frames;
+            let fl = g.flickers;
+            drop(g);
+            klog::log(
+                KLevel::Warn,
+                "SWAPCHN",
+                &format!("FLICKER/ANOMALY #{fl} at frame={f}: {reason}"),
+            );
+        }
+    }
+
+    pub fn push_frame(&self, s: FrameSample) {
+        let mut spike_msg: Option<(KLevel, String)> = None;
+        if let Ok(mut g) = self.inner.lock() {
+            let idx = g.cursor;
+            g.samples[idx] = s;
+            g.cursor = (idx + 1) % WINDOW;
+            if g.filled < WINDOW {
+                g.filled += 1;
+            }
+            g.total_frames += 1;
+
+            // Auto-detect display refresh target (60/90/120Hz) after initial warmup
+            if g.total_frames == 60 {
+                let mut sorted: Vec<u64> = g.samples[..g.filled].iter().map(|x| x.total_ns).collect();
+                sorted.sort_unstable();
+                let med = sorted[sorted.len() / 2];
+                g.target_ns = if med < 9_800_000 {
+                    8_333_333 // 120Hz
+                } else if med < 13_000_000 {
+                    11_111_111 // 90Hz
+                } else {
+                    16_666_667 // 60Hz
+                };
+                let hz = 1_000_000_000.0 / g.target_ns as f64;
+                klog::log(
+                    KLevel::Info,
+                    "DISPLAY",
+                    &format!("Locked refresh target: {hz:.1} Hz (median={:.2}ms)", med as f64 / 1e6),
+                );
+            }
+
+            if g.total_frames > 15 {
+                let spike_thresh = (g.target_ns * 135) / 100; // +35%
+                let drop_thresh = (g.target_ns * 180) / 100;  // +80% (missed VSync)
+                if s.total_ns >= drop_thresh {
+                    g.drops += 1;
+                    g.spikes += 1;
+                    if g.total_frames.saturating_sub(g.last_spike_log_frame) >= 5 {
+                        g.last_spike_log_frame = g.total_frames;
+                        spike_msg = Some((
+                            KLevel::Err,
+                            format!(
+                                "DROP f={} tot={:.2}ms | cpu={:.0}us acq={:.2}ms gpu={:.0}us pres={:.0}us",
+                                g.total_frames,
+                                s.total_ns as f64 / 1e6,
+                                s.cpu_rec_ns as f64 / 1e3,
+                                s.acq_wait_ns as f64 / 1e6,
+                                s.gpu_hw_ns as f64 / 1e3,
+                                s.pres_ns as f64 / 1e3,
+                            ),
+                        ));
+                    }
+                } else if s.total_ns >= spike_thresh {
+                    g.spikes += 1;
+                    if g.total_frames.saturating_sub(g.last_spike_log_frame) >= 15 {
+                        g.last_spike_log_frame = g.total_frames;
+                        spike_msg = Some((
+                            KLevel::Warn,
+                            format!(
+                                "SPIKE f={} tot={:.2}ms | cpu={:.0}us acq={:.2}ms gpu={:.0}us pres={:.0}us",
+                                g.total_frames,
+                                s.total_ns as f64 / 1e6,
+                                s.cpu_rec_ns as f64 / 1e3,
+                                s.acq_wait_ns as f64 / 1e6,
+                                s.gpu_hw_ns as f64 / 1e3,
+                                s.pres_ns as f64 / 1e3,
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some((lvl, msg)) = spike_msg {
+            klog::log(lvl, "FRAMETM", &msg);
+        }
+    }
+
+    pub fn snapshot(&self) -> FpsSnapshot {
+        let mut out = FpsSnapshot::default();
+        if let Ok(g) = self.inner.lock() {
+            out.total_frames = g.total_frames;
+            out.pinned_core = g.pinned_core;
+            out.target_hz = 1_000_000_000.0 / g.target_ns.max(1) as f64;
+            out.spikes = g.spikes;
+            out.drops = g.drops;
+            out.flickers = g.flickers;
+
+            let n = g.filled;
+            if n == 0 {
+                return out;
+            }
+
+            let mut totals = Vec::with_capacity(n);
+            let mut sum_tot = 0u128;
+            let mut sum_cpu = 0u128;
+            let mut sum_acq = 0u128;
+            let mut sum_gpu = 0u128;
+            let mut sum_pres = 0u128;
+
+            for i in 0..n {
+                let s = g.samples[i];
+                totals.push(s.total_ns);
+                sum_tot += s.total_ns as u128;
+                sum_cpu += s.cpu_rec_ns as u128;
+                sum_acq += s.acq_wait_ns as u128;
+                sum_gpu += s.gpu_hw_ns as u128;
+                sum_pres += s.pres_ns as u128;
+            }
+
+            totals.sort_unstable();
+            let avg_ns = (sum_tot / n as u128) as f64;
+            let p99_ns = totals[(n * 99 / 100).min(n - 1)] as f64;
+            let max_ns = *totals.last().unwrap_or(&1) as f64;
+
+            // Mean absolute deviation from avg = jitter
+            let mut jitter_sum = 0.0f64;
+            for &v in &totals {
+                jitter_sum += (v as f64 - avg_ns).abs();
+            }
+
+            out.avg_ms = avg_ns / 1e6;
+            out.p99_ms = p99_ns / 1e6;
+            out.max_ms = max_ns / 1e6;
+            out.jitter_ms = (jitter_sum / n as f64) / 1e6;
+            out.fps_avg = if avg_ns > 0.0 { 1e9 / avg_ns } else { 0.0 };
+            out.fps_1pct_low = if p99_ns > 0.0 { 1e9 / p99_ns } else { 0.0 };
+            out.cpu_rec_us = (sum_cpu as f64 / n as f64) / 1e3;
+            out.acq_wait_ms = (sum_acq as f64 / n as f64) / 1e6;
+            out.gpu_hw_us = (sum_gpu as f64 / n as f64) / 1e3;
+            out.pres_us = (sum_pres as f64 / n as f64) / 1e3;
+
+            // Encode last 32 frames into 0..7 bar levels relative to target_ns
+            let base = g.target_ns.max(1) as f64;
+            for k in 0..32 {
+                if k < n {
+                    let pos = (g.cursor + WINDOW - 1 - (31 - k).min(n - 1)) % WINDOW;
+                    let ratio = g.samples[pos].total_ns as f64 / base;
+                    let lvl = ((ratio * 4.0).round() as i32).clamp(0, 7) as u8;
+                    out.last_bar[k] = lvl;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn format_hud(&self) -> String {
+        let s = self.snapshot();
+        const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        let mut graph = String::with_capacity(64);
+        for b in s.last_bar {
+            graph.push(BARS[(b as usize).min(7)]);
+        }
+        let (total_logs, warns, errs) = klog::counts();
+        format!(
+            "FPS: {:>5.1} (1%Low:{:>5.1}) | Target:{:.0}Hz | Core:C{} | F#{}\n\
+             FRAME: Avg {:>5.2}ms | P99 {:>5.2}ms | Max {:>5.2}ms | Jit ±{:.2}ms\n\
+             STAGE: CPU {:>4.0}us | GPU-HW {:>4.0}us | ACQ {:>5.2}ms | PRES {:>4.0}us\n\
+             ALERT: Spikes:{} Drops:{} Flicker:{} | KLOG:{} (W:{} E:{})\n\
+             GRAPH: [{}]",
+            s.fps_avg,
+            s.fps_1pct_low,
+            s.target_hz,
+            s.pinned_core,
+            s.total_frames,
+            s.avg_ms,
+            s.p99_ms,
+            s.max_ms,
+            s.jitter_ms,
+            s.cpu_rec_us,
+            s.gpu_hw_us,
+            s.acq_wait_ms,
+            s.pres_us,
+            s.spikes,
+            s.drops,
+            s.flickers,
+            total_logs,
+            warns,
+            errs,
+            graph
+        )
+    }
+}

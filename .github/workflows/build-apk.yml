@@ -157,10 +157,13 @@ jobs:
           done
 
           for sym in \
-            Java_com_amaane_magma_MainActivity_nativeInitM1 \
+            Java_com_amaane_magma_MainActivity_nativeInitEngine \
             Java_com_amaane_magma_MainActivity_nativeStartVulkan \
             Java_com_amaane_magma_MainActivity_nativeStopVulkan \
-            Java_com_amaane_magma_MainActivity_nativeGetTelemetry; do
+            Java_com_amaane_magma_MainActivity_nativeGetFpsHud \
+            Java_com_amaane_magma_MainActivity_nativeGetKernelConsole \
+            Java_com_amaane_magma_MainActivity_nativeRunStressTest \
+            Java_com_amaane_magma_MainActivity_nativeClearConsole; do
             if ! readelf -W --dyn-syms "$SO" | grep -Eq "[[:space:]]${sym}($|@)"; then
               echo "FATAL: Missing exported JNI symbol $sym"
               readelf -W --dyn-syms "$SO" | grep Java_ || true
@@ -213,7 +216,7 @@ jobs:
             exit 1
           fi
           "$APKSIGNER" verify --print-certs "$APK"
-          OUT="android/app/build/outputs/apk/release/Tensomic-Magma-M1-b${GITHUB_RUN_NUMBER}.apk"
+          OUT="android/app/build/outputs/apk/release/Tensomic-Magma-M1.5-b${GITHUB_RUN_NUMBER}.apk"
           cp "$APK" "$OUT"
           echo "=== FINAL APK SIZE BREAKDOWN ==="
           ls -lh "$OUT"
@@ -226,6 +229,6 @@ jobs:
       - name: Publish Signed Release APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: m1-b${{ github.run_number }}
-          name: Tensomic Magma M1 #${{ github.run_number }}
-          files: android/app/build/outputs/apk/release/Tensomic-Magma-M1-b${{ github.run_number }}.apk
+          tag_name: m1.5-b${{ github.run_number }}
+          name: Tensomic Magma M1.5 #${{ github.run_number }}
+          files: android/app/build/outputs/apk/release/Tensomic-Magma-M1.5-b${{ github.run_number }}.apk

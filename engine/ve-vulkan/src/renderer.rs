@@ -1,41 +1,25 @@
 use ash::vk;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use ve_diag::{FpsMonitor, FrameSample, KLevel, klog};
 use ve_hal::timer::{read_ticks, ticks_to_ns};
 
-pub struct TelemetryShared {
-    pub frame_count: AtomicU64,
-    pub last_frame_ns: AtomicU64,
-    pub pinned_core: AtomicU64,
-}
-
-impl Default for TelemetryShared {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl TelemetryShared {
-    pub fn new() -> Self {
-        Self {
-            frame_count: AtomicU64::new(0),
-            last_frame_ns: AtomicU64::new(0),
-            pinned_core: AtomicU64::new(0),
-        }
-    }
-}
-
-pub fn run_m0_loop(
+pub fn run_m1_loop(
     native_window: *mut c_void,
     width: u32,
     height: u32,
     big_core_id: usize,
     stop: Arc<AtomicBool>,
-    telemetry: Arc<TelemetryShared>,
+    fps: Arc<FpsMonitor>,
 ) -> Result<(), String> {
-    ve_hal::cpu::pin_current_thread(big_core_id);
-    telemetry.pinned_core.store(big_core_id as u64, Ordering::Relaxed);
+    let pinned = ve_hal::cpu::pin_current_thread(big_core_id);
+    fps.set_pinned_core(big_core_id);
+    klog::log(
+        KLevel::Info,
+        "VULKAN",
+        &format!("Render thread started on C{big_core_id} (pin={pinned}) surface={width}x{height}"),
+    );
 
     let entry = unsafe { ash::Entry::load().map_err(|e| format!("Entry::load: {e}"))? };
     let app_info = vk::ApplicationInfo::default()
@@ -73,9 +57,11 @@ pub fn run_m0_loop(
             .map_err(|e| format!("enumerate_physical_devices err={}", e.as_raw()))?
     };
     let pdevice = *pdevices.first().ok_or("No GPU")?;
+    let pdev_props = unsafe { instance.get_physical_device_properties(pdevice) };
+    let timestamp_period = pdev_props.limits.timestamp_period as f64;
 
     let q_props = unsafe { instance.get_physical_device_queue_family_properties(pdevice) };
-    let q_family = q_props
+    let (q_family, ts_valid_bits) = q_props
         .iter()
         .enumerate()
         .find(|(idx, q)| {
@@ -86,8 +72,15 @@ pub fn run_m0_loop(
                         .unwrap_or(false)
                 }
         })
-        .map(|(idx, _)| idx as u32)
+        .map(|(idx, q)| (idx as u32, q.timestamp_valid_bits))
         .ok_or("No graphics+present queue")?;
+
+    let use_gpu_ts = ts_valid_bits > 0 && timestamp_period > 0.0;
+    klog::log(
+        KLevel::Info,
+        "VULKAN",
+        &format!("QueueFamily={q_family} | GPU-TS={use_gpu_ts} (bits={ts_valid_bits}, period={timestamp_period:.2}ns)"),
+    );
 
     let priorities = [1.0f32];
     let q_ci = [vk::DeviceQueueCreateInfo::default()
@@ -169,6 +162,11 @@ pub fn run_m0_loop(
             .get_swapchain_images(swapchain)
             .map_err(|e| format!("get_swapchain_images err={}", e.as_raw()))?
     };
+    klog::log(
+        KLevel::Info,
+        "SWAPCHN",
+        &format!("Created {}x{} x{} FIFO fmt={}", extent.width, extent.height, images.len(), format.format.as_raw()),
+    );
 
     let attachment = [vk::AttachmentDescription::default()
         .format(format.format)
@@ -230,6 +228,15 @@ pub fn run_m0_loop(
         fbs.push(fb);
     }
 
+    let ts_pool = if use_gpu_ts {
+        let qp_ci = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(2);
+        unsafe { device.create_query_pool(&qp_ci, None).ok() }
+    } else {
+        None
+    };
+
     let pool_ci = vk::CommandPoolCreateInfo::default()
         .queue_family_index(q_family)
         .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -267,20 +274,49 @@ pub fn run_m0_loop(
     };
 
     let mut frame_idx: u64 = 0;
+    let mut prev_frame_ticks = read_ticks();
+    let mut last_gpu_hw_ns: u64 = 0;
+
     while !stop.load(Ordering::Relaxed) {
-        let t0 = read_ticks();
         unsafe {
             let _ = device.wait_for_fences(&[in_flight], true, u64::MAX);
             let _ = device.reset_fences(&[in_flight]);
         }
 
-        let (idx, _) = match unsafe {
+        // Read previous completed frame's hardware GPU timestamp (zero stall)
+        if frame_idx > 0 {
+            if let Some(qp) = ts_pool {
+                let mut raw_ts = [0u64; 2];
+                let ok = unsafe {
+                    device.get_query_pool_results(
+                        qp,
+                        0,
+                        &mut raw_ts,
+                        vk::QueryResultFlags::TYPE_64,
+                    )
+                };
+                if ok.is_ok() && raw_ts[1] >= raw_ts[0] {
+                    last_gpu_hw_ns = ((raw_ts[1] - raw_ts[0]) as f64 * timestamp_period) as u64;
+                }
+            }
+        }
+
+        let t_acq0 = read_ticks();
+        let (idx, suboptimal) = match unsafe {
             swapchain_loader.acquire_next_image(swapchain, u64::MAX, img_avail, vk::Fence::null())
         } {
             Ok(v) => v,
-            Err(_) => break,
+            Err(e) => {
+                fps.record_flicker(&format!("acquire_next_image err={}", e.as_raw()));
+                break;
+            }
         };
+        let t_acq1 = read_ticks();
+        if suboptimal {
+            fps.record_flicker("acquire SUBOPTIMAL_KHR (transform/resize mismatch)");
+        }
 
+        let t_rec0 = read_ticks();
         let pulse = ((frame_idx % 120) as f32 / 120.0) * 0.14;
         let clear = [vk::ClearValue {
             color: vk::ClearColorValue {
@@ -295,6 +331,11 @@ pub fn run_m0_loop(
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             );
+            if let Some(qp) = ts_pool {
+                device.cmd_reset_query_pool(cmd, qp, 0, 2);
+                device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, qp, 0);
+            }
+
             let rp_begin = vk::RenderPassBeginInfo::default()
                 .render_pass(render_pass)
                 .framebuffer(fbs[idx as usize])
@@ -305,6 +346,10 @@ pub fn run_m0_loop(
                 .clear_values(&clear);
             device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
             device.cmd_end_render_pass(cmd);
+
+            if let Some(qp) = ts_pool {
+                device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 1);
+            }
             let _ = device.end_command_buffer(cmd);
 
             let wait_sems = [img_avail];
@@ -316,29 +361,52 @@ pub fn run_m0_loop(
                 .wait_dst_stage_mask(&wait_stages)
                 .command_buffers(&cmds)
                 .signal_semaphores(&sig_sems)];
-            let _ = device.queue_submit(queue, &submit, in_flight);
-
-            let swapchains = [swapchain];
-            let indices = [idx];
-            let present = vk::PresentInfoKHR::default()
-                .wait_semaphores(&sig_sems)
-                .swapchains(&swapchains)
-                .image_indices(&indices);
-            if swapchain_loader.queue_present(queue, &present).is_err() {
+            if let Err(e) = device.queue_submit(queue, &submit, in_flight) {
+                klog::log(KLevel::Err, "VULKAN", &format!("queue_submit err={}", e.as_raw()));
                 break;
             }
         }
+        let t_rec1 = read_ticks();
 
-        let t1 = read_ticks();
+        let t_pres0 = read_ticks();
+        let swapchains = [swapchain];
+        let indices = [idx];
+        let present = vk::PresentInfoKHR::default()
+            .wait_semaphores(&[render_done])
+            .swapchains(&swapchains)
+            .image_indices(&indices);
+        match unsafe { swapchain_loader.queue_present(queue, &present) } {
+            Ok(sub) if sub => fps.record_flicker("queue_present SUBOPTIMAL_KHR"),
+            Ok(_) => {}
+            Err(e) => {
+                fps.record_flicker(&format!("queue_present err={}", e.as_raw()));
+                break;
+            }
+        }
+        let t_pres1 = read_ticks();
+
+        let now_ticks = t_pres1;
+        let total_ns = ticks_to_ns(now_ticks.saturating_sub(prev_frame_ticks));
+        prev_frame_ticks = now_ticks;
+
+        fps.push_frame(FrameSample {
+            total_ns,
+            cpu_rec_ns: ticks_to_ns(t_rec1.saturating_sub(t_rec0)),
+            acq_wait_ns: ticks_to_ns(t_acq1.saturating_sub(t_acq0)),
+            gpu_hw_ns: last_gpu_hw_ns,
+            pres_ns: ticks_to_ns(t_pres1.saturating_sub(t_pres0)),
+        });
+
         frame_idx += 1;
-        telemetry.frame_count.store(frame_idx, Ordering::Relaxed);
-        telemetry
-            .last_frame_ns
-            .store(ticks_to_ns(t1.saturating_sub(t0)), Ordering::Relaxed);
     }
+
+    klog::log(KLevel::Info, "VULKAN", &format!("Loop stopping cleanly after {frame_idx} frames"));
 
     unsafe {
         let _ = device.device_wait_idle();
+        if let Some(qp) = ts_pool {
+            device.destroy_query_pool(qp, None);
+        }
         device.destroy_fence(in_flight, None);
         device.destroy_semaphore(render_done, None);
         device.destroy_semaphore(img_avail, None);

@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 ash.workspace = true
 ve-hal = { path = "../ve-hal" }
+ve-diag = { path = "../ve-diag" }
