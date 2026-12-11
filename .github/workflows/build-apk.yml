@@ -141,11 +141,8 @@ jobs:
           fi
 
           echo "=== 16KB Page Alignment Check (Android 15/16/17+) ==="
-          readelf -l "$SO" | grep -E "LOAD" || true
-          if ! readelf -l "$SO" | grep "LOAD" | grep -Eq "0x(4000|10000)"; then
-            echo "FATAL: $SO is NOT 16KB page aligned!"
-            exit 1
-          fi
+          readelf -lW "$SO" | grep -E "Type|LOAD" || true
+          python3 -c 'import subprocess,sys; ls=[l.split() for l in subprocess.check_output(["readelf","-lW",sys.argv[1]],text=True).splitlines() if l.lstrip().startswith("LOAD")]; assert ls and all(int(s[-1],16)>=16384 and int(s[-1],16)%16384==0 for s in ls), f"Not 16KB aligned: {ls}"; print(f"OK: {len(ls)} LOAD segments verified >= 16KB aligned.")' "$SO"
 
           echo "=== NEEDED Libraries ==="
           readelf -d "$SO" | grep NEEDED || true
