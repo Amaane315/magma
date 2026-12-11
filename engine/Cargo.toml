@@ -12,7 +12,6 @@ members = [
 [workspace.package]
 version = "0.2.5"
 edition = "2024"
-authors = ["Amaane <Tensomic>"]
 
 [workspace.dependencies]
 ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }

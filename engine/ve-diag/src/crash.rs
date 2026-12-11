@@ -24,7 +24,7 @@ fn write_hex_fd(fd: i32, mut val: u64) {
     write_str_fd(fd, &buf);
 }
 
-fn write_dec_fd(fd: i32, mut val: i32) {
+fn write_dec_fd(fd: i32, val: i32) {
     let mut buf = [0u8; 16];
     let mut i = 15usize;
     let neg = val < 0;

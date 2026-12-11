@@ -369,10 +369,11 @@ pub fn run_m1_loop(
         let t_rec1 = read_ticks();
 
         let t_pres0 = read_ticks();
+        let wait_present = [render_done];
         let swapchains = [swapchain];
         let indices = [idx];
         let present = vk::PresentInfoKHR::default()
-            .wait_semaphores(&[render_done])
+            .wait_semaphores(&wait_present)
             .swapchains(&swapchains)
             .image_indices(&indices);
         match unsafe { swapchain_loader.queue_present(queue, &present) } {
