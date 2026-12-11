@@ -44,6 +44,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
+            keepDebugSymbols += "**/libmagma_engine.so"
         }
         resources {
             excludes += setOf(

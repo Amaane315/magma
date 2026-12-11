@@ -6,7 +6,6 @@
     <application
         android:label="Magma"
         android:appCategory="game"
-        android:extractNativeLibs="false"
         android:enableOnBackInvokedCallback="true"
         android:hardwareAccelerated="true"
         android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">

@@ -159,7 +159,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
-        nativeStartVulkan(holder.surface);
+        nativeStartVulkan(holder.getSurface());
         handler.post(ticker);
     }
 
