@@ -44,17 +44,28 @@ fn stop_internal() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeProbeHardware<'local>(
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitM1<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
+    cache_dir: JString<'local>,
 ) -> JString<'local> {
     unowned_env
         .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            let cache_path = cache_dir.try_to_string(env)?;
+            let api = ve_hal::android_api::probe_android_api();
             let cpu = ve_hal::cpu::probe_cpu_topology();
             let _ = FASTEST_CORE.set(cpu.fastest_core_id);
 
-            let mut report = ve_hal::format_cpu_report(&cpu);
+            let mem = ve_mem::run_m1_mem_benchmark(&cache_path);
+            let sched = ve_sched::run_all_core_weighted_stress(&cpu);
+
+            let mut report = ve_hal::format_cpu_report(&cpu, &api);
             report.push('\n');
+            report.push_str(&ve_mem::format_mem_report(&mem));
+            report.push('\n');
+            report.push_str(&ve_sched::format_sched_report(&sched));
+            report.push('\n');
+
             match ve_vulkan::probe::probe_vulkan() {
                 Ok(vk_rep) => report.push_str(&ve_vulkan::probe::format_vulkan_report(&vk_rep)),
                 Err(e) => report.push_str(&format!("=== VULKAN PROBE ERROR ===\n{e}\n")),
@@ -132,7 +143,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeGetTelemetry<'lo
             let ms = ns as f64 / 1_000_000.0;
             let fps = if ns > 0 { 1_000_000_000.0 / ns as f64 } else { 0.0 };
             let s = format!(
-                "MAGMA LIVE VULKAN [Core {core}] | Frames: {frames} | Frame: {ms:.2}ms (~{fps:.1} Hz)"
+                "MAGMA LIVE VULKAN [C{core}] | Frames: {frames} | Frame: {ms:.2}ms (~{fps:.1} Hz)"
             );
             JString::from_str(env, &s)
         })

@@ -10,4 +10,6 @@ crate-type = ["cdylib"]
 [dependencies]
 jni.workspace = true
 ve-hal = { path = "../ve-hal" }
+ve-mem = { path = "../ve-mem" }
+ve-sched = { path = "../ve-sched" }
 ve-vulkan = { path = "../ve-vulkan" }

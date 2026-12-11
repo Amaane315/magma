@@ -1,10 +1,15 @@
+pub mod android_api;
 pub mod cpu;
 pub mod timer;
 
-pub fn format_cpu_report(topo: &cpu::CpuTopology) -> String {
+pub fn format_cpu_report(topo: &cpu::CpuTopology, api: &android_api::AndroidApiCaps) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "=== TENSOMIC MAGMA | CPU SILICON ({} cores | Fastest: C{} | CNTFRQ: {} MHz) ===\n",
+        "=== TENSOMIC MAGMA M1 | API {} | ADPF:{} THRM:{} VPU:{} AAUDIO:{} ===\n",
+        api.sdk_int, api.has_adpf, api.has_thermal, api.has_mediandk, api.has_aaudio
+    ));
+    out.push_str(&format!(
+        "CPU ({} cores | Fastest: C{} | CNTFRQ: {} MHz):\n",
         topo.cores.len(),
         topo.fastest_core_id,
         timer::tick_freq_hz() / 1_000_000
@@ -13,10 +18,10 @@ pub fn format_cpu_report(topo: &cpu::CpuTopology) -> String {
         let freq_str = if c.max_freq_khz > 0 {
             format!("{} MHz", c.max_freq_khz / 1000)
         } else {
-            "sysfs-hidden".to_string()
+            "hidden".to_string()
         };
         out.push_str(&format!(
-            "  Core {:>2} [{:<6}] | {:>12} | NEON: {:>4.2}ms | S_i={:.2} | Share={:>4.1}%\n",
+            "  C{:>2} [{:<6}] {:>8} | {:>4.2}ms | S={:.2} | W={:>4.1}%\n",
             c.id,
             format!("{:?}", c.tier),
             freq_str,

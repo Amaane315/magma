@@ -2,17 +2,19 @@
 resolver = "2"
 members = [
     "ve-hal",
+    "ve-mem",
+    "ve-sched",
     "ve-vulkan",
     "ve-android",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["Amaane <Tensomic>"]
 
 [workspace.dependencies]
-ash = "0.38"
+ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
 jni = "0.22"
 libc = "0.2"
 
@@ -22,3 +24,10 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Keep hot engine crates at opt-level = 3 while shrinking thin FFI wrapper crates
+[profile.release.package.jni]
+opt-level = "z"
+
+[profile.release.package.ash]
+opt-level = "z"

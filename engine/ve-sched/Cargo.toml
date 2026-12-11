@@ -1,0 +1,7 @@
+[package]
+name = "ve-sched"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ve-hal = { path = "../ve-hal" }

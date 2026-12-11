@@ -1,27 +1,24 @@
 # Tensomic Magma — Architecture & Codebase Memory
 
-- **Studio:** Tensomic
-- **App Name:** Magma
-- **Package ID:** `com.amaane.magma`
-- **Native Shared Lib:** `libmagma_engine.so` (`arm64-v8a`, Android API 29+)
-- **Rust Edition:** `2024` (Latest Stable)
-- **Verified Crates:** `ash = "0.38"`, `jni = "0.22"` (`0.22.4`), `libc = "0.2"`
-- **Current Stage:** `M0` (Foundation + Silicon HAL Probe + Live Vulkan + Persistent Signing CI)
+- **Studio:** Tensomic | **App:** Magma | **Package:** `com.amaane.magma`
+- **Native Lib:** `libmagma_engine.so` (`arm64-v8a`, Android 9–17+ / API 28–37+, 16KB page aligned)
+- **Android Shell:** Zero-Kotlin pure framework `MainActivity.java` + R8 shrink (Sub-500KB APK)
+- **Rust Edition:** `2024` | **Crates:** `ash 0.38` (`std,loaded` only), `jni 0.22`, `libc 0.2`
+- **Current Stage:** `M1` (Size & Android 9–17+ Hardening + `ve-mem` TLSF/Cold-tmp + `ve-sched` All-Core Weighted Pool)
 
-## Milestones
-- **M0 (Active):** Silicon Probe (`cntvct_el0` ASM timer, empirical Big/LITTLE NEON FMA weights, Vulkan 1.1+ Subgroup/FP16/TBDR/AHB/YCbCr probe) + Big-Core pinned Swapchain loop.
-- **M1:** `ve-mem` (O(1) TLSF Hot-RAM + Cold `tmp/` `mmap` `POSIX_FADV_DONTNEED`) + `ve-sched` (All-Core Work-Stealing $W_i = W \cdot S_i / \sum S_j$) + `ve-adb` (Wireless ADB Optimize Mode + auto-restore).
-- **M2:** Zero-overhead 1-draw-call Vulkan SDF UI + Telemetry HUD + Engine 1/2 Switcher.
-- **M3:** Zero-copy VPU (`AMediaCodec` -> `AImageReader` -> `AHardwareBuffer` -> Vulkan YCbCr) + MP4 `stss` indexer + 720p Short-GOP proxy.
-- **M4:** Frostbite FrameGraph + FP16 TBDR Single-Pass Uber-Shader + 2D/3D (`glam`/`gltf`) + Auto-Flatten cache.
-- **M5:** `AAudio` MMAP Exclusive + ARM64 NEON ASM audio mixer/waveform + Audio-Master sync.
-- **M6:** 5-Stage Heterogeneous Pipelined Native 2K/4K Export + exact PTS bridge + `AThermal` PID lock.
+## Verified Silicon Baseline (Adreno 619)
+- CPU: 6x Little (1804 MHz, S_i=0.33, 8.4%) + 2x Big (2208 MHz, S_i=1.00, 25.6%)
+- GPU: Adreno 619 (Vulkan 1.1.128, Subgroup 64, FP16=true, AHB=true, YCbCr=true, DisplayTiming=true, MemBudget=false)
+
+## Crate Map
+1. `engine/ve-hal`: ARM64 `cntvct_el0` ASM timer, NEON FMA empirical Big/LITTLE probe, dynamic `dlsym` Android 9–17+ API probe.
+2. `engine/ve-mem`: O(1) TLSF Hot-RAM Arena (4 MiB slab), Cold `tmp/` `mmap` + `MADV_DONTNEED`/`POSIX_FADV_DONTNEED`, `/proc/meminfo` RAM cap.
+3. `engine/ve-sched`: Heterogeneous All-Core Pinned Worker Pool (`W_i = W * S_i / sum(S_j)`) + live skew/speedup benchmark.
+4. `engine/ve-vulkan`: Vulkan 1.1+ capability probe + Big-Core pinned swapchain loop.
+5. `engine/ve-android`: `cdylib` (`libmagma_engine.so`) using `jni 0.22` (`EnvUnowned`).
 
 ## Exported JNI Symbols (`com.amaane.magma.MainActivity`)
-- `Java_com_amaane_magma_MainActivity_nativeProbeHardware`
+- `Java_com_amaane_magma_MainActivity_nativeInitM1`
 - `Java_com_amaane_magma_MainActivity_nativeStartVulkan`
 - `Java_com_amaane_magma_MainActivity_nativeStopVulkan`
 - `Java_com_amaane_magma_MainActivity_nativeGetTelemetry`
-
-## Strict Allowed ELF `NEEDED` Libraries
-`libc.so`, `libm.so`, `libdl.so`, `liblog.so`, `libandroid.so`, `libvulkan.so`, `libmediandk.so`, `libaaudio.so`

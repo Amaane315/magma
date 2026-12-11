@@ -54,7 +54,7 @@ pub fn run_m0_loop(
     let instance = unsafe {
         entry
             .create_instance(&instance_ci, None)
-            .map_err(|e| format!("create_instance: {e:?}"))?
+            .map_err(|e| format!("create_instance err={}", e.as_raw()))?
     };
 
     let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
@@ -64,13 +64,13 @@ pub fn run_m0_loop(
     let surface = unsafe {
         android_surface
             .create_android_surface(&surface_ci, None)
-            .map_err(|e| format!("create_android_surface: {e:?}"))?
+            .map_err(|e| format!("create_android_surface err={}", e.as_raw()))?
     };
 
     let pdevices = unsafe {
         instance
             .enumerate_physical_devices()
-            .map_err(|e| format!("enumerate_physical_devices: {e:?}"))?
+            .map_err(|e| format!("enumerate_physical_devices err={}", e.as_raw()))?
     };
     let pdevice = *pdevices.first().ok_or("No GPU")?;
 
@@ -101,7 +101,7 @@ pub fn run_m0_loop(
     let device = unsafe {
         instance
             .create_device(pdevice, &dev_ci, None)
-            .map_err(|e| format!("create_device: {e:?}"))?
+            .map_err(|e| format!("create_device err={}", e.as_raw()))?
     };
     let queue = unsafe { device.get_device_queue(q_family, 0) };
     let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
@@ -109,12 +109,12 @@ pub fn run_m0_loop(
     let caps = unsafe {
         surface_loader
             .get_physical_device_surface_capabilities(pdevice, surface)
-            .map_err(|e| format!("surface_caps: {e:?}"))?
+            .map_err(|e| format!("surface_caps err={}", e.as_raw()))?
     };
     let formats = unsafe {
         surface_loader
             .get_physical_device_surface_formats(pdevice, surface)
-            .map_err(|e| format!("surface_formats: {e:?}"))?
+            .map_err(|e| format!("surface_formats err={}", e.as_raw()))?
     };
     let format = formats
         .iter()
@@ -162,12 +162,12 @@ pub fn run_m0_loop(
     let swapchain = unsafe {
         swapchain_loader
             .create_swapchain(&swapchain_ci, None)
-            .map_err(|e| format!("create_swapchain: {e:?}"))?
+            .map_err(|e| format!("create_swapchain err={}", e.as_raw()))?
     };
     let images = unsafe {
         swapchain_loader
             .get_swapchain_images(swapchain)
-            .map_err(|e| format!("get_swapchain_images: {e:?}"))?
+            .map_err(|e| format!("get_swapchain_images err={}", e.as_raw()))?
     };
 
     let attachment = [vk::AttachmentDescription::default()
@@ -192,7 +192,7 @@ pub fn run_m0_loop(
     let render_pass = unsafe {
         device
             .create_render_pass(&rp_ci, None)
-            .map_err(|e| format!("create_render_pass: {e:?}"))?
+            .map_err(|e| format!("create_render_pass err={}", e.as_raw()))?
     };
 
     let mut views = Vec::with_capacity(images.len());
@@ -212,7 +212,7 @@ pub fn run_m0_loop(
         let view = unsafe {
             device
                 .create_image_view(&view_ci, None)
-                .map_err(|e| format!("create_image_view: {e:?}"))?
+                .map_err(|e| format!("create_image_view err={}", e.as_raw()))?
         };
         let att = [view];
         let fb_ci = vk::FramebufferCreateInfo::default()
@@ -224,7 +224,7 @@ pub fn run_m0_loop(
         let fb = unsafe {
             device
                 .create_framebuffer(&fb_ci, None)
-                .map_err(|e| format!("create_framebuffer: {e:?}"))?
+                .map_err(|e| format!("create_framebuffer err={}", e.as_raw()))?
         };
         views.push(view);
         fbs.push(fb);
@@ -236,7 +236,7 @@ pub fn run_m0_loop(
     let cmd_pool = unsafe {
         device
             .create_command_pool(&pool_ci, None)
-            .map_err(|e| format!("create_command_pool: {e:?}"))?
+            .map_err(|e| format!("create_command_pool err={}", e.as_raw()))?
     };
     let alloc_ci = vk::CommandBufferAllocateInfo::default()
         .command_pool(cmd_pool)
@@ -245,25 +245,25 @@ pub fn run_m0_loop(
     let cmd = unsafe {
         device
             .allocate_command_buffers(&alloc_ci)
-            .map_err(|e| format!("allocate_command_buffers: {e:?}"))?[0]
+            .map_err(|e| format!("allocate_command_buffers err={}", e.as_raw()))?[0]
     };
 
     let sem_ci = vk::SemaphoreCreateInfo::default();
     let img_avail = unsafe {
         device
             .create_semaphore(&sem_ci, None)
-            .map_err(|e| format!("create_semaphore: {e:?}"))?
+            .map_err(|e| format!("create_semaphore err={}", e.as_raw()))?
     };
     let render_done = unsafe {
         device
             .create_semaphore(&sem_ci, None)
-            .map_err(|e| format!("create_semaphore: {e:?}"))?
+            .map_err(|e| format!("create_semaphore err={}", e.as_raw()))?
     };
     let fence_ci = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
     let in_flight = unsafe {
         device
             .create_fence(&fence_ci, None)
-            .map_err(|e| format!("create_fence: {e:?}"))?
+            .map_err(|e| format!("create_fence err={}", e.as_raw()))?
     };
 
     let mut frame_idx: u64 = 0;

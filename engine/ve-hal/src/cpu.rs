@@ -28,7 +28,7 @@ pub struct CpuTopology {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-fn bench_neon_fma(iterations: u64) -> f32 {
+pub fn bench_neon_fma(iterations: u64) -> f32 {
     if iterations == 0 {
         return 0.0;
     }
@@ -70,7 +70,7 @@ fn bench_neon_fma(iterations: u64) -> f32 {
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn bench_neon_fma(_iterations: u64) -> f32 {
+pub fn bench_neon_fma(_iterations: u64) -> f32 {
     1.0
 }
 
@@ -103,10 +103,11 @@ pub fn probe_cpu_topology() -> CpuTopology {
         for core_id in 0..num_cores {
             let max_khz = read_max_freq_khz(core_id);
             let _ = pin_current_thread(core_id);
-            let _ = core::hint::black_box(bench_neon_fma(40_000));
+            // Warmup DVFS governor
+            let _ = core::hint::black_box(bench_neon_fma(60_000));
 
             let mut best_ns = u64::MAX;
-            for _ in 0..3 {
+            for _ in 0..5 {
                 let t0 = read_ticks();
                 let _ = core::hint::black_box(bench_neon_fma(200_000));
                 let t1 = read_ticks();

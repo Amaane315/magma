@@ -94,7 +94,7 @@ jobs:
           workspaces: engine -> target
           cache-on-failure: true
 
-      - name: Compile Magma Native Engine (Android arm64-v8a, API 29+)
+      - name: Compile Magma Native Engine (Android 9–17+ arm64-v8a, 16KB Aligned)
         working-directory: engine
         run: |
           set -euo pipefail
@@ -109,16 +109,17 @@ jobs:
           echo "Using Android NDK: $NDK_DIR"
 
           TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          LINKER="$TOOLCHAIN/aarch64-linux-android29-clang"
+          LINKER="$TOOLCHAIN/aarch64-linux-android28-clang"
           AR_BIN="$TOOLCHAIN/llvm-ar"
           if [ ! -x "$LINKER" ] || [ ! -x "$AR_BIN" ]; then
-            echo "FATAL: Missing NDK clang/ar in $TOOLCHAIN"
+            echo "FATAL: Missing NDK API-28 clang/ar in $TOOLCHAIN"
             exit 1
           fi
 
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER"
           export CC_aarch64_linux_android="$LINKER"
           export AR_aarch64_linux_android="$AR_BIN"
+          export RUSTFLAGS="-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed -C link-arg=-Wl,-z,max-page-size=16384"
 
           cargo build --package ve-android --target aarch64-linux-android --release
 
@@ -126,7 +127,7 @@ jobs:
           mkdir -p "$JNI"
           cp target/aarch64-linux-android/release/libmagma_engine.so "$JNI/libmagma_engine.so"
 
-      - name: Strict Zero-C-Bloat ELF & JNI Symbol Gate
+      - name: Strict Zero-C-Bloat, 16KB Page Alignment & JNI Symbol Gate
         run: |
           set -euo pipefail
           SO="android/app/src/main/jniLibs/arm64-v8a/libmagma_engine.so"
@@ -136,6 +137,13 @@ jobs:
           fi
           if ! file "$SO" | grep -q "ARM aarch64"; then
             echo "FATAL: $SO is not ARM64 ELF"
+            exit 1
+          fi
+
+          echo "=== 16KB Page Alignment Check (Android 15/16/17+) ==="
+          readelf -l "$SO" | grep -E "LOAD" || true
+          if ! readelf -l "$SO" | grep "LOAD" | grep -Eq "0x(4000|10000)"; then
+            echo "FATAL: $SO is NOT 16KB page aligned!"
             exit 1
           fi
 
@@ -152,7 +160,7 @@ jobs:
           done
 
           for sym in \
-            Java_com_amaane_magma_MainActivity_nativeProbeHardware \
+            Java_com_amaane_magma_MainActivity_nativeInitM1 \
             Java_com_amaane_magma_MainActivity_nativeStartVulkan \
             Java_com_amaane_magma_MainActivity_nativeStopVulkan \
             Java_com_amaane_magma_MainActivity_nativeGetTelemetry; do
@@ -164,12 +172,12 @@ jobs:
           done
 
           ls -lh "$SO"
-          echo "All ELF, NEEDED, and JNI symbol gates PASSED!"
+          echo "All ELF, 16KB alignment, NEEDED, and JNI symbol gates PASSED!"
 
-      - name: Setup Gradle 8.7 (Built-in Caching)
+      - name: Setup Gradle 8.9 (Built-in Caching)
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.7
+          gradle-version: 8.9
 
       - name: Decode Persistent Signing Keystore
         env:
@@ -183,7 +191,7 @@ jobs:
             exit 1
           fi
 
-      - name: Build Signed Release APK
+      - name: Build Ultra-Small Signed Release APK
         working-directory: android
         env:
           MAGMA_KEYSTORE_PATH: /tmp/magma-release.jks
@@ -194,7 +202,7 @@ jobs:
           set -euo pipefail
           gradle assembleRelease --build-cache --no-daemon
 
-      - name: Verify APK Signature (Persistent Key Check)
+      - name: Verify APK Signature & Size Report
         run: |
           set -euo pipefail
           APK="android/app/build/outputs/apk/release/app-release.apk"
@@ -208,9 +216,11 @@ jobs:
             exit 1
           fi
           "$APKSIGNER" verify --print-certs "$APK"
-          OUT="android/app/build/outputs/apk/release/Tensomic-Magma-M0-b${GITHUB_RUN_NUMBER}.apk"
+          OUT="android/app/build/outputs/apk/release/Tensomic-Magma-M1-b${GITHUB_RUN_NUMBER}.apk"
           cp "$APK" "$OUT"
+          echo "=== FINAL APK SIZE BREAKDOWN ==="
           ls -lh "$OUT"
+          unzip -l "$OUT"
 
       - name: Cleanup Keystore (Always)
         if: always()
@@ -219,6 +229,6 @@ jobs:
       - name: Publish Signed Release APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: m0-b${{ github.run_number }}
-          name: Tensomic Magma M0 #${{ github.run_number }}
-          files: android/app/build/outputs/apk/release/Tensomic-Magma-M0-b${{ github.run_number }}.apk
+          tag_name: m1-b${{ github.run_number }}
+          name: Tensomic Magma M1 #${{ github.run_number }}
+          files: android/app/build/outputs/apk/release/Tensomic-Magma-M1-b${{ github.run_number }}.apk

@@ -30,13 +30,13 @@ pub fn probe_vulkan() -> Result<VulkanProbeReport, String> {
     let instance = unsafe {
         entry
             .create_instance(&instance_ci, None)
-            .map_err(|e| format!("vkCreateInstance failed: {e:?}"))?
+            .map_err(|e| format!("vkCreateInstance err={}", e.as_raw()))?
     };
 
     let pdevices = unsafe {
         instance
             .enumerate_physical_devices()
-            .map_err(|e| format!("enumerate_physical_devices failed: {e:?}"))?
+            .map_err(|e| format!("enumerate_physical_devices err={}", e.as_raw()))?
     };
     let pdevice = *pdevices.first().ok_or("No Vulkan physical device found")?;
 
@@ -121,12 +121,9 @@ pub fn probe_vulkan() -> Result<VulkanProbeReport, String> {
 
 pub fn format_vulkan_report(r: &VulkanProbeReport) -> String {
     format!(
-        "=== VULKAN GPU SILICON ===\n\
-         GPU: {} (Vulkan {})\n\
-         DeviceLocal Heap: {} MB | Subgroup: {} | FP16 ALU: {}\n\
-         TBDR Lazy Tile SRAM: {} | Async Compute Queue: {}\n\
-         AHardwareBuffer Ext: {} | YCbCr Conv: {}\n\
-         MemoryBudget Ext: {} | GoogleDisplayTiming: {}\n",
+        "=== VULKAN GPU ({} | v{}) ===\n\
+         Heap:{}MB | Subgroup:{} | FP16:{} | LazyTile:{} | AsyncQ:{}\n\
+         AHB:{} | YCbCr:{} | MemBudget:{} | DisplayTiming:{}\n",
         r.device_name,
         r.api_version,
         r.total_device_local_mb,
