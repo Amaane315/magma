@@ -1,0 +1,152 @@
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::sync::OnceLock;
+
+pub const AIMAGE_FORMAT_PRIVATE: i32 = 0x22;
+pub const AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: u64 = 1u64 << 8;
+
+pub const AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC: u32 = 0;
+pub const AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM: u32 = 4;
+pub const AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
+pub const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
+pub const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct AMediaCodecBufferInfo {
+    pub offset: i32,
+    pub size: i32,
+    pub presentation_time_us: i64,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct AHardwareBufferDesc {
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub format: u32,
+    pub usage: u64,
+    pub stride: u32,
+    pub rfu0: u32,
+    pub rfu1: u64,
+}
+
+pub struct MediaNdkApi {
+    _lib_media: *mut c_void,
+    _lib_android: *mut c_void,
+
+    pub extractor_new: unsafe extern "C" fn() -> *mut c_void,
+    pub extractor_delete: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub extractor_set_data_source_fd: unsafe extern "C" fn(*mut c_void, c_int, i64, i64) -> i32,
+    pub extractor_get_track_count: unsafe extern "C" fn(*mut c_void) -> usize,
+    pub extractor_get_track_format: unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void,
+    pub extractor_select_track: unsafe extern "C" fn(*mut c_void, usize) -> i32,
+    pub extractor_seek_to: unsafe extern "C" fn(*mut c_void, i64, u32) -> i32,
+    pub extractor_read_sample_data: unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> isize,
+    pub extractor_get_sample_time: unsafe extern "C" fn(*mut c_void) -> i64,
+    pub extractor_advance: unsafe extern "C" fn(*mut c_void) -> bool,
+
+    pub format_delete: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub format_get_string: unsafe extern "C" fn(*mut c_void, *const c_char, *mut *const c_char) -> bool,
+    pub format_get_int32: unsafe extern "C" fn(*mut c_void, *const c_char, *mut i32) -> bool,
+    pub format_get_int64: unsafe extern "C" fn(*mut c_void, *const c_char, *mut i64) -> bool,
+
+    pub codec_create_decoder_by_type: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    pub codec_configure: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, u32) -> i32,
+    pub codec_start: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub codec_stop: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub codec_flush: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub codec_delete: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub codec_dequeue_input_buffer: unsafe extern "C" fn(*mut c_void, i64) -> isize,
+    pub codec_get_input_buffer: unsafe extern "C" fn(*mut c_void, usize, *mut usize) -> *mut u8,
+    pub codec_queue_input_buffer: unsafe extern "C" fn(*mut c_void, usize, i64, usize, u64, u32) -> i32,
+    pub codec_dequeue_output_buffer: unsafe extern "C" fn(*mut c_void, *mut AMediaCodecBufferInfo, i64) -> isize,
+    pub codec_release_output_buffer: unsafe extern "C" fn(*mut c_void, usize, bool) -> i32,
+
+    pub image_reader_new_with_usage: unsafe extern "C" fn(i32, i32, i32, u64, i32, *mut *mut c_void) -> i32,
+    pub image_reader_delete: unsafe extern "C" fn(*mut c_void),
+    pub image_reader_get_window: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32,
+    pub image_reader_acquire_latest_image: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32,
+    pub image_delete: unsafe extern "C" fn(*mut c_void),
+    pub image_get_hardware_buffer: unsafe extern "C" fn(*const c_void, *mut *mut c_void) -> i32,
+
+    pub ahb_describe: unsafe extern "C" fn(*const c_void, *mut AHardwareBufferDesc),
+}
+
+unsafe impl Send for MediaNdkApi {}
+unsafe impl Sync for MediaNdkApi {}
+
+static API: OnceLock<Result<MediaNdkApi, &'static str>> = OnceLock::new();
+
+unsafe fn load_sym<T>(lib: *mut c_void, name: &CStr) -> Result<T, &'static str> {
+    let ptr = unsafe { libc::dlsym(lib, name.as_ptr()) };
+    if ptr.is_null() {
+        return Err("dlsym_missing_media_symbol");
+    }
+    Ok(unsafe { core::mem::transmute_copy(&ptr) })
+}
+
+pub fn media_api() -> Result<&'static MediaNdkApi, &'static str> {
+    let res = API.get_or_init(|| unsafe {
+        let lib_media = libc::dlopen(c"libmediandk.so".as_ptr(), libc::RTLD_NOW);
+        if lib_media.is_null() {
+            return Err("dlopen_libmediandk_failed");
+        }
+        let lib_android = libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW);
+        if lib_android.is_null() {
+            libc::dlclose(lib_media);
+            return Err("dlopen_libandroid_failed");
+        }
+
+        let loaded = (|| -> Result<MediaNdkApi, &'static str> {
+            Ok(MediaNdkApi {
+                _lib_media: lib_media,
+                _lib_android: lib_android,
+                extractor_new: load_sym(lib_media, c"AMediaExtractor_new")?,
+                extractor_delete: load_sym(lib_media, c"AMediaExtractor_delete")?,
+                extractor_set_data_source_fd: load_sym(lib_media, c"AMediaExtractor_setDataSourceFd")?,
+                extractor_get_track_count: load_sym(lib_media, c"AMediaExtractor_getTrackCount")?,
+                extractor_get_track_format: load_sym(lib_media, c"AMediaExtractor_getTrackFormat")?,
+                extractor_select_track: load_sym(lib_media, c"AMediaExtractor_selectTrack")?,
+                extractor_seek_to: load_sym(lib_media, c"AMediaExtractor_seekTo")?,
+                extractor_read_sample_data: load_sym(lib_media, c"AMediaExtractor_readSampleData")?,
+                extractor_get_sample_time: load_sym(lib_media, c"AMediaExtractor_getSampleTime")?,
+                extractor_advance: load_sym(lib_media, c"AMediaExtractor_advance")?,
+
+                format_delete: load_sym(lib_media, c"AMediaFormat_delete")?,
+                format_get_string: load_sym(lib_media, c"AMediaFormat_getString")?,
+                format_get_int32: load_sym(lib_media, c"AMediaFormat_getInt32")?,
+                format_get_int64: load_sym(lib_media, c"AMediaFormat_getInt64")?,
+
+                codec_create_decoder_by_type: load_sym(lib_media, c"AMediaCodec_createDecoderByType")?,
+                codec_configure: load_sym(lib_media, c"AMediaCodec_configure")?,
+                codec_start: load_sym(lib_media, c"AMediaCodec_start")?,
+                codec_stop: load_sym(lib_media, c"AMediaCodec_stop")?,
+                codec_flush: load_sym(lib_media, c"AMediaCodec_flush")?,
+                codec_delete: load_sym(lib_media, c"AMediaCodec_delete")?,
+                codec_dequeue_input_buffer: load_sym(lib_media, c"AMediaCodec_dequeueInputBuffer")?,
+                codec_get_input_buffer: load_sym(lib_media, c"AMediaCodec_getInputBuffer")?,
+                codec_queue_input_buffer: load_sym(lib_media, c"AMediaCodec_queueInputBuffer")?,
+                codec_dequeue_output_buffer: load_sym(lib_media, c"AMediaCodec_dequeueOutputBuffer")?,
+                codec_release_output_buffer: load_sym(lib_media, c"AMediaCodec_releaseOutputBuffer")?,
+
+                image_reader_new_with_usage: load_sym(lib_media, c"AImageReader_newWithUsage")?,
+                image_reader_delete: load_sym(lib_media, c"AImageReader_delete")?,
+                image_reader_get_window: load_sym(lib_media, c"AImageReader_getWindow")?,
+                image_reader_acquire_latest_image: load_sym(lib_media, c"AImageReader_acquireLatestImage")?,
+                image_delete: load_sym(lib_media, c"AImage_delete")?,
+                image_get_hardware_buffer: load_sym(lib_media, c"AImage_getHardwareBuffer")?,
+
+                ahb_describe: load_sym(lib_android, c"AHardwareBuffer_describe")?,
+            })
+        })();
+
+        if loaded.is_err() {
+            libc::dlclose(lib_media);
+            libc::dlclose(lib_android);
+        }
+        loaded
+    });
+    res.as_ref().map_err(|e| *e)
+}

@@ -1,6 +1,9 @@
 use crate::choreographer::ChoreographerPacer;
 use crate::ui::{MAX_UI_QUADS, TimelineState, UiPushConstants, UiQuad};
+use crate::video_pass::{VideoPushConstants, VideoVulkanPass};
 use ash::vk;
+use std::ffi::CStr;
+use ve_media::DecodedVideoFrame;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -141,20 +144,51 @@ pub fn run_m2_loop(
 
     let use_gpu_ts = ts_valid_bits > 0 && timestamp_period > 0.0;
 
+    let avail_exts = unsafe {
+        instance
+            .enumerate_device_extension_properties(pdevice)
+            .unwrap_or_default()
+    };
+    let has_dev_ext = |target: &str| -> bool {
+        avail_exts.iter().any(|e| {
+            unsafe { CStr::from_ptr(e.extension_name.as_ptr()) }.to_string_lossy() == target
+        })
+    };
+    let ahb_supported = has_dev_ext("VK_ANDROID_external_memory_android_hardware_buffer");
+    let foreign_supported = has_dev_ext("VK_EXT_queue_family_foreign");
+
+    let mut dev_exts = vec![ash::khr::swapchain::NAME.as_ptr()];
+    if ahb_supported {
+        dev_exts.push(ash::android::external_memory_android_hardware_buffer::NAME.as_ptr());
+    }
+    if foreign_supported {
+        dev_exts.push(c"VK_EXT_queue_family_foreign".as_ptr());
+    }
+
+    let mut ycbcr_feat =
+        vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default().sampler_ycbcr_conversion(true);
+
     let priorities = [1.0f32];
     let q_ci = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(q_family)
         .queue_priorities(&priorities)];
-    let dev_exts = [ash::khr::swapchain::NAME.as_ptr()];
-    let dev_ci = vk::DeviceCreateInfo::default()
+    let mut dev_ci = vk::DeviceCreateInfo::default()
         .queue_create_infos(&q_ci)
         .enabled_extension_names(&dev_exts);
+    if ahb_supported {
+        dev_ci = dev_ci.push_next(&mut ycbcr_feat);
+    }
 
     let device = unsafe {
         instance
             .create_device(pdevice, &dev_ci, None)
             .map_err(|e| format!("create_device err={}", e.as_raw()))?
     };
+    klog::log(
+        KLevel::Info,
+        "VK-VID",
+        &format!("Device AHB-ZeroCopy={ahb_supported} ForeignQ={foreign_supported}"),
+    );
     let queue = unsafe { device.get_device_queue(q_family, 0) };
     let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
 
@@ -527,6 +561,15 @@ pub fn run_m2_loop(
         });
     }
 
+    let _ = timeline.ensure_video_player(little_core_id);
+    let mut video_pass = if ahb_supported {
+        Some(VideoVulkanPass::new(&instance, &device, mem_props, render_pass, extent))
+    } else {
+        None
+    };
+    let mut in_flight_frames: [Option<Arc<DecodedVideoFrame>>; MAX_FRAMES_IN_FLIGHT] = [None, None];
+    let mut video_err_logged = false;
+
     let start_ticks = read_ticks();
     let mut frame_idx: u64 = 0;
     let mut slot: usize = 0;
@@ -564,6 +607,8 @@ pub fn run_m2_loop(
             let _ = device.wait_for_fences(&[fence], true, u64::MAX);
             let _ = device.reset_fences(&[fence]);
         }
+        // Release previous slot's AImage safely now that GPU fence completed
+        in_flight_frames[slot] = None;
 
         if frame_idx >= MAX_FRAMES_IN_FLIGHT as u64 {
             if let Some(qp) = ts_pool {
@@ -614,6 +659,59 @@ pub fn run_m2_loop(
             )
         };
 
+        let active_vframe = timeline.sync_video_and_get_frame();
+        let mut prepared_video = None;
+        let mut video_pc_opt: Option<VideoPushConstants> = None;
+
+        if let (Some(vp), Some(vf)) = (video_pass.as_mut(), active_vframe.as_ref()) {
+            match vp.prepare_frame(&device, vf) {
+                Ok(prep) => {
+                    let prect = timeline.preview_rect(logical_width as f32, logical_height as f32);
+                    let vrot_mode: u32 = match ((vf.rotation_deg % 360) + 360) % 360 {
+                        90 => 1,
+                        180 => 2,
+                        270 => 3,
+                        _ => 0,
+                    };
+                    let (disp_w, disp_h) = if vrot_mode == 1 || vrot_mode == 3 {
+                        (vf.height.max(1) as f32, vf.width.max(1) as f32)
+                    } else {
+                        (vf.width.max(1) as f32, vf.height.max(1) as f32)
+                    };
+                    let canvas_ar = prect[2] / prect[3].max(1.0);
+                    let video_ar = disp_w / disp_h.max(1.0);
+                    let (fit_x, fit_y) = if video_ar > canvas_ar {
+                        (1.0, canvas_ar / video_ar)
+                    } else {
+                        (video_ar / canvas_ar, 1.0)
+                    };
+                    let u_scale = (vf.width as f32 / vf.ahb_width.max(1) as f32).clamp(0.01, 1.0);
+                    let v_scale = (vf.height as f32 / vf.ahb_height.max(1) as f32).clamp(0.01, 1.0);
+
+                    video_pc_opt = Some(VideoPushConstants {
+                        rect: prect,
+                        viewport: [
+                            logical_width as f32,
+                            logical_height as f32,
+                            pre_rot_mode as f32,
+                            vrot_mode as f32,
+                        ],
+                        uv_crop: [u_scale, v_scale, fit_x, fit_y],
+                        fx_color: pc.fx_color,
+                        fx_geom: [pc.fx_geom[0], pc.fx_geom[1], 7.0, 0.0],
+                    });
+                    prepared_video = Some(prep);
+                    in_flight_frames[slot] = Some(Arc::clone(vf));
+                }
+                Err(e) => {
+                    if !video_err_logged {
+                        video_err_logged = true;
+                        klog::log(KLevel::Err, "VK-VID", &format!("prepare_frame failed: {e}"));
+                    }
+                }
+            }
+        }
+
         let clear = [vk::ClearValue {
             color: vk::ClearColorValue {
                 float32: [0.035, 0.035, 0.042, 1.0],
@@ -630,6 +728,37 @@ pub fn run_m2_loop(
             if let Some(qp) = ts_pool {
                 device.cmd_reset_query_pool(cmd, qp, q_base, 2);
                 device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, qp, q_base);
+            }
+
+            if let Some(ref pv) = prepared_video {
+                let barrier = [vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .old_layout(if pv.already_initialized {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::UNDEFINED
+                    })
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(pv.image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &barrier,
+                );
             }
 
             let rp_begin = vk::RenderPassBeginInfo::default()
@@ -654,6 +783,31 @@ pub fn run_m2_loop(
             let offsets = [(slot as vk::DeviceSize) * slot_bytes];
             device.cmd_bind_vertex_buffers(cmd, 0, &vbufs, &offsets);
             device.cmd_draw(cmd, 6, quad_count, 0, 0);
+
+            if let (Some(pv), Some(vpc)) = (prepared_video.as_ref(), video_pc_opt.as_ref()) {
+                let vpc_bytes = core::slice::from_raw_parts(
+                    (vpc as *const VideoPushConstants) as *const u8,
+                    core::mem::size_of::<VideoPushConstants>(),
+                );
+                let sets = [pv.desc_set];
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pv.pipeline);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pv.pipeline_layout,
+                    0,
+                    &sets,
+                    &[],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    pv.pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    vpc_bytes,
+                );
+                device.cmd_draw(cmd, 6, 1, 0, 0);
+            }
 
             device.cmd_end_render_pass(cmd);
 
@@ -724,6 +878,10 @@ pub fn run_m2_loop(
 
     unsafe {
         let _ = device.device_wait_idle();
+        in_flight_frames = [None, None];
+        if let Some(mut vp) = video_pass.take() {
+            vp.destroy(&device);
+        }
         if let Some(qp) = ts_pool {
             device.destroy_query_pool(qp, None);
         }

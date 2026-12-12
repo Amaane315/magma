@@ -1,6 +1,7 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use ve_diag::{KLevel, klog};
+use ve_media::{DecodedVideoFrame, VideoPlayer};
 
 pub const MAX_UI_QUADS: usize = 512;
 
@@ -78,6 +79,7 @@ struct EditorDoc {
     undo_stack: Vec<Vec<TimelineClip>>,
     next_id: u32,
     selected_id: Option<u32>,
+    active_video_clip_id: Option<u32>,
     active_tool: u32, // 0=CUT, 1=FX, 2=3D, 3=LUT, 4=AUD
     timeline_len_sec: f32,
     playhead_sec: f32,
@@ -163,6 +165,7 @@ impl EditorDoc {
             undo_stack: Vec::new(),
             next_id: 8,
             selected_id: Some(3),
+            active_video_clip_id: None,
             active_tool: 0,
             timeline_len_sec: 30.0,
             playhead_sec: 4.0,
@@ -202,9 +205,10 @@ impl EditorDoc {
 
 pub struct TimelineState {
     pub mode: AtomicU32,
-    pub dirty: AtomicBool,
+    pub dirty: Arc<AtomicBool>,
     pub last_width: AtomicU32,
     pub last_height: AtomicU32,
+    video_player: OnceLock<Arc<VideoPlayer>>,
     doc: Mutex<EditorDoc>,
 }
 
@@ -218,9 +222,10 @@ impl TimelineState {
     pub fn new() -> Self {
         Self {
             mode: AtomicU32::new(EngineMode::LiveTimeline as u32),
-            dirty: AtomicBool::new(true),
+            dirty: Arc::new(AtomicBool::new(true)),
             last_width: AtomicU32::new(2293),
             last_height: AtomicU32::new(1080),
+            video_player: OnceLock::new(),
             doc: Mutex::new(EditorDoc::default_project()),
         }
     }
@@ -315,10 +320,67 @@ impl TimelineState {
                 seed: id as f32,
             });
             g.selected_id = Some(id);
+            g.active_video_clip_id = Some(id);
             msg = format!("Imported #{id} '{name}' ({width}x{height}, {dur:.1}s) -> V1 @ {start:.1}s");
         }
         self.dirty.store(true, Ordering::Release);
         msg
+    }
+
+    pub fn ensure_video_player(&self, little_core_id: usize) -> Arc<VideoPlayer> {
+        Arc::clone(
+            self.video_player
+                .get_or_init(|| Arc::new(VideoPlayer::spawn(little_core_id, Arc::clone(&self.dirty)))),
+        )
+    }
+
+    pub fn attach_video_fd(&self, fd: i32, name: &str) {
+        let clip_start = self
+            .doc
+            .lock()
+            .ok()
+            .and_then(|g| {
+                let cid = g.active_video_clip_id?;
+                g.clips.iter().find(|c| c.id == cid).map(|c| c.start_sec)
+            })
+            .unwrap_or(0.0);
+        let player = self.ensure_video_player(0);
+        if let Err(e) = player.load_fd(fd, name.to_string(), clip_start) {
+            klog::log(KLevel::Err, "VPU", &format!("attach_video_fd failed: {e}"));
+        }
+    }
+
+    pub fn sync_video_and_get_frame(&self) -> Option<Arc<DecodedVideoFrame>> {
+        let player = self.video_player.get()?;
+        let (ph, clip_start, playing) = if let Ok(g) = self.doc.lock() {
+            let cs = g
+                .active_video_clip_id
+                .and_then(|cid| g.clips.iter().find(|c| c.id == cid).map(|c| c.start_sec))
+                .unwrap_or(0.0);
+            (g.playhead_sec, cs, g.playing)
+        } else {
+            (0.0, 0.0, false)
+        };
+        player.sync_timeline(ph, clip_start, playing);
+        player.latest_frame()
+    }
+
+    pub fn preview_rect(&self, width: f32, height: f32) -> [f32; 4] {
+        let pad = (height * 0.012).clamp(8.0, 16.0);
+        let top_reserved = height * 0.085;
+        let tl_top = height * 0.56;
+        let rail_w = width * 0.062;
+        let avail_h = (tl_top - top_reserved - pad * 2.0).max(60.0);
+        let max_cw = (width - rail_w * 2.0 - pad * 4.0).max(100.0);
+        let mut cw = avail_h * (16.0 / 9.0);
+        let mut ch = avail_h;
+        if cw > max_cw {
+            cw = max_cw;
+            ch = cw * (9.0 / 16.0);
+        }
+        let cx = (width - cw) * 0.5;
+        let cy = top_reserved + pad + (avail_h - ch) * 0.5;
+        [cx, cy, cw, ch]
     }
 
     pub fn editor_action(&self, action_id: i32, value: f32) -> String {

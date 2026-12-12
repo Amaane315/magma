@@ -339,7 +339,9 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeImportVideoFd<'l
                             mode_tag
                         ),
                     );
-                    timeline().add_imported_clip(&clip_name, info.duration_sec, info.width, info.height)
+                    let imported_msg = timeline().add_imported_clip(&clip_name, info.duration_sec, info.width, info.height);
+                    timeline().attach_video_fd(fd, &clip_name);
+                    imported_msg
                 }
                 Err(e) => {
                     klog::log(KLevel::Warn, "MP4", &format!("Probe '{}' failed: {e}", clip_name));

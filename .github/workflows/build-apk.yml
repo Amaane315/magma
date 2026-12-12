@@ -100,6 +100,8 @@ jobs:
           SH="engine/ve-vulkan/shaders"
           glslangValidator -V "$SH/sdf_ui.vert" -o "$SH/sdf_ui_vert.spv"
           glslangValidator -V "$SH/sdf_ui.frag" -o "$SH/sdf_ui_frag.spv"
+          glslangValidator -V "$SH/video_quad.vert" -o "$SH/video_quad_vert.spv"
+          glslangValidator -V "$SH/video_quad.frag" -o "$SH/video_quad_frag.spv"
           ls -lh "$SH"/*.spv
 
       - name: Compile Magma Native Engine (Android 9–17+ arm64-v8a, 16KB Aligned)

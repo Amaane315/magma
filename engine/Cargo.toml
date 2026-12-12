@@ -5,6 +5,7 @@ members = [
     "ve-diag",
     "ve-mem",
     "ve-sched",
+    "ve-media",
     "ve-vulkan",
     "ve-android",
 ]

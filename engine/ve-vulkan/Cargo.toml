@@ -8,3 +8,4 @@ ash.workspace = true
 libc.workspace = true
 ve-hal = { path = "../ve-hal" }
 ve-diag = { path = "../ve-diag" }
+ve-media = { path = "../ve-media" }
