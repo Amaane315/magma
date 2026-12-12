@@ -514,26 +514,29 @@ impl TimelineState {
                 }
                 2 => {
                     let dx_sec = (x - g.drag_start_x) * px_to_sec;
+                    let orig_start = g.drag_orig_start;
+                    let orig_dur = g.drag_orig_dur;
+                    let tl_len = g.timeline_len_sec;
                     match g.drag {
                         DragMode::Scrub => {
-                            g.playhead_sec = ((x - track_left) * px_to_sec).clamp(0.0, g.timeline_len_sec);
+                            g.playhead_sec = ((x - track_left) * px_to_sec).clamp(0.0, tl_len);
                         }
                         DragMode::MoveClip(id) => {
                             if let Some(c) = g.clips.iter_mut().find(|c| c.id == id) {
-                                c.start_sec = (g.drag_orig_start + dx_sec).clamp(0.0, g.timeline_len_sec - 0.5);
+                                c.start_sec = (orig_start + dx_sec).clamp(0.0, (tl_len - 0.5).max(0.0));
                             }
                         }
                         DragMode::TrimLeft(id) => {
                             if let Some(c) = g.clips.iter_mut().find(|c| c.id == id) {
-                                let max_shift = (g.drag_orig_dur - 0.4).max(0.0);
-                                let shift = dx_sec.clamp(-g.drag_orig_start, max_shift);
-                                c.start_sec = g.drag_orig_start + shift;
-                                c.duration_sec = (g.drag_orig_dur - shift).max(0.4);
+                                let max_shift = (orig_dur - 0.4).max(0.0);
+                                let shift = dx_sec.clamp(-orig_start, max_shift);
+                                c.start_sec = orig_start + shift;
+                                c.duration_sec = (orig_dur - shift).max(0.4);
                             }
                         }
                         DragMode::TrimRight(id) => {
                             if let Some(c) = g.clips.iter_mut().find(|c| c.id == id) {
-                                c.duration_sec = (g.drag_orig_dur + dx_sec).clamp(0.4, g.timeline_len_sec);
+                                c.duration_sec = (orig_dur + dx_sec).clamp(0.4, tl_len);
                             }
                         }
                         DragMode::None => {}
