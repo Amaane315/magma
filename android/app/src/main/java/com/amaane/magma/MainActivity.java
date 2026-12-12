@@ -665,8 +665,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final java.util.function.Consumer<String> runShell = (c) -> {
             shellMode = true;
             String out = nativeExecKernelCmd(c);
-            consoleView.setText("$ " + c + "
-" + out);
+            consoleView.setText("$ " + c + "\n" + out);
             consoleScroll.post(() -> consoleScroll.fullScroll(View.FOCUS_UP));
         };
         kShellBar.addView(makeBtn("RUN", "#CC225036", v -> runShell.accept(cmdInput.getText().toString())));

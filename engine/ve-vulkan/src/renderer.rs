@@ -912,7 +912,7 @@ pub fn run_m2_loop(
 
     unsafe {
         let _ = device.device_wait_idle();
-        in_flight_frames = [None, None];
+        drop(in_flight_frames);
         if let Some(mut vp) = video_pass.take() {
             vp.destroy(&device);
         }

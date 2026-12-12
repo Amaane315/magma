@@ -686,8 +686,8 @@ impl TimelineState {
                         if g.redo_stack.len() >= 24 {
                             g.redo_stack.remove(0);
                         }
-                        g.redo_stack.push(g.clips.clone());
-                        g.clips = prev;
+                        let cur = core::mem::replace(&mut g.clips, prev);
+                        g.redo_stack.push(cur);
                         g.selected_id = g.clips.first().map(|c| c.id);
                         g.recalc_timeline_len();
                         msg = format!("Undo (stack:{}/{})", g.undo_stack.len(), g.redo_stack.len());
@@ -701,8 +701,8 @@ impl TimelineState {
                         if g.undo_stack.len() >= 24 {
                             g.undo_stack.remove(0);
                         }
-                        g.undo_stack.push(g.clips.clone());
-                        g.clips = next;
+                        let cur = core::mem::replace(&mut g.clips, next);
+                        g.undo_stack.push(cur);
                         g.selected_id = g.clips.first().map(|c| c.id);
                         g.recalc_timeline_len();
                         msg = format!("Redo (stack:{}/{})", g.undo_stack.len(), g.redo_stack.len());
