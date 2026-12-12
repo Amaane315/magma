@@ -261,8 +261,9 @@ impl FpsMonitor {
                 g.temp_base_c = temp_c;
             } else {
                 let dt_sec = ticks_to_ns(now.saturating_sub(g.temp_base_ticks)) as f32 / 1e9;
-                if dt_sec >= 10.0 {
-                    g.temp_slope_cpm = ((temp_c - g.temp_base_c) / dt_sec) * 60.0;
+                if dt_sec >= 12.0 {
+                    let raw = (((temp_c - g.temp_base_c) / dt_sec) * 60.0).clamp(-15.0, 25.0);
+                    g.temp_slope_cpm = g.temp_slope_cpm * 0.65 + raw * 0.35;
                     g.temp_base_c = temp_c;
                     g.temp_base_ticks = now;
                 }

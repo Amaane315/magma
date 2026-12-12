@@ -438,7 +438,7 @@ impl ActiveAudio {
                     let scaled = (s * g).clamp(-32768.0, 32767.0) as i16;
                     self.pcm_scratch.push(scaled);
                 }
-                let _ = unsafe {
+                let wres = unsafe {
                     (self.a_api.write_stream)(
                         self.stream,
                         self.pcm_scratch.as_ptr() as *const c_void,
@@ -446,6 +446,9 @@ impl ActiveAudio {
                         40_000_000,
                     )
                 };
+                if wres < 0 {
+                    klog::log(KLevel::Warn, "AAUDIO", &format!("AAudioStream_write err={wres}"));
+                }
                 let dt_us = ticks_to_ns(read_ticks().saturating_sub(t0)) / 1_000;
                 klog::record_stage_us("AUD_OUT", dt_us);
             }

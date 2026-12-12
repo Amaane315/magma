@@ -783,33 +783,20 @@ impl VideoPlayer {
         if unsafe { libc::fstat(raw_fd, &mut st) } != 0 {
             return Err("fstat failed".to_string());
         }
-        let dup_fd = unsafe { libc::dup(raw_fd) };
-        if dup_fd < 0 {
-            return Err("dup(fd) failed".to_string());
-        }
-
         // Atomically invalidate any previous proxy builder
         let my_proxy_gen = self.shared.proxy_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.shared.proxy_pct.store(255, Ordering::Relaxed);
-
         let video_gen = self.shared.gen_counter.fetch_add(1, Ordering::AcqRel);
-        let load = PendingLoad {
-            dup_fd,
-            file_size: st.st_size as i64,
-            name: name.clone(),
-            video_gen,
-            is_proxy: false,
-        };
-        if let Ok(mut g) = self.shared.pending_load.lock() {
-            if let Some(old) = g.replace(load) {
-                unsafe { libc::close(old.dup_fd) };
-            }
-        }
 
+        // For 4K (>1080p) clips, dedicate 100% CPU & thermal budget to the 2x-GOP HW Proxy
+        // instead of spawning a 3rd 4K SW decoder that causes 61C throttling!
         if auto_proxy {
             if let Some(dir) = cache_dir {
                 let pxy_dup = unsafe { libc::dup(raw_fd) };
                 if pxy_dup >= 0 {
+                    if let Ok(mut lf) = self.shared.latest_frame.lock() {
+                        *lf = None;
+                    }
                     self.spawn_proxy_builder(
                         pxy_dup,
                         st.st_size as i64,
@@ -818,7 +805,25 @@ impl VideoPlayer {
                         video_gen,
                         my_proxy_gen,
                     );
+                    return Ok(video_gen);
                 }
+            }
+        }
+
+        let dup_fd = unsafe { libc::dup(raw_fd) };
+        if dup_fd < 0 {
+            return Err("dup(fd) failed".to_string());
+        }
+        let load = PendingLoad {
+            dup_fd,
+            file_size: st.st_size as i64,
+            name,
+            video_gen,
+            is_proxy: false,
+        };
+        if let Ok(mut g) = self.shared.pending_load.lock() {
+            if let Some(old) = g.replace(load) {
+                unsafe { libc::close(old.dup_fd) };
             }
         }
         Ok(video_gen)

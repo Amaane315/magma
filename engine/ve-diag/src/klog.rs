@@ -6,7 +6,7 @@ use ve_hal::timer::{read_ticks, ticks_to_ns};
 
 const RING_CAP: usize = 512;
 const MSG_CAP: usize = 168;
-const MAX_STAGES: usize = 12;
+const MAX_STAGES: usize = 20;
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,10 +49,6 @@ impl<const N: usize> StackBuf<N> {
 
     pub fn as_bytes(&self) -> &[u8] {
         &self.buf[..self.len]
-    }
-
-    pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
 }
 
@@ -274,27 +270,46 @@ pub fn record_stage_us(stage_name: &str, dt_us: u64) {
 }
 
 pub fn format_stage_summary() -> String {
-    let mut out = String::with_capacity(512);
-    out.push_str("--- MAGMA KTRACE STAGE PROFILER ---\n");
+    let mut out = String::with_capacity(1024);
+    out.push_str("--- MAGMA KERNEL v7 KTRACE BOTTLENECK PROFILER ---\n");
     if let Ok(g) = ring().lock() {
-        let mut any = false;
-        for s in &g.stages {
-            if !s.used || s.count == 0 {
-                continue;
-            }
-            any = true;
+        let mut active: Vec<StageStat> = g
+            .stages
+            .iter()
+            .copied()
+            .filter(|s| s.used && s.count > 0)
+            .collect();
+        if active.is_empty() {
+            out.push_str("  (no media/proxy spans recorded yet)\n");
+            return out;
+        }
+        active.sort_by(|a, b| b.total_us.cmp(&a.total_us));
+        let grand_tot = active.iter().map(|s| s.total_us).sum::<u64>().max(1);
+
+        if let Some(top) = active.first() {
+            let nm = core::str::from_utf8(&top.name).unwrap_or("STAGE").trim();
+            let pct = (top.total_us as f64 * 100.0) / grand_tot as f64;
+            let _ = writeln!(
+                out,
+                "  TOP BOTTLENECK: {} ({:.1}% of {:.2}s tracked | max={:.2}ms)",
+                nm,
+                pct,
+                grand_tot as f64 / 1e6,
+                top.max_us as f64 / 1000.0
+            );
+        }
+
+        for s in active {
             let nm = core::str::from_utf8(&s.name).unwrap_or("STAGE     ");
             let avg_ms = (s.total_us as f64 / s.count as f64) / 1000.0;
             let max_ms = s.max_us as f64 / 1000.0;
             let tot_s = s.total_us as f64 / 1_000_000.0;
+            let pct = (s.total_us as f64 * 100.0) / grand_tot as f64;
             let _ = writeln!(
                 out,
-                "  {nm} | n={:<5} avg={:>6.2}ms max={:>6.2}ms tot={:>5.2}s",
-                s.count, avg_ms, max_ms, tot_s
+                "  {nm} | {:>4.1}% | n={:<5} avg={:>6.2}ms max={:>7.2}ms tot={:>5.2}s",
+                pct, s.count, avg_ms, max_ms, tot_s
             );
-        }
-        if !any {
-            out.push_str("  (no media/proxy spans recorded yet)\n");
         }
     }
     out

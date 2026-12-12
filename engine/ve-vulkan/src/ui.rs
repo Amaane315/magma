@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use ve_diag::{KLevel, klog};
-use ve_media::{DecodedVideoFrame, VideoPlayer, VpuStats};
+use ve_media::{AudioPlayer, AudioStats, DecodedVideoFrame, VideoPlayer, VpuStats};
 
 pub const MAX_UI_QUADS: usize = 512;
 
@@ -270,6 +270,7 @@ pub struct TimelineState {
     pub last_width: AtomicU32,
     pub last_height: AtomicU32,
     video_player: OnceLock<Arc<VideoPlayer>>,
+    audio_player: OnceLock<Arc<AudioPlayer>>,
     doc: Mutex<EditorDoc>,
 }
 
@@ -287,6 +288,7 @@ impl TimelineState {
             last_width: AtomicU32::new(2293),
             last_height: AtomicU32::new(1080),
             video_player: OnceLock::new(),
+            audio_player: OnceLock::new(),
             doc: Mutex::new(EditorDoc::empty_project()),
         }
     }
@@ -310,8 +312,19 @@ impl TimelineState {
         }
     }
 
+    pub fn is_proxy_building(&self) -> bool {
+        self.video_player
+            .get()
+            .map(|p| p.stats().proxy_pct <= 100)
+            .unwrap_or(false)
+    }
+
     pub fn is_actively_rendering(&self) -> bool {
         if self.get_mode() == EngineMode::IdleShell {
+            return false;
+        }
+        // iOS Thermal Guard: pause 60Hz render burn while 4K Turbo Proxy builds!
+        if self.is_proxy_building() {
             return false;
         }
         if let Ok(g) = self.doc.lock() {
@@ -322,6 +335,9 @@ impl TimelineState {
     }
 
     pub fn advance_playback(&self, dt_sec: f32) {
+        if self.is_proxy_building() {
+            return;
+        }
         if let Ok(mut g) = self.doc.lock() {
             if g.playing && g.drag == DragMode::None && self.get_mode() == EngineMode::LiveTimeline {
                 if g.clips.is_empty() {
@@ -348,6 +364,13 @@ impl TimelineState {
                 proxy_pct: 255,
                 ..VpuStats::default()
             })
+    }
+
+    pub fn audio_stats(&self) -> AudioStats {
+        self.audio_player
+            .get()
+            .map(|a| a.stats())
+            .unwrap_or_default()
     }
 
     pub fn push_constants(
@@ -386,9 +409,9 @@ impl TimelineState {
         if let Ok(g) = self.doc.lock() {
             let ph = g.playhead_sec;
             let mins = (ph / 60.0) as u32;
-            let secs = ph % 60.0;
+            let secs_i = (ph % 60.0) as u32;
             let tot_m = (g.timeline_len_sec / 60.0) as u32;
-            let tot_s = g.timeline_len_sec % 60.0;
+            let tot_s = (g.timeline_len_sec % 60.0) as u32;
             let state = if g.playing { ">" } else { "||" };
             let page_tag = match g.page {
                 StudioPage::Media => "MEDIA",
@@ -404,7 +427,7 @@ impl TimelineState {
                 .map(|p| {
                     let s = p.stats();
                     if s.proxy_pct <= 100 {
-                        format!("PROXY:{}% VID:{:.1}fps", s.proxy_pct, s.video_fps)
+                        format!("TURBO-PROXY:{}%", s.proxy_pct)
                     } else if s.active {
                         let m = if s.is_proxy {
                             "PROXY-HW"
@@ -413,14 +436,20 @@ impl TimelineState {
                         } else {
                             "HW"
                         };
-                        format!("VID:{:.1}fps({m})", s.video_fps)
+                        format!("VID:{:.0}fps({m})", s.video_fps)
                     } else {
                         "NO-MEDIA".to_string()
                     }
                 })
                 .unwrap_or_else(|| "NO-MEDIA".to_string());
+            let aud = self.audio_stats();
+            let aud_tag = if aud.active {
+                if g.fx.audio_muted { "AUD:M" } else { "AUD:ON" }
+            } else {
+                "AUD:-"
+            };
             format!(
-                "[{page_tag}] {state} {mins:02}:{secs:05.2}/{tot_m:02}:{tot_s:04.1} | {vid_tag} | T:{} C:{}",
+                "[{page_tag}] {state} {mins:02}:{secs_i:02}/{tot_m:02}:{tot_s:02} | {vid_tag} {aud_tag} | T:{} C:{}",
                 g.tracks.len(),
                 g.clips.len()
             )
@@ -474,9 +503,9 @@ impl TimelineState {
             g.playhead_sec = start;
             g.playing = true;
             let pxy_note = if width.max(height) > 1920 {
-                " [Auto 720p HW Proxy Started]"
+                " [Turbo 540p HW Proxy Started]"
             } else {
-                " [HW Zero-Copy]"
+                " [HW Zero-Copy + AAudio]"
             };
             msg = format!("Loaded #{id} '{name}' ({width}x{height}, {dur:.1}s){pxy_note}");
         }
@@ -484,7 +513,12 @@ impl TimelineState {
         msg
     }
 
+    pub fn ensure_audio_player(&self) -> Arc<AudioPlayer> {
+        Arc::clone(self.audio_player.get_or_init(|| Arc::new(AudioPlayer::spawn())))
+    }
+
     pub fn ensure_video_player(&self, little_core_id: usize) -> Arc<VideoPlayer> {
+        let _ = self.ensure_audio_player();
         Arc::clone(
             self.video_player
                 .get_or_init(|| Arc::new(VideoPlayer::spawn(little_core_id, Arc::clone(&self.dirty)))),
@@ -498,6 +532,7 @@ impl TimelineState {
         if let Err(e) = player.load_fd(fd, name.to_string(), auto_proxy, cache_dir.as_deref()) {
             klog::log(KLevel::Err, "VPU", &format!("attach_video_fd failed: {e}"));
         }
+        self.ensure_audio_player().load_fd(fd, name.to_string());
     }
 
     pub fn purge_tmp_proxies(&self) {
@@ -507,18 +542,35 @@ impl TimelineState {
     }
 
     pub fn sync_video_and_get_frame(&self) -> Option<Arc<DecodedVideoFrame>> {
-        let player = self.video_player.get()?;
-        let (src_sec_opt, playing, scrubbing) = if let Ok(g) = self.doc.lock() {
+        let pxy_busy = self.is_proxy_building();
+        let (src_sec_opt, playing, scrubbing, gain, muted) = if let Ok(g) = self.doc.lock() {
+            let a_trk_muted = g
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Audio)
+                .all(|t| t.muted);
+            let m = g.fx.audio_muted || a_trk_muted;
             if let Some(c) = g.active_video_clip_under_playhead() {
                 let local = (g.playhead_sec - c.start_sec).max(0.0) + c.trim_in_sec;
-                (Some(local), g.playing, g.drag == DragMode::Scrub)
+                (Some(local), g.playing, g.drag == DragMode::Scrub, g.fx.audio_gain, m)
             } else {
-                (None, false, false)
+                (None, false, false, g.fx.audio_gain, m)
             }
         } else {
-            (None, false, false)
+            (None, false, false, 1.0, true)
         };
 
+        if let Some(aud) = self.audio_player.get() {
+            aud.sync_timeline(
+                src_sec_opt.unwrap_or(0.0),
+                playing && !scrubbing && !pxy_busy,
+                src_sec_opt.is_some(),
+                gain,
+                muted,
+            );
+        }
+
+        let player = self.video_player.get()?;
         let src_sec = src_sec_opt?;
         player.sync_source_time(src_sec, playing, scrubbing);
         player.latest_frame()
@@ -643,7 +695,8 @@ impl TimelineState {
                     g.fx.sharpness = 0.30;
                     g.fx.temp = 0.0;
                     g.fx.lut_id = 0;
-                    msg = "Color & LUT reset".into();
+                    g.fx.uv_mode = 0;
+                    msg = "Color, LUT & Chroma reset".into();
                     klog::log(KLevel::Info, "COLOR", &msg);
                 }
                 13 => {
@@ -713,20 +766,30 @@ impl TimelineState {
                 }
                 27 => {
                     let vs = self.vpu_stats();
+                    let aud = self.audio_stats();
                     let pxy = if vs.proxy_pct <= 100 {
-                        format!("Building 720p HW Proxy: {}%", vs.proxy_pct)
+                        format!("Building Turbo 540p HW Proxy: {}% (GPU-Idle Boost)", vs.proxy_pct)
                     } else if vs.is_proxy {
-                        "720p Short-GOP HW Proxy ACTIVE (30-60fps)".to_string()
-                    } else if vs.active && vs.is_sw_decoder {
-                        "SW Decoder Active (4K -> Auto Proxy building...)".to_string()
+                        format!("540p Short-GOP HW Proxy ACTIVE ({:.1}fps)", vs.video_fps)
                     } else if vs.active {
-                        "Direct Hardware VPU Zero-Copy ACTIVE".to_string()
+                        format!("Direct Hardware VPU Zero-Copy ACTIVE ({:.1}fps)", vs.video_fps)
                     } else {
                         "No media loaded. Tap +IMPORT VIDEO.".to_string()
                     };
+                    let aud_s = if aud.active {
+                        format!(
+                            "AAudio {}Hz {}ch | gain={:.0}% muted={} xruns={}",
+                            aud.sample_rate,
+                            aud.channels,
+                            g.fx.audio_gain * 100.0,
+                            g.fx.audio_muted,
+                            aud.xruns
+                        )
+                    } else {
+                        "AAudio IDLE (import video with audio track)".to_string()
+                    };
                     let mut list = format!(
-                        "ENGINE: {} | Tracks: {} | Clips: {} | Timeline: {:.2}s\n",
-                        pxy,
+                        "VIDEO : {pxy}\nAUDIO : {aud_s}\nTIMELN: Tracks={} Clips={} Dur={:.2}s\n",
                         g.tracks.len(),
                         g.clips.len(),
                         g.timeline_len_sec
@@ -757,64 +820,52 @@ impl TimelineState {
                 29 => {
                     let ph = g.playhead_sec;
                     let m = (ph / 60.0) as u32;
-                    let s = ph % 60.0;
+                    let s = (ph % 60.0) as u32;
                     let sel_line = g
                         .selected_id
                         .and_then(|sid| g.clips.iter().find(|c| c.id == sid))
                         .map(|c| {
                             format!(
-                                "CLIP #{}
-{}x{}
-IN :{:.1}s
-DUR:{:.1}s",
+                                "CLIP #{}\n{}x{}\nIN :{:.1}s\nDUR:{:.1}s",
                                 c.id, c.width, c.height, c.trim_in_sec, c.duration_sec
                             )
                         })
-                        .unwrap_or_else(|| "NO CLIP
-Tap +IMP
-to load
-MP4/MOV".to_string());
+                        .unwrap_or_else(|| "NO CLIP\nTap +IMP\nto load\nMP4/MOV".to_string());
                     let left = format!(
-                        "TC {:02}:{:05.2}
-ZOOM {:.1}x
-TRK:{} CLP:{}
-----------
-{}",
+                        "TC {:02}:{:02}\nZOOM {:.1}x\nTRK:{} CLP:{}\n----------\n{}",
                         m, s, g.zoom, g.tracks.len(), g.clips.len(), sel_line
                     );
 
                     let vs = self.vpu_stats();
+                    let aud = self.audio_stats();
                     let luts = ["REC709", "CINEMA", "TEAL", "NOIR", "WARM", "VIBR"];
                     let lut = luts[(g.fx.lut_id as usize).min(5)];
                     let dec_line = if vs.proxy_pct <= 100 {
-                        format!("PROXY:{}%
-BUILDING
-540p HW", vs.proxy_pct)
+                        format!("PROXY:{}%\nTURBO 540p\nGPU IDLE", vs.proxy_pct)
                     } else if vs.is_proxy {
-                        format!("HW-PROXY
-{}x{}
-{:.1} fps", vs.width, vs.height, vs.video_fps)
+                        format!("HW-PROXY\n{}x{}\n{:.0} fps", vs.width, vs.height, vs.video_fps)
                     } else if vs.active {
                         format!(
-                            "{}
-{}x{}
-{:.1} fps",
+                            "{}\n{}x{}\n{:.0} fps",
                             if vs.is_sw_decoder { "SW-ALL8" } else { "HW-VPU" },
                             vs.width,
                             vs.height,
                             vs.video_fps
                         )
                     } else {
-                        "VPU IDLE
-0% LOAD".to_string()
+                        "VPU IDLE\n0% LOAD".to_string()
+                    };
+                    let aud_tag = if !aud.active {
+                        "AUD:OFF".to_string()
+                    } else if g.fx.audio_muted {
+                        "AUD:MUTE".to_string()
+                    } else {
+                        format!("AUD:{}k {:.0}%", aud.sample_rate / 1000, g.fx.audio_gain * 100.0)
                     };
                     let right = format!(
-                        "{}
-----------
-LUT:{}
-EXP:{:+.1} CON:{:.1}
-CAS:{:.0}% Z:{:.1}x",
+                        "{}\n{}\n----------\nLUT:{}\nEXP:{:+.1} CON:{:.1}\nCAS:{:.0}% Z:{:.1}x",
                         dec_line,
+                        aud_tag,
                         lut,
                         g.fx.exposure,
                         g.fx.contrast,
@@ -823,12 +874,18 @@ CAS:{:.0}% Z:{:.1}x",
                     );
                     return format!("{left}|||{right}");
                 }
+                30 => {
+                    return if g.playing { "1".to_string() } else { "0".to_string() };
+                }
                 _ => {}
             }
         }
         if should_unload {
             if let Some(p) = self.video_player.get() {
                 p.unload();
+            }
+            if let Some(a) = self.audio_player.get() {
+                a.unload();
             }
         }
         self.dirty.store(true, Ordering::Release);

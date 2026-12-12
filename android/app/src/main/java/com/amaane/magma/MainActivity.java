@@ -148,7 +148,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     consoleScroll.post(() -> consoleScroll.fullScroll(View.FOCUS_DOWN));
                 }
             }
-            handler.postDelayed(this, 333);
+            boolean playing = "1".equals(nativeEditorAction(30, 0f));
+            long nextDelay = (playing && !hudOpen && !klogOpen) ? 1000L : 333L;
+            handler.postDelayed(this, nextDelay);
         }
     };
 

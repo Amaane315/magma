@@ -487,7 +487,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeDumpDiagnostics<
         .with_env(|env| -> jni::errors::Result<JString<'local>> {
             let dir = cache_dir.try_to_string(env)?;
             let dump = format!(
-                "{}\n{}--- MAGMA KERNEL v6 KTRACE CONSOLE ---\n{}",
+                "{}\n{}--- MAGMA KERNEL v7 KTRACE CONSOLE ---\n{}",
                 fps_mon().format_hud(),
                 klog::format_stage_summary(),
                 klog::format_console(KLevel::Info, 128)

@@ -40,6 +40,42 @@ fn sw_decoder_names(mime: &str) -> &'static [&'static str] {
     }
 }
 
+/// ITU-T H.264 Annex-B Non-Reference Slice Detector (100% spec-legal B-frame / disposable drop).
+/// Returns true ONLY if the packet contains video slice NALU(s), NO SPS/PPS/IDR, and ALL slices
+/// have nal_ref_idc == 0 (never referenced by any other frame in the GOP).
+fn is_droppable_h264_non_ref(data: &[u8]) -> bool {
+    let n = data.len();
+    if n < 5 {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut saw_slice = false;
+    while i + 4 < n {
+        let sc_len = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else if i + 4 < n && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        let hdr = data[i + sc_len];
+        let nal_ref_idc = (hdr >> 5) & 0x03;
+        let nal_type = hdr & 0x1F;
+        if nal_type == 5 || nal_type == 7 || nal_type == 8 {
+            return false; // IDR, SPS, PPS -> MUST decode
+        }
+        if (1..=4).contains(&nal_type) {
+            if nal_ref_idc != 0 {
+                return false; // Reference frame -> MUST decode
+            }
+            saw_slice = true;
+        }
+        i += sc_len + 1;
+    }
+    saw_slice
+}
+
 struct ProxyAImage {
     api: &'static MediaNdkApi,
     img: *mut c_void,
@@ -239,6 +275,7 @@ fn downscale_aimage_to_encoder(
 struct SegmentResult {
     pkt_path: PathBuf,
     enc_frames: u64,
+    nref_skipped: u64,
     csd0: Vec<u8>,
 }
 
@@ -297,6 +334,7 @@ fn encode_segment_to_pkt_file(
         unsafe { (api.extractor_delete)(extractor) };
         return Err("seg: no video track".to_string());
     };
+    let is_avc = mime == "video/avc";
 
     let mut src_w = 1920i32;
     let mut src_h = 1080i32;
@@ -494,7 +532,6 @@ fn encode_segment_to_pkt_file(
                                     csd0.extend_from_slice(bytes);
                                 }
                             } else {
-                                // Write compact packet record: [pts_us:i64][flags:u32][len:u32][payload]
                                 let _ = writer.write_all(&e_info.presentation_time_us.to_le_bytes());
                                 let _ = writer.write_all(&e_info.flags.to_le_bytes());
                                 let _ = writer.write_all(&(sz as u32).to_le_bytes());
@@ -506,7 +543,7 @@ fn encode_segment_to_pkt_file(
                         let _ = (api.codec_release_output_buffer)(enc_ptr, eout as usize, false);
                     }
                     let dt = ticks_to_ns(read_ticks().saturating_sub(te0)) / 1_000;
-                    klog::record_stage_us("PXY_ENC", dt);
+                    klog::record_stage_us("PXY_ENC_OT", dt);
                     if is_eos {
                         return true;
                     }
@@ -521,7 +558,11 @@ fn encode_segment_to_pkt_file(
             if pgen_enc.load(Ordering::Relaxed) != my_gen {
                 break;
             }
+            let tin0 = read_ticks();
             let ein = unsafe { (api.codec_dequeue_input_buffer)(enc_ptr, 25_000) };
+            let tin_us = ticks_to_ns(read_ticks().saturating_sub(tin0)) / 1_000;
+            klog::record_stage_us("PXY_ENC_IN", tin_us);
+
             if ein >= 0 {
                 let mut dst_cap = 0usize;
                 let dst_ptr = unsafe { (api.codec_get_input_buffer)(enc_ptr, ein as usize, &mut dst_cap) };
@@ -602,9 +643,13 @@ fn encode_segment_to_pkt_file(
     let mut dec_out_eos = false;
     let mut last_kept_pts: i64 = -100_000;
     let mut kept_count: u64 = 0;
+    let mut fed_count: u64 = 0;
+    let mut nref_skipped: u64 = 0;
     let mut d_info = AMediaCodecBufferInfo::default();
 
     while !dec_out_eos && !is_cancelled() {
+        let tf0 = read_ticks();
+        let mut did_feed = false;
         for _ in 0..6 {
             if dec_in_eos {
                 break;
@@ -613,49 +658,68 @@ fn encode_segment_to_pkt_file(
             if in_idx < 0 {
                 break;
             }
+            did_feed = true;
             let mut cap = 0usize;
             let ptr = unsafe { (api.codec_get_input_buffer)(dec, in_idx as usize, &mut cap) };
             if ptr.is_null() || cap == 0 {
                 break;
             }
-            let sample_pts = unsafe { (api.extractor_get_sample_time)(extractor) };
-            let sz = if end_us > 0 && sample_pts >= end_us {
-                -1
-            } else {
-                unsafe { (api.extractor_read_sample_data)(extractor, ptr, cap) }
-            };
-            if sz < 0 {
-                dec_in_eos = true;
+
+            // Skip droppable H.264 non-reference B-frames BEFORE feeding the SW decoder!
+            loop {
+                let sample_pts = unsafe { (api.extractor_get_sample_time)(extractor) };
+                let sz = if end_us > 0 && sample_pts >= end_us {
+                    -1
+                } else {
+                    unsafe { (api.extractor_read_sample_data)(extractor, ptr, cap) }
+                };
+                if sz < 0 {
+                    dec_in_eos = true;
+                    unsafe {
+                        let _ = (api.codec_queue_input_buffer)(
+                            dec,
+                            in_idx as usize,
+                            0,
+                            0,
+                            0,
+                            AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
+                        );
+                    }
+                    break;
+                }
+                let pkt_bytes = unsafe { core::slice::from_raw_parts(ptr, sz as usize) };
+                if is_avc && fed_count > 0 && is_droppable_h264_non_ref(pkt_bytes) {
+                    nref_skipped += 1;
+                    unsafe {
+                        let _ = (api.extractor_advance)(extractor);
+                    }
+                    continue;
+                }
+                fed_count += 1;
                 unsafe {
                     let _ = (api.codec_queue_input_buffer)(
                         dec,
                         in_idx as usize,
                         0,
+                        sz as usize,
+                        sample_pts.max(0) as u64,
                         0,
-                        0,
-                        AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
                     );
+                    let _ = (api.extractor_advance)(extractor);
                 }
                 break;
             }
-            unsafe {
-                let _ = (api.codec_queue_input_buffer)(
-                    dec,
-                    in_idx as usize,
-                    0,
-                    sz as usize,
-                    sample_pts.max(0) as u64,
-                    0,
-                );
-                let _ = (api.extractor_advance)(extractor);
-            }
+        }
+        if did_feed {
+            let tf_us = ticks_to_ns(read_ticks().saturating_sub(tf0)) / 1_000;
+            klog::record_stage_us("PXY_FEED", tf_us);
         }
 
         let td0 = read_ticks();
         let out_idx = unsafe { (api.codec_dequeue_output_buffer)(dec, &mut d_info, 4_000) };
+        let td_us = ticks_to_ns(read_ticks().saturating_sub(td0)) / 1_000;
         if out_idx >= 0 {
-            let td_us = ticks_to_ns(read_ticks().saturating_sub(td0)) / 1_000;
-            klog::record_stage_us("PXY_DEC", td_us);
+            klog::record_stage_us("PXY_DEC_OK", td_us);
 
             let is_eos = (d_info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
             let pts = d_info.presentation_time_us;
@@ -671,6 +735,7 @@ fn encode_segment_to_pkt_file(
             if keep {
                 last_kept_pts = pts;
                 kept_count += 1;
+                let ta0 = read_ticks();
                 let mut acquired: *mut c_void = core::ptr::null_mut();
                 for _ in 0..25 {
                     let ast = unsafe { (api.image_reader_acquire_next_image)(reader, &mut acquired) };
@@ -679,15 +744,19 @@ fn encode_segment_to_pkt_file(
                     }
                     std::thread::sleep(std::time::Duration::from_micros(300));
                 }
+                let ta_us = ticks_to_ns(read_ticks().saturating_sub(ta0)) / 1_000;
+                klog::record_stage_us("PXY_ACQ", ta_us);
+
                 if !acquired.is_null() {
-                    if tx
-                        .send(ProxyAImage {
-                            api,
-                            img: acquired,
-                            pts_us: pts,
-                        })
-                        .is_err()
-                    {
+                    let ttx0 = read_ticks();
+                    let sent = tx.send(ProxyAImage {
+                        api,
+                        img: acquired,
+                        pts_us: pts,
+                    });
+                    let ttx_us = ticks_to_ns(read_ticks().saturating_sub(ttx0)) / 1_000;
+                    klog::record_stage_us("PXY_TX_BLK", ttx_us);
+                    if sent.is_err() {
                         break;
                     }
                 }
@@ -696,8 +765,12 @@ fn encode_segment_to_pkt_file(
             if is_eos {
                 dec_out_eos = true;
             }
-        } else if out_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER && dec_in_eos {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+        } else {
+            // Track ALL hidden decoder wait time so KTrace accounts for 100% of wall time!
+            klog::record_stage_us("PXY_DEC_WT", td_us);
+            if out_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER && dec_in_eos {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
         }
     }
 
@@ -721,6 +794,7 @@ fn encode_segment_to_pkt_file(
     Ok(SegmentResult {
         pkt_path,
         enc_frames,
+        nref_skipped,
         csd0,
     })
 }
@@ -820,7 +894,6 @@ fn mux_segments_to_mp4(
         .map(|s| s.csd0.as_slice())
         .unwrap_or(&[]);
 
-    // Parse SPS and PPS from Annex-B CSD0 for clean AMediaMuxer track header
     let fmt = unsafe { (api.format_new)() };
     unsafe {
         (api.format_set_string)(fmt, c"mime".as_ptr(), c"video/avc".as_ptr());
@@ -828,14 +901,12 @@ fn mux_segments_to_mp4(
         (api.format_set_int32)(fmt, c"height".as_ptr(), dst_h as i32);
     }
 
-    // Load AMediaFormat_setBuffer via dlsym to attach csd-0/csd-1 cleanly
     let lib_media = unsafe { libc::dlopen(c"libmediandk.so".as_ptr(), libc::RTLD_NOW) };
     if !lib_media.is_null() {
         let sym = unsafe { libc::dlsym(lib_media, c"AMediaFormat_setBuffer".as_ptr()) };
         if !sym.is_null() && !csd.is_empty() {
             let set_buf: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_void, usize) =
                 unsafe { core::mem::transmute(sym) };
-            // Split Annex-B 00 00 00 01 SPS/PPS if two NALs exist
             let mut split_pos = None;
             if csd.len() > 8 {
                 for i in 4..csd.len() - 4 {
@@ -946,7 +1017,7 @@ pub fn build_720p_hw_proxy(
                 KLevel::Info,
                 "PROXY",
                 &format!(
-                    "2x-PARALLEL GOP Proxy START: {}x{} -> {}x{} | split@{:.2}s (ALL-8-CORES)",
+                    "2x-GOP Turbo Proxy START: {}x{} -> {}x{} | split@{:.2}s (no 3rd dec, GPU-idle)",
                     src_w,
                     src_h,
                     dst_w,
@@ -1046,6 +1117,7 @@ pub fn build_720p_hw_proxy(
         vec![s0]
     };
 
+    let total_nref_skipped: u64 = segs.iter().map(|s| s.nref_skipped).sum();
     let mux_res = mux_segments_to_mp4(api, &out_path, dst_w, dst_h, rot_deg, &segs);
     for s in &segs {
         let _ = std::fs::remove_file(&s.pkt_path);
@@ -1074,7 +1146,7 @@ pub fn build_720p_hw_proxy(
         KLevel::Info,
         "PROXY",
         &format!(
-            "DONE 2x-GOP 540p HW Proxy: {written}f ({sz_mb:.1}MB) in {sec:.2}s ({:.1} fps transcode)",
+            "DONE 2x-GOP 540p HW Proxy: {written}f ({sz_mb:.1}MB, nref_skip={total_nref_skipped}) in {sec:.2}s ({:.1} fps)",
             written as f64 / sec.max(0.01)
         ),
     );
