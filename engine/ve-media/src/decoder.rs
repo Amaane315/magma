@@ -382,9 +382,9 @@ impl ActivePipeline {
             return Err(format!("All HW & SW decoder tiers failed: {last_err}"));
         };
 
-        if !is_sw_fallback {
-            let _ = ve_hal::cpu::pin_current_thread(little_core_id);
-        }
+        let _ = little_core_id;
+        // Keep all cores eligible via EAS so VPU_DEC never stalls on a single 940MHz LITTLE core
+        let _ = ve_hal::cpu::unpin_current_thread_all_cores();
 
         klog::log(
             KLevel::Info,
@@ -846,11 +846,13 @@ impl VideoPlayer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn load_fds(
         &self,
         raw_video_fd: i32,
         raw_proxy_fd0: i32,
         raw_proxy_fd1: i32,
+        raw_proxy_fd2: i32,
         name: String,
         auto_proxy: bool,
         cache_dir: Option<&str>,
@@ -867,11 +869,8 @@ impl VideoPlayer {
         if auto_proxy {
             if let Some(dir) = cache_dir {
                 let p0 = unsafe { libc::dup(if raw_proxy_fd0 >= 0 { raw_proxy_fd0 } else { raw_video_fd }) };
-                let p1 = if raw_proxy_fd1 >= 0 {
-                    unsafe { libc::dup(raw_proxy_fd1) }
-                } else {
-                    -1
-                };
+                let p1 = if raw_proxy_fd1 >= 0 { unsafe { libc::dup(raw_proxy_fd1) } } else { -1 };
+                let p2 = if raw_proxy_fd2 >= 0 { unsafe { libc::dup(raw_proxy_fd2) } } else { -1 };
                 if p0 >= 0 {
                     if let Ok(mut lf) = self.shared.latest_frame.lock() {
                         *lf = None;
@@ -879,6 +878,7 @@ impl VideoPlayer {
                     self.spawn_proxy_builder(
                         p0,
                         p1,
+                        p2,
                         st.st_size as i64,
                         name,
                         dir.to_string(),
@@ -886,8 +886,9 @@ impl VideoPlayer {
                         my_proxy_gen,
                     );
                     return Ok(video_gen);
-                } else if p1 >= 0 {
-                    unsafe { libc::close(p1) };
+                } else {
+                    if p1 >= 0 { unsafe { libc::close(p1) }; }
+                    if p2 >= 0 { unsafe { libc::close(p2) }; }
                 }
             }
         }
@@ -916,6 +917,7 @@ impl VideoPlayer {
         &self,
         pxy_fd0: i32,
         pxy_fd1: i32,
+        pxy_fd2: i32,
         file_size: i64,
         name: String,
         cache_dir: String,
@@ -944,6 +946,7 @@ impl VideoPlayer {
             let res = proxy::build_720p_hw_proxy(
                 pxy_fd0,
                 pxy_fd1,
+                pxy_fd2,
                 file_size,
                 out_path.clone(),
                 Arc::clone(&pgen),
@@ -955,9 +958,8 @@ impl VideoPlayer {
             );
             unsafe {
                 libc::close(pxy_fd0);
-                if pxy_fd1 >= 0 {
-                    libc::close(pxy_fd1);
-                }
+                if pxy_fd1 >= 0 { libc::close(pxy_fd1); }
+                if pxy_fd2 >= 0 { libc::close(pxy_fd2); }
             }
 
             if pgen.load(Ordering::Relaxed) != my_proxy_gen {

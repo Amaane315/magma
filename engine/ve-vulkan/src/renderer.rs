@@ -832,7 +832,7 @@ pub fn run_m2_loop(
             // Wait at TOP_OF_PIPE so GPU-HW timestamp measures PURE silicon shader execution,
             // NOT SurfaceFlinger swapchain semaphore wait time!
             let wait_sems = [img_avail];
-            let wait_stages = [vk::PipelineStageFlags::TOP_OF_PIPE];
+            let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
             let sig_sems = [render_done];
             let sub_cmds = [cmd];
             let submit = [vk::SubmitInfo::default()

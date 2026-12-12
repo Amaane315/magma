@@ -528,12 +528,14 @@ impl TimelineState {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn attach_video_fds(
         &self,
         video_fd: i32,
         audio_fd: i32,
         proxy_fd0: i32,
         proxy_fd1: i32,
+        proxy_fd2: i32,
         name: &str,
         width: u32,
         height: u32,
@@ -545,6 +547,7 @@ impl TimelineState {
             video_fd,
             proxy_fd0,
             proxy_fd1,
+            proxy_fd2,
             name.to_string(),
             auto_proxy,
             cache_dir.as_deref(),
@@ -556,7 +559,7 @@ impl TimelineState {
     }
 
     pub fn attach_video_fd(&self, fd: i32, name: &str, width: u32, height: u32) {
-        self.attach_video_fds(fd, fd, fd, -1, name, width, height);
+        self.attach_video_fds(fd, fd, fd, -1, -1, name, width, height);
     }
 
     pub fn purge_tmp_proxies(&self) {

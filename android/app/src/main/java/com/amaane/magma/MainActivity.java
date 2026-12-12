@@ -50,7 +50,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     public static native void nativeSetEngineMode(int mode);
     public static native String nativeEditorAction(int actionId, float value);
     public static native String nativeImportVideoFd(int fd, String name);
-    public static native String nativeImportVideoMultiFd(int videoFd, int audioFd, int proxyFd0, int proxyFd1, String name);
+    public static native String nativeImportVideoMultiFd(int videoFd, int audioFd, int proxyFd0, int proxyFd1, int proxyFd2, String name);
     public static native String nativeExecKernelCmd(String cmd);
     public static native void nativeOnTrimMemory(int level);
     public static native String nativeGetStatusBar();
@@ -724,12 +724,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 try (ParcelFileDescriptor pVid = getContentResolver().openFileDescriptor(uri, "r");
                      ParcelFileDescriptor pAud = getContentResolver().openFileDescriptor(uri, "r");
                      ParcelFileDescriptor pPx0 = getContentResolver().openFileDescriptor(uri, "r");
-                     ParcelFileDescriptor pPx1 = getContentResolver().openFileDescriptor(uri, "r")) {
+                     ParcelFileDescriptor pPx1 = getContentResolver().openFileDescriptor(uri, "r");
+                     ParcelFileDescriptor pPx2 = getContentResolver().openFileDescriptor(uri, "r")) {
                     if (pVid != null) {
                         int afd = pAud != null ? pAud.getFd() : -1;
                         int x0 = pPx0 != null ? pPx0.getFd() : -1;
                         int x1 = pPx1 != null ? pPx1.getFd() : -1;
-                        String res = nativeImportVideoMultiFd(pVid.getFd(), afd, x0, x1, name);
+                        int x2 = pPx2 != null ? pPx2.getFd() : -1;
+                        String res = nativeImportVideoMultiFd(pVid.getFd(), afd, x0, x1, x2, name);
                         Toast.makeText(this, res, Toast.LENGTH_LONG).show();
                     }
                 } catch (Throwable e) {

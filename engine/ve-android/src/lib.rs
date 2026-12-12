@@ -363,6 +363,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeImportVideoMulti
     audio_fd: i32,
     proxy_fd0: i32,
     proxy_fd1: i32,
+    proxy_fd2: i32,
     name: JString<'local>,
 ) -> JString<'local> {
     unowned_env
@@ -403,6 +404,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeImportVideoMulti
                         audio_fd,
                         proxy_fd0,
                         proxy_fd1,
+                        proxy_fd2,
                         &clip_name,
                         info.width,
                         info.height,
