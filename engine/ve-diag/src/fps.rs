@@ -273,19 +273,35 @@ impl FpsMonitor {
         out
     }
 
+    fn diagnose(s: &FpsSnapshot, temp_c: f32) -> &'static str {
+        if temp_c >= 46.0 {
+            "THERMAL_WARN"
+        } else if s.gpu_hw_us >= 8_500.0 {
+            "GPU_FILL_HEAVY"
+        } else if s.cpu_rec_us >= 4_000.0 {
+            "CPU_REC_BOUND"
+        } else if s.pres_us >= 6_000.0 {
+            "SF_PRESENT_STALL"
+        } else if s.drops > 0 {
+            "VSYNC_DROP_SEEN"
+        } else {
+            "OK:LOCKED"
+        }
+    }
+
     pub fn format_compact_pill(&self) -> String {
         let s = self.snapshot();
         let hw = sensors::sample_sensors(s.little_core, s.pinned_core);
         let temp_s = if hw.temp_c > 0.1 {
-            format!("{:.1}C", hw.temp_c)
+            format!("{:.0}C", hw.temp_c)
         } else {
             thermal_label().to_string()
         };
         format!(
-            "{:.1}FPS | GPU {:.2}ms | {:.0}MB | {}",
+            "{:.0}FPS GPU:{:.1}ms FOOT:{:.0}MB {}",
             s.fps_avg,
             s.gpu_hw_us / 1000.0,
-            hw.rss_mb,
+            hw.priv_dirty_mb,
             temp_s
         )
     }
@@ -304,20 +320,17 @@ impl FpsMonitor {
         } else {
             thermal_label().to_string()
         };
-        let gpu_pct_s = if hw.gpu_busy_pct >= 0 {
-            format!("{}%", hw.gpu_busy_pct)
-        } else {
-            "N/A".to_string()
-        };
         let clk_s = if hw.big_mhz > 0 || hw.little_mhz > 0 {
             format!("Big:{}MHz Lit:{}MHz", hw.big_mhz, hw.little_mhz)
         } else {
-            "Clks:sysfs-locked".to_string()
+            "Clks:locked".to_string()
         };
+        let diag = Self::diagnose(&s, hw.temp_c);
 
         format!(
-            "FPS:{:>5.1} (1%Low:{:>5.1}) | {:.0}Hz C{} | RSS:{:.1}MB | THR:{} | {}\n\
-             SILICON: {} | GPU-Load:{} | MajFlt:{} MinFlt:{}\n\
+            "FPS:{:>5.1} (1%Low:{:>5.1}) | {:.0}Hz C{} | DIAG:[{}] | {}\n\
+             MEM(iOS-Foot): Priv:{:.1}MB PSS:{:.1}MB RSS:{:.1}MB Swap:{:.1}MB | THR:{}\n\
+             SILICON: {} | ProcCPU:{:.1}% | MajFlt:{} MinFlt:{}\n\
              FRAME: Avg {:>5.2}ms | P99 {:>5.2}ms | Max {:>5.2}ms | Jit ±{:.2}ms | F#{}\n\
              STAGE: CPU {:>4.0}us | GPU-HW {:>4.0}us | ACQ {:>4.2}ms | PRES {:>4.0}us\n\
              ALERT: Spikes:{} Drops:{} Flicker:{} | KLOG:{} (W:{} E:{})\n\
@@ -326,11 +339,15 @@ impl FpsMonitor {
             s.fps_1pct_low,
             s.target_hz,
             s.pinned_core,
-            hw.rss_mb,
-            hw.threads,
+            diag,
             temp_s,
+            hw.priv_dirty_mb,
+            hw.pss_mb,
+            hw.rss_mb,
+            hw.swap_mb,
+            hw.threads,
             clk_s,
-            gpu_pct_s,
+            hw.proc_cpu_pct,
             hw.maj_faults,
             hw.min_faults,
             s.avg_ms,

@@ -19,6 +19,7 @@ pub struct SchedBenchReport {
     pub min_core_ns: u64,
     pub max_core_ns: u64,
     pub skew_ns: u64,
+    pub active_cores: usize,
     pub adpf_workers: bool,
     pub per_core: Vec<CoreRunResult>,
 }
@@ -33,6 +34,8 @@ struct JobControl {
 struct PoolShared {
     job_mu: Mutex<JobControl>,
     job_cv: Condvar,
+    ready_count: AtomicUsize,
+    go_epoch: AtomicU64,
     next_tile: AtomicU64,
     done_count: AtomicUsize,
     done_mu: Mutex<()>,
@@ -70,6 +73,8 @@ impl PersistentWorkerPool {
                 iters_per_tile: 0,
             }),
             job_cv: Condvar::new(),
+            ready_count: AtomicUsize::new(0),
+            go_epoch: AtomicU64::new(0),
             next_tile: AtomicU64::new(0),
             done_count: AtomicUsize::new(0),
             done_mu: Mutex::new(()),
@@ -116,6 +121,13 @@ impl PersistentWorkerPool {
                         (g.total_tiles, g.iters_per_tile)
                     };
 
+                    // Phase 1 Rendezvous: announce awake & wait for simultaneous t=0 launch
+                    sh.ready_count.fetch_add(1, Ordering::AcqRel);
+                    while sh.go_epoch.load(Ordering::Acquire) < local_epoch {
+                        core::hint::spin_loop();
+                    }
+
+                    // Phase 2 Guided Lock-Free Micro-Tile Work-Stealing
                     let t0 = read_ticks();
                     let mut tiles_done = 0u64;
                     loop {
@@ -123,9 +135,8 @@ impl PersistentWorkerPool {
                         if cur >= total_tiles {
                             break;
                         }
-                        // Guided chunk size: Big cores grab 3 tiles while plenty remain, 1 tile in tail
                         let rem = total_tiles.saturating_sub(cur);
-                        let grab = if is_big && rem > 24 { 3 } else { 1 };
+                        let grab = if is_big && rem > 32 { 3 } else { 1 };
                         let start = sh.next_tile.fetch_add(grab, Ordering::Relaxed);
                         if start >= total_tiles {
                             break;
@@ -149,7 +160,6 @@ impl PersistentWorkerPool {
             }));
         }
 
-        // Wait until all persistent workers have pinned and registered their kernel TIDs
         let tids = {
             let mut g = tids_mu.lock().unwrap();
             while g.len() < n {
@@ -174,10 +184,10 @@ impl PersistentWorkerPool {
         let _serial = self.dispatch_lock.lock().unwrap();
         let total_tiles: u64 = 256;
         let iters_per_tile: u64 = 16_000;
-        let total_iters: u64 = total_tiles * iters_per_tile; // 4,096,000 NEON FMA iterations
+        let total_iters: u64 = total_tiles * iters_per_tile;
         let fastest = self.fastest_core_id;
 
-        // 1. Baseline: Single fastest Big core warmed up (same DVFS band)
+        // 1. Baseline: single fastest Big core (warmed up)
         let single_big_ns = std::thread::spawn(move || {
             let _ = pin_current_thread(fastest);
             let _ = core::hint::black_box(bench_neon_fma(120_000));
@@ -189,24 +199,26 @@ impl PersistentWorkerPool {
         .join()
         .unwrap_or(1);
 
-        // 2. Warmup pulse on persistent pool (ramps all clusters out of idle sleep)
-        self.dispatch_tiles(32, 8_000);
+        // 2. Warmup pulse wakes all 8 clusters out of idle DVFS before timed run
+        let _ = self.dispatch_tiles_timed(64, 8_000);
 
-        // 3. Timed zero-spawn work-stealing dispatch across all physical cores
-        let wall_t0 = read_ticks();
-        self.dispatch_tiles(total_tiles, iters_per_tile);
-        let wall_t1 = read_ticks();
-        let all_core_wall_ns = ticks_to_ns(wall_t1.saturating_sub(wall_t0)).max(1);
+        // 3. Timed Two-Phase Rendezvous All-Core Dispatch (0 sleeping cores!)
+        let all_core_wall_ns = self.dispatch_tiles_timed(total_tiles, iters_per_tile).max(1);
 
         if let Some(ref adpf) = self._adpf {
             adpf.report_work_ns(all_core_wall_ns as i64);
         }
 
         let mut per_core = Vec::with_capacity(self.core_ids.len());
+        let mut active_cores = 0usize;
         for (slot, &core_id) in self.core_ids.iter().enumerate() {
+            let tiles = self.shared.core_tiles_done[slot].load(Ordering::Relaxed);
+            if tiles > 0 {
+                active_cores += 1;
+            }
             per_core.push(CoreRunResult {
                 core_id,
-                tiles_done: self.shared.core_tiles_done[slot].load(Ordering::Relaxed),
+                tiles_done: tiles,
                 elapsed_ns: self.shared.core_elapsed_ns[slot].load(Ordering::Relaxed),
             });
         }
@@ -224,24 +236,45 @@ impl PersistentWorkerPool {
             min_core_ns,
             max_core_ns,
             skew_ns,
+            active_cores,
             adpf_workers: self._adpf.is_some(),
             per_core,
         }
     }
 
-    fn dispatch_tiles(&self, total_tiles: u64, iters_per_tile: u64) {
+    fn dispatch_tiles_timed(&self, total_tiles: u64, iters_per_tile: u64) -> u64 {
         self.shared.next_tile.store(0, Ordering::Relaxed);
+        self.shared.ready_count.store(0, Ordering::Release);
         self.shared.done_count.store(0, Ordering::Release);
-        {
+
+        let next_epoch = {
             let mut g = self.shared.job_mu.lock().unwrap();
             g.total_tiles = total_tiles;
             g.iters_per_tile = iters_per_tile;
             g.epoch = g.epoch.wrapping_add(1);
+            let ep = g.epoch;
             self.shared.job_cv.notify_all();
+            ep
+        };
+
+        // Wait up to 4ms for all N workers to wake from kernel futex before starting t=0 clock
+        let wake_t0 = read_ticks();
+        while self.shared.ready_count.load(Ordering::Acquire) < self.shared.num_workers {
+            if ticks_to_ns(read_ticks().saturating_sub(wake_t0)) > 4_000_000 {
+                break;
+            }
+            std::thread::yield_now();
         }
+
+        // Release all cores simultaneously at exact t=0
+        let wall_t0 = read_ticks();
+        self.shared.go_epoch.store(next_epoch, Ordering::Release);
+
         let mut dg = self.shared.done_mu.lock().unwrap();
         while self.shared.done_count.load(Ordering::Acquire) < self.shared.num_workers {
             dg = self.shared.done_cv.wait(dg).unwrap();
         }
+        let wall_t1 = read_ticks();
+        ticks_to_ns(wall_t1.saturating_sub(wall_t0))
     }
 }

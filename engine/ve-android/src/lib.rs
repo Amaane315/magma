@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use ve_diag::{FpsMonitor, KLevel, klog};
 use ve_hal::cpu::{CoreTier, CpuTopology};
+use ve_hal::timer::{read_ticks, ticks_to_ns};
 use ve_sched::PersistentWorkerPool;
 use ve_vulkan::ui::{EngineMode, TimelineState};
 
@@ -25,6 +26,7 @@ struct EngineRuntime {
     handle: Option<JoinHandle<()>>,
 }
 
+static BOOT_SPAWNED: AtomicBool = AtomicBool::new(false);
 static TOPO: OnceLock<CpuTopology> = OnceLock::new();
 static WORKER_POOL: OnceLock<Arc<PersistentWorkerPool>> = OnceLock::new();
 static FPS_MON: OnceLock<Arc<FpsMonitor>> = OnceLock::new();
@@ -62,82 +64,112 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
 ) -> JString<'local> {
     unowned_env
         .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            // iOS-Grade Deferred Boot: keep UI onCreate < 5ms, run probes asynchronously
+            let t_fg0 = read_ticks();
             klog::init_boot_clock();
             let cache_path = cache_dir.try_to_string(env)?;
             let prev_crash = ve_diag::crash::install_blackbox(&cache_path);
-
-            klog::log(KLevel::Info, "BOOT", "Tensomic Magma M2.5 Studio Booting...");
             let api = ve_hal::android_api::probe_android_api();
+
+            let fg_ms = ticks_to_ns(read_ticks().saturating_sub(t_fg0)) as f64 / 1e6;
             klog::log(
                 KLevel::Info,
-                "HAL",
+                "BOOT",
                 &format!(
-                    "Android API={} ADPF={} THRM={} VPU={} AAUDIO={}",
-                    api.sdk_int, api.has_adpf, api.has_thermal, api.has_mediandk, api.has_aaudio
+                    "Magma M2.8 Fast-Boot FG={fg_ms:.2}ms (API={} VPU={} AAUDIO={})",
+                    api.sdk_int, api.has_mediandk, api.has_aaudio
                 ),
             );
 
-            let cpu = TOPO.get_or_init(ve_hal::cpu::probe_cpu_topology).clone();
-            let mem = ve_mem::run_m1_mem_benchmark(&cache_path);
-            let mem_lvl = if mem.tlsf_leaked_bytes == 0 && mem.cold_tmp_status.starts_with("OK") {
-                KLevel::Info
-            } else {
-                KLevel::Err
-            };
-            klog::log(
-                mem_lvl,
-                "MEM",
-                &format!(
-                    "RAM={}/{}MB Cap={}MB | TLSF=~{}ns/op Leaks={}B | Tmp={}",
-                    mem.ram.avail_mb,
-                    mem.ram.total_mb,
-                    mem.ram.engine_cap_mb,
-                    mem.tlsf_avg_ns,
-                    mem.tlsf_leaked_bytes,
-                    mem.cold_tmp_status
-                ),
-            );
+            if !BOOT_SPAWNED.swap(true, Ordering::SeqCst) {
+                let bg_cache = cache_path.clone();
+                std::thread::spawn(move || {
+                    let tb0 = read_ticks();
+                    let cpu = TOPO.get_or_init(ve_hal::cpu::probe_cpu_topology).clone();
+                    let t_cpu = ticks_to_ns(read_ticks().saturating_sub(tb0)) as f64 / 1e6;
 
-            let pool = WORKER_POOL.get_or_init(|| Arc::new(PersistentWorkerPool::spawn(&cpu)));
-            let sched = pool.run_work_stealing_stress();
-            klog::log(
-                KLevel::Info,
-                "SCHED",
-                &format!(
-                    "All{} Speedup={:.2}x (1x={:.2}ms All={:.2}ms Skew={:.2}ms)",
-                    sched.per_core.len(),
-                    sched.speedup,
-                    sched.single_big_ns as f64 / 1e6,
-                    sched.all_core_wall_ns as f64 / 1e6,
-                    sched.skew_ns as f64 / 1e6
-                ),
-            );
-
-            match ve_vulkan::probe::probe_vulkan() {
-                Ok(v) => {
+                    let tm0 = read_ticks();
+                    let mem = ve_mem::run_m1_mem_benchmark(&bg_cache);
+                    let t_mem = ticks_to_ns(read_ticks().saturating_sub(tm0)) as f64 / 1e6;
+                    let mem_lvl = if mem.tlsf_leaked_bytes == 0 && mem.cold_tmp_status.starts_with("OK") {
+                        KLevel::Info
+                    } else {
+                        KLevel::Err
+                    };
                     klog::log(
-                        KLevel::Info,
-                        "GPU",
+                        mem_lvl,
+                        "MEM",
                         &format!(
-                            "{} v{} Heap={}MB Subg={} FP16={} AHB={} YCbCr={} DispTm={}",
-                            v.device_name,
-                            v.api_version,
-                            v.total_device_local_mb,
-                            v.subgroup_size,
-                            v.has_fp16,
-                            v.has_ahb_ext,
-                            v.has_ycbcr_ext,
-                            v.has_display_timing
+                            "RAM={}/{}MB Cap={}MB | TLSF=~{}ns/op Leaks={}B | Tmp={}",
+                            mem.ram.avail_mb,
+                            mem.ram.total_mb,
+                            mem.ram.engine_cap_mb,
+                            mem.tlsf_avg_ns,
+                            mem.tlsf_leaked_bytes,
+                            mem.cold_tmp_status
                         ),
                     );
-                }
-                Err(e) => klog::log(KLevel::Err, "GPU", &format!("Probe failed: {e}")),
+
+                    let ts0 = read_ticks();
+                    let pool = WORKER_POOL.get_or_init(|| Arc::new(PersistentWorkerPool::spawn(&cpu)));
+                    let sched = pool.run_work_stealing_stress();
+                    let t_sched = ticks_to_ns(read_ticks().saturating_sub(ts0)) as f64 / 1e6;
+                    let skew_ms = sched.skew_ns as f64 / 1e6;
+                    klog::log(
+                        if sched.active_cores == sched.per_core.len() && skew_ms <= 1.0 {
+                            KLevel::Info
+                        } else {
+                            KLevel::Warn
+                        },
+                        "SCHED",
+                        &format!(
+                            "Rendezvous {}/{} cores | Speedup={:.2}x (1x={:.2}ms All={:.2}ms Skew={:.2}ms)",
+                            sched.active_cores,
+                            sched.per_core.len(),
+                            sched.speedup,
+                            sched.single_big_ns as f64 / 1e6,
+                            sched.all_core_wall_ns as f64 / 1e6,
+                            skew_ms
+                        ),
+                    );
+
+                    let tg0 = read_ticks();
+                    match ve_vulkan::probe::probe_vulkan() {
+                        Ok(v) => {
+                            klog::log(
+                                KLevel::Info,
+                                "GPU",
+                                &format!(
+                                    "{} v{} Heap={}MB Subg={} FP16={} AHB={} YCbCr={} DispTm={}",
+                                    v.device_name,
+                                    v.api_version,
+                                    v.total_device_local_mb,
+                                    v.subgroup_size,
+                                    v.has_fp16,
+                                    v.has_ahb_ext,
+                                    v.has_ycbcr_ext,
+                                    v.has_display_timing
+                                ),
+                            );
+                        }
+                        Err(e) => klog::log(KLevel::Err, "GPU", &format!("Probe failed: {e}")),
+                    }
+                    let t_gpu = ticks_to_ns(read_ticks().saturating_sub(tg0)) as f64 / 1e6;
+                    let t_tot = ticks_to_ns(read_ticks().saturating_sub(tb0)) as f64 / 1e6;
+                    klog::log(
+                        KLevel::Info,
+                        "BOOT-T",
+                        &format!(
+                            "BG Async Boot Done={t_tot:.1}ms (CPU={t_cpu:.1} MEM={t_mem:.1} SCHED={t_sched:.1} GPU={t_gpu:.1})"
+                        ),
+                    );
+                });
             }
 
             let status = if prev_crash.is_some() {
                 "CRASH RECOVERED"
             } else {
-                "MAGMA STUDIO READY"
+                "FAST-BOOT OK"
             };
             JString::from_str(env, status)
         })
@@ -172,6 +204,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeStartVulkan<'loc
     let w = unsafe { ANativeWindow_getWidth(win) }.max(1) as u32;
     let h = unsafe { ANativeWindow_getHeight(win) }.max(1) as u32;
     let win_addr = win as usize;
+    let num_cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize;
     let (big_core, little_core) = TOPO
         .get()
         .map(|t| {
@@ -183,7 +216,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeStartVulkan<'loc
                 .unwrap_or(0);
             (t.fastest_core_id, lit)
         })
-        .unwrap_or((0, 0));
+        .unwrap_or((num_cores.saturating_sub(1), 0));
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
@@ -319,6 +352,16 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeImportVideoFd<'l
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeOnTrimMemory<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    level: i32,
+) {
+    let lvl = if level >= 15 { KLevel::Warn } else { KLevel::Info };
+    klog::log(lvl, "MEMPRESS", &format!("Android onTrimMemory level={level} (iOS Jetsam purge hook)"));
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeGetStatusBar<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
@@ -326,7 +369,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeGetStatusBar<'lo
     unowned_env
         .with_env(|env| -> jni::errors::Result<JString<'local>> {
             let s = format!(
-                "{}  |  {}",
+                "{} | {}",
                 timeline().format_status_bar(),
                 fps_mon().format_compact_pill()
             );
@@ -383,7 +426,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeRunStressTest<'l
 ) {
     if let Some(pool) = WORKER_POOL.get().cloned() {
         std::thread::spawn(move || {
-            klog::log(KLevel::Info, "STRESS", "Dispatching 256-tile Work-Stealing NEON stress...");
+            klog::log(KLevel::Info, "STRESS", "Dispatching Two-Phase Rendezvous 256-tile NEON stress...");
             let r = pool.run_work_stealing_stress();
             let mut per = String::new();
             for c in &r.per_core {
@@ -395,12 +438,18 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeRunStressTest<'l
                 ));
             }
             let skew = r.skew_ns as f64 / 1e6;
-            let lvl = if skew > 1.0 { KLevel::Warn } else { KLevel::Info };
+            let lvl = if r.active_cores == r.per_core.len() && skew <= 1.0 {
+                KLevel::Info
+            } else {
+                KLevel::Warn
+            };
             klog::log(
                 lvl,
                 "STRESS",
                 &format!(
-                    "Done: {:.2}x (1x={:.2}ms All={:.2}ms Skew={:.2}ms) | {per}",
+                    "Done {}/{} cores: {:.2}x (1x={:.2}ms All={:.2}ms Skew={:.2}ms) | {per}",
+                    r.active_cores,
+                    r.per_core.len(),
                     r.speedup,
                     r.single_big_ns as f64 / 1e6,
                     r.all_core_wall_ns as f64 / 1e6,
@@ -408,6 +457,8 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeRunStressTest<'l
                 ),
             );
         });
+    } else {
+        klog::log(KLevel::Warn, "STRESS", "Worker pool still calibrating in BG boot, retry in 1s");
     }
 }
 
@@ -430,7 +481,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeDumpDiagnostics<
         .with_env(|env| -> jni::errors::Result<JString<'local>> {
             let dir = cache_dir.try_to_string(env)?;
             let dump = format!(
-                "{}\n--- MAGMA KERNEL v2 CONSOLE ---\n{}",
+                "{}\n--- MAGMA KERNEL v3 CONSOLE ---\n{}",
                 fps_mon().format_hud(),
                 klog::format_console(KLevel::Info, 128)
             );

@@ -2,6 +2,7 @@ use crate::klog::{self, KLevel};
 use std::fs;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use ve_hal::timer::{read_ticks, ticks_to_ns};
 
 #[derive(Clone, Copy, Default)]
 pub struct HardwareSensors {
@@ -9,7 +10,11 @@ pub struct HardwareSensors {
     pub big_mhz: u32,
     pub temp_c: f32,
     pub gpu_busy_pct: i32,
-    pub rss_mb: f32,
+    pub priv_dirty_mb: f32, // iOS phys_footprint equivalent (real private app RAM)
+    pub pss_mb: f32,        // Proportional set size
+    pub rss_mb: f32,        // Total resident (includes shared Android/driver .so)
+    pub swap_mb: f32,
+    pub proc_cpu_pct: f32,
     pub threads: u32,
     pub maj_faults: u64,
     pub min_faults: u64,
@@ -17,6 +22,8 @@ pub struct HardwareSensors {
 
 static TEMP_PATH: OnceLock<Option<String>> = OnceLock::new();
 static LAST_MAJFLT: AtomicU64 = AtomicU64::new(0);
+static LAST_PROC_JIFFIES: AtomicU64 = AtomicU64::new(0);
+static LAST_SAMPLE_TICKS: AtomicU64 = AtomicU64::new(0);
 
 fn discover_temp_path() -> Option<String> {
     let mut fallback: Option<String> = None;
@@ -90,21 +97,47 @@ fn read_gpu_busy() -> i32 {
     -1
 }
 
-fn read_proc_stat() -> (u32, u64, u64) {
+/// Parses /proc/self/smaps_rollup for iOS-style phys_footprint (Private_Dirty + SwapPss)
+fn read_smaps_footprint() -> (f32, f32, f32) {
+    let Ok(s) = fs::read_to_string("/proc/self/smaps_rollup") else {
+        return (0.0, 0.0, 0.0);
+    };
+    let mut pss_kb = 0u64;
+    let mut priv_dirty_kb = 0u64;
+    let mut swap_kb = 0u64;
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("Pss:") {
+            pss_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("Private_Dirty:") {
+            priv_dirty_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("SwapPss:") {
+            swap_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        }
+    }
+    (
+        (priv_dirty_kb + swap_kb) as f32 / 1024.0,
+        pss_kb as f32 / 1024.0,
+        swap_kb as f32 / 1024.0,
+    )
+}
+
+fn read_proc_stat() -> (u32, u64, u64, u64) {
     let Ok(s) = fs::read_to_string("/proc/self/stat") else {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     };
     let Some(rp) = s.rfind(')') else {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     };
     let fields: Vec<&str> = s[rp + 1..].split_whitespace().collect();
     if fields.len() <= 17 {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     }
     let minflt = fields[7].parse::<u64>().unwrap_or(0);
     let majflt = fields[9].parse::<u64>().unwrap_or(0);
+    let utime = fields[11].parse::<u64>().unwrap_or(0);
+    let stime = fields[12].parse::<u64>().unwrap_or(0);
     let threads = fields[17].parse::<u32>().unwrap_or(0);
-    (threads, majflt, minflt)
+    (threads, majflt, minflt, utime + stime)
 }
 
 fn read_rss_mb() -> f32 {
@@ -118,7 +151,7 @@ fn read_rss_mb() -> f32 {
 }
 
 pub fn sample_sensors(little_core: usize, big_core: usize) -> HardwareSensors {
-    let (threads, maj_faults, min_faults) = read_proc_stat();
+    let (threads, maj_faults, min_faults, cur_jiffies) = read_proc_stat();
     let prev_maj = LAST_MAJFLT.swap(maj_faults, Ordering::Relaxed);
     if prev_maj > 0 && maj_faults > prev_maj {
         klog::log(
@@ -127,12 +160,35 @@ pub fn sample_sensors(little_core: usize, big_core: usize) -> HardwareSensors {
             &format!("Major page faults increased: {} -> {}", prev_maj, maj_faults),
         );
     }
+
+    let now_ticks = read_ticks();
+    let prev_ticks = LAST_SAMPLE_TICKS.swap(now_ticks, Ordering::Relaxed);
+    let prev_jiffies = LAST_PROC_JIFFIES.swap(cur_jiffies, Ordering::Relaxed);
+    let proc_cpu_pct = if prev_ticks > 0 && cur_jiffies >= prev_jiffies {
+        let dt_sec = ticks_to_ns(now_ticks.saturating_sub(prev_ticks)) as f64 / 1e9;
+        let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+        if dt_sec > 0.05 {
+            (((cur_jiffies - prev_jiffies) as f64 / clk_tck) / dt_sec * 100.0).clamp(0.0, 800.0) as f32
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let (priv_dirty_mb, pss_mb, swap_mb) = read_smaps_footprint();
+    let rss_mb = read_rss_mb();
+
     HardwareSensors {
         little_mhz: read_cur_mhz(little_core),
         big_mhz: read_cur_mhz(big_core),
         temp_c: read_temp_c(),
         gpu_busy_pct: read_gpu_busy(),
-        rss_mb: read_rss_mb(),
+        priv_dirty_mb: if priv_dirty_mb > 0.1 { priv_dirty_mb } else { rss_mb },
+        pss_mb,
+        rss_mb,
+        swap_mb,
+        proc_cpu_pct,
         threads,
         maj_faults,
         min_faults,

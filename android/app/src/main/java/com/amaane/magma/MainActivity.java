@@ -14,8 +14,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
+import android.text.TextUtils;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -44,6 +44,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     public static native void nativeSetEngineMode(int mode);
     public static native String nativeEditorAction(int actionId, float value);
     public static native String nativeImportVideoFd(int fd, String name);
+    public static native void nativeOnTrimMemory(int level);
     public static native String nativeGetStatusBar();
     public static native String nativeGetFpsHud();
     public static native String nativeGetKernelConsole(int minLevel);
@@ -72,7 +73,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final Runnable ticker = new Runnable() {
         @Override
         public void run() {
-            statusBarView.setText("MAGMA  |  " + nativeGetStatusBar());
+            statusBarView.setText("MAGMA " + nativeGetStatusBar());
             if (hudOpen) {
                 hudView.setText(nativeGetFpsHud());
             }
@@ -91,11 +92,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private Button makeBtn(String label, String bgHex, View.OnClickListener onClick) {
         Button b = new Button(this);
         b.setText(label);
-        b.setTextSize(9.0f);
+        b.setTextSize(8.5f);
         b.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         b.setTextColor(Color.parseColor("#FFEFE5"));
         b.setBackgroundColor(Color.parseColor(bgHex));
-        b.setPadding(12, 4, 12, 4);
+        b.setPadding(10, 4, 10, 4);
         b.setMinHeight(0);
         b.setMinimumHeight(0);
         b.setMinWidth(0);
@@ -176,18 +177,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         });
         root.addView(surfaceView);
 
-        // === 1. Slim Top Studio Header Bar ===
+        // === 1. Strict Single-Line Slim Studio Top Bar ===
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setBackgroundColor(Color.parseColor("#DD0D0B0C"));
-        topBar.setPadding(12, 6, 12, 6);
+        topBar.setBackgroundColor(Color.parseColor("#E60B0A0C"));
+        topBar.setPadding(10, 5, 10, 5);
 
         statusBarView = new TextView(this);
         statusBarView.setTextColor(Color.parseColor("#FFE8D6"));
         statusBarView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        statusBarView.setTextSize(9.5f);
-        statusBarView.setText("MAGMA  |  " + bootStatus);
+        statusBarView.setTextSize(8.8f);
+        statusBarView.setSingleLine(true);
+        statusBarView.setEllipsize(TextUtils.TruncateAt.END);
+        statusBarView.setText("MAGMA " + bootStatus);
         statusBarView.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         topBar.addView(statusBarView);
 
@@ -229,17 +232,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP);
         root.addView(topBar, topLp);
 
-        // === 2. Toggleable Kernel v2 Telemetry HUD ===
+        // === 2. Toggleable Kernel v3 Telemetry HUD ===
         hudView = new TextView(this);
         hudView.setTextColor(Color.parseColor("#7CFFB2"));
         hudView.setBackgroundColor(Color.parseColor("#CC070808"));
         hudView.setTypeface(Typeface.MONOSPACE);
-        hudView.setTextSize(9.0f);
+        hudView.setTextSize(8.8f);
         hudView.setPadding(12, 8, 12, 8);
         hudView.setVisibility(View.GONE);
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
-        hudLp.setMargins(12, 66, 12, 0);
+        hudLp.setMargins(12, 58, 12, 0);
         root.addView(hudView, hudLp);
 
         // === 3. Toggleable Real-Time FX & 3D Inspector Drawer ===
@@ -256,13 +259,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         fxDrawer.addView(makeSliderRow("3D TILT-X", 100, 50, 11, -0.6f, 0.6f));
         fxDrawer.addView(makeBtn("RESET FX/3D", "#CC772211", v -> nativeEditorAction(12, 0f)));
         FrameLayout.LayoutParams fxLp = new FrameLayout.LayoutParams(420, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
-        fxLp.setMargins(0, 68, 14, 0);
+        fxLp.setMargins(0, 58, 14, 0);
         root.addView(fxDrawer, fxLp);
 
-        // === 4. Toggleable Kernel v2 Console Drawer ===
+        // === 4. Toggleable Kernel v3 Console Drawer ===
         klogPanel = new LinearLayout(this);
         klogPanel.setOrientation(LinearLayout.VERTICAL);
-        klogPanel.setBackgroundColor(Color.parseColor("#E0080606"));
+        klogPanel.setBackgroundColor(Color.parseColor("#E6080606"));
         klogPanel.setPadding(10, 8, 10, 8);
         klogPanel.setVisibility(View.GONE);
 
@@ -282,7 +285,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (cm != null) {
                 cm.setPrimaryClip(ClipData.newPlainText("MagmaDiag", dump));
             }
-            Toast.makeText(this, "Saved & Copied Kernel v2 Dump", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Saved & Copied Kernel v3 Dump", Toast.LENGTH_SHORT).show();
         }));
         kTools.addView(makeBtn("CLR", "#CC331818", v -> {
             nativeClearConsole();
@@ -297,7 +300,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         consoleView = new TextView(this);
         consoleView.setTextColor(Color.parseColor("#F4DFD0"));
         consoleView.setTypeface(Typeface.MONOSPACE);
-        consoleView.setTextSize(9.0f);
+        consoleView.setTextSize(8.8f);
         consoleView.setPadding(8, 6, 8, 6);
 
         consoleScroll = new ScrollView(this);
@@ -308,10 +311,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         FrameLayout.LayoutParams kLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
-        kLp.setMargins(12, 68, 12, 12);
+        kLp.setMargins(12, 58, 12, 12);
         root.addView(klogPanel, kLp);
 
         setContentView(root);
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        nativeOnTrimMemory(level);
     }
 
     @Override

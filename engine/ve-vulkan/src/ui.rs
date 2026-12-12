@@ -10,7 +10,7 @@ pub struct UiQuad {
     pub rect: [f32; 4],   // x, y, w, h
     pub color: [f32; 4],  // r, g, b, a
     pub border: [f32; 4], // r, g, b, a
-    pub params: [f32; 4], // radius, border_px, style_id, aux
+    pub params: [f32; 4], // radius, border_px, style_id, aux/label_id
 }
 
 #[repr(C)]
@@ -32,12 +32,12 @@ pub enum EngineMode {
 
 #[derive(Clone, Copy, Debug)]
 pub struct FxParams {
-    pub exposure: f32,   // -1.0..1.0
-    pub contrast: f32,   // 0.5..2.0
-    pub saturation: f32, // 0.0..2.0
-    pub vignette: f32,   // 0.0..1.0
-    pub zoom: f32,       // 0.5..2.5
-    pub tilt_x: f32,     // -0.6..0.6
+    pub exposure: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub vignette: f32,
+    pub zoom: f32,
+    pub tilt_x: f32,
 }
 
 impl Default for FxParams {
@@ -56,11 +56,11 @@ impl Default for FxParams {
 #[derive(Clone, Debug)]
 pub struct TimelineClip {
     pub id: u32,
-    pub track: usize, // 0=V2, 1=V1, 2=FX, 3=A1
+    pub track: usize,
     pub start_sec: f32,
     pub duration_sec: f32,
     pub color: [f32; 4],
-    pub style: f32, // 2.0=audio wave, 3.0=video filmstrip, 4.0=fx layer
+    pub style: f32,
     pub seed: f32,
 }
 
@@ -78,7 +78,7 @@ struct EditorDoc {
     undo_stack: Vec<Vec<TimelineClip>>,
     next_id: u32,
     selected_id: Option<u32>,
-    active_tool: u32, // 0=CUT, 1=FX, 2=3D, 3=LUT, 4=AUDIO
+    active_tool: u32, // 0=CUT, 1=FX, 2=3D, 3=LUT, 4=AUD
     timeline_len_sec: f32,
     playhead_sec: f32,
     zoom: f32,
@@ -186,7 +186,6 @@ impl EditorDoc {
     }
 
     fn active_video_tint(&self) -> [f32; 4] {
-        // Pick topmost active video clip under playhead (V2 overrides V1)
         for trk in [0usize, 1usize] {
             for c in &self.clips {
                 if c.track == trk
@@ -287,15 +286,9 @@ impl TimelineState {
             let ph = g.playhead_sec;
             let mins = (ph / 60.0) as u32;
             let secs = ph % 60.0;
-            let tot_m = (g.timeline_len_sec / 60.0) as u32;
-            let tot_s = g.timeline_len_sec % 60.0;
-            let state = if g.playing { "PLAY" } else { "PAUSE" };
+            let state = if g.playing { ">" } else { "||" };
             let sel = g.selected_id.map(|id| format!("#{id}")).unwrap_or_else(|| "-".to_string());
-            format!(
-                "{state} {mins:02}:{secs:05.2}/{tot_m:02}:{tot_s:04.1} | Clips:{} Sel:{sel} | Z:{:.1}x",
-                g.clips.len(),
-                g.zoom
-            )
+            format!("{state} {mins:02}:{secs:05.2} C:{} {sel} {:.1}x", g.clips.len(), g.zoom)
         } else {
             "MAGMA".to_string()
         }
@@ -338,7 +331,6 @@ impl TimelineState {
                     klog::log(KLevel::Info, "EDITOR", &format!("Transport -> {msg}"));
                 }
                 2 => {
-                    // SPLIT selected clip at playhead
                     if let Some(sel_id) = g.selected_id {
                         if let Some(pos) = g.clips.iter().position(|c| c.id == sel_id) {
                             let c = g.clips[pos].clone();
@@ -369,7 +361,6 @@ impl TimelineState {
                     }
                 }
                 3 => {
-                    // DELETE selected clip
                     if let Some(sel_id) = g.selected_id {
                         if let Some(pos) = g.clips.iter().position(|c| c.id == sel_id) {
                             g.push_undo();
@@ -381,7 +372,6 @@ impl TimelineState {
                     }
                 }
                 4 => {
-                    // UNDO
                     if let Some(prev) = g.undo_stack.pop() {
                         g.clips = prev;
                         g.selected_id = g.clips.first().map(|c| c.id);
@@ -427,7 +417,7 @@ impl TimelineState {
         let h = self.last_height.load(Ordering::Relaxed).max(1) as f32;
 
         let pad = (h * 0.012).clamp(8.0, 16.0);
-        let top_reserved = h * 0.11;
+        let top_reserved = h * 0.085;
         let tl_top = h * 0.56;
         let tl_h = (h - tl_top - pad).max(80.0);
         let ruler_h = (tl_h * 0.14).clamp(22.0, 34.0);
@@ -440,7 +430,6 @@ impl TimelineState {
         let rail_w = w * 0.062;
 
         if let Ok(mut g) = self.doc.lock() {
-            // 2-finger pinch zoom on timeline
             if pointer_count >= 2 && y >= tl_top {
                 let dist = ((x2 - x).hypot(y2 - y)).max(10.0);
                 if g.pinch_start_dist <= 1.0 {
@@ -461,18 +450,16 @@ impl TimelineState {
 
             match action {
                 0 => {
-                    // Check Left Tool Rail Tap
                     if x >= pad && x <= pad + rail_w && y >= top_reserved + pad && y < tl_top {
                         let rail_h = (tl_top - top_reserved - pad * 2.0).max(40.0);
                         let rel = ((y - (top_reserved + pad)) / rail_h).clamp(0.0, 0.99);
                         g.active_tool = (rel * 5.0) as u32;
-                        klog::log(KLevel::Info, "TOOL", &format!("Selected tool slot {}", g.active_tool));
+                        let names = ["CUT", "FX", "3D", "LUT", "AUD"];
+                        klog::log(KLevel::Info, "TOOL", &format!("Active tool: {}", names[g.active_tool as usize]));
                     } else if y >= tl_top && y <= tl_top + ruler_h + 8.0 && x >= track_left {
-                        // Ruler scrub
                         g.drag = DragMode::Scrub;
                         g.playhead_sec = ((x - track_left) * px_to_sec).clamp(0.0, g.timeline_len_sec);
                     } else if y > tracks_y0 && x >= track_left {
-                        // Clip hit-test (select, trim handle, or move)
                         let row = ((y - tracks_y0) / (row_h + track_gap)) as usize;
                         let mut hit = None;
                         if row < 4 {
@@ -503,12 +490,10 @@ impl TimelineState {
                             g.drag_orig_dur = orig_d;
                             g.push_undo();
                         } else {
-                            // Empty lane drag = scrub playhead
                             g.drag = DragMode::Scrub;
                             g.playhead_sec = ((x - track_left) * px_to_sec).clamp(0.0, g.timeline_len_sec);
                         }
                     } else if y >= top_reserved && y < tl_top && x > pad + rail_w && x < w - pad - rail_w {
-                        // Tap preview canvas -> toggle play/pause
                         g.playing = !g.playing;
                     }
                 }
@@ -568,18 +553,19 @@ impl TimelineState {
         };
 
         let pad = (height * 0.012).clamp(8.0, 16.0);
-        let top_reserved = height * 0.11;
+        let top_reserved = height * 0.085;
         let tl_top = height * 0.56;
 
-        // 1. Left Tool Rail (5 modes: CUT, FX, 3D, LUT, AUDIO)
+        // 1. Left Tool Rail with Shader-Rendered Crisp Labels (CUT, FX, 3D, LUT, AUD)
         let rail_w = width * 0.062;
         let rail_h = (tl_top - top_reserved - pad * 2.0).max(40.0);
         push(UiQuad {
             rect: [pad, top_reserved + pad, rail_w, rail_h],
-            color: [0.08, 0.08, 0.09, 0.97],
+            color: [0.08, 0.08, 0.09, 1.0],
             border: [0.22, 0.16, 0.15, 0.9],
             params: [10.0, 1.5, 0.0, 0.0],
         });
+        let tool_labels: [f32; 5] = [5.0, 3.0, 6.0, 7.0, 8.0]; // CUT, FX, 3D, LUT, AUD
         let btn_gap = 6.0;
         let btn_h = ((rail_h - 16.0 - btn_gap * 4.0) / 5.0).max(16.0);
         for i in 0..5u32 {
@@ -588,20 +574,20 @@ impl TimelineState {
             push(UiQuad {
                 rect: [pad + 7.0, by, rail_w - 14.0, btn_h],
                 color: if active {
-                    [0.86, 0.30, 0.11, 0.98]
+                    [0.86, 0.30, 0.11, 1.0]
                 } else {
-                    [0.14, 0.13, 0.15, 0.95]
+                    [0.14, 0.13, 0.15, 1.0]
                 },
                 border: if active {
                     [1.0, 0.72, 0.45, 0.95]
                 } else {
                     [0.30, 0.23, 0.21, 0.7]
                 },
-                params: [7.0, 1.4, 0.0, 0.0],
+                params: [7.0, 1.4, 5.0, tool_labels[i as usize]], // style 5.0 = labeled badge
             });
         }
 
-        // 2. Center 16:9 Live Preview Monitor (with Live FX/3D Shader!)
+        // 2. Center 16:9 Live Preview Monitor (style 1.0 = FP16 zero-trig FX/3D shader)
         let avail_h = (tl_top - top_reserved - pad * 2.0).max(60.0);
         let max_cw = (width - rail_w * 2.0 - pad * 4.0).max(100.0);
         let mut cw = avail_h * (16.0 / 9.0);
@@ -626,14 +612,14 @@ impl TimelineState {
             rect: [cx, cy, cw, ch],
             color: g.active_video_tint(),
             border: [0.0, 0.0, 0.0, 0.0],
-            params: [7.0, 0.0, 1.0, 0.0], // style 1.0 = Live FX/3D Preview
+            params: [7.0, 0.0, 1.0, 0.0],
         });
 
-        // 3. Right Live FX Meter Panel (reflects live Exposure/Contrast/Sat/Vig/Zoom/3D meters)
+        // 3. Right Live FX Meter Panel
         let insp_x = width - pad - rail_w;
         push(UiQuad {
             rect: [insp_x, top_reserved + pad, rail_w, rail_h],
-            color: [0.08, 0.08, 0.09, 0.97],
+            color: [0.08, 0.08, 0.09, 1.0],
             border: [0.22, 0.16, 0.15, 0.9],
             params: [10.0, 1.5, 0.0, 0.0],
         });
@@ -652,23 +638,23 @@ impl TimelineState {
             let bar_w = (rail_w - 14.0).max(10.0);
             push(UiQuad {
                 rect: [insp_x + 7.0, my, bar_w, m_h],
-                color: [0.14, 0.13, 0.15, 0.95],
+                color: [0.14, 0.13, 0.15, 1.0],
                 border: [0.25, 0.20, 0.20, 0.6],
                 params: [4.0, 1.0, 0.0, 0.0],
             });
             push(UiQuad {
                 rect: [insp_x + 7.0, my, (bar_w * val.clamp(0.05, 1.0)).max(4.0), m_h],
-                color: [0.92, 0.38, 0.14, 0.90],
+                color: [0.92, 0.38, 0.14, 1.0],
                 border: [0.0, 0.0, 0.0, 0.0],
                 params: [4.0, 0.0, 0.0, 0.0],
             });
         }
 
-        // 4. Bottom Multi-Track Pro Timeline Dock
+        // 4. Bottom Multi-Track Pro Timeline Dock (Reduced Overdraw: direct lane layout)
         let tl_h = (height - tl_top - pad).max(80.0);
         push(UiQuad {
             rect: [pad, tl_top, width - pad * 2.0, tl_h],
-            color: [0.065, 0.065, 0.075, 0.98],
+            color: [0.065, 0.065, 0.075, 1.0],
             border: [0.24, 0.18, 0.17, 0.95],
             params: [12.0, 1.5, 0.0, 0.0],
         });
@@ -679,7 +665,6 @@ impl TimelineState {
         let ruler_h = (tl_h * 0.14).clamp(22.0, 34.0);
         let visible_sec = (g.timeline_len_sec / g.zoom).max(2.0);
 
-        // Time Ruler
         push(UiQuad {
             rect: [track_left, tl_top + 4.0, track_w, ruler_h],
             color: [0.10, 0.10, 0.115, 1.0],
@@ -703,7 +688,7 @@ impl TimelineState {
             });
         }
 
-        // 4 Track Lanes (V2, V1, FX, A1)
+        // 4 Labeled Track Headers (V2, V1, FX, A1) + Track Lanes
         let tracks_y0 = tl_top + ruler_h + 8.0;
         let track_gap = 6.0;
         let row_h = ((tl_h - ruler_h - 16.0 - track_gap * 3.0) / 4.0).max(20.0);
@@ -714,6 +699,7 @@ impl TimelineState {
             [0.74, 0.34, 0.96, 0.95],
             [0.16, 0.72, 0.52, 0.95],
         ];
+        let track_labels: [f32; 4] = [1.0, 2.0, 3.0, 4.0]; // V2, V1, FX, A1
 
         for row in 0..4 {
             let ry = tracks_y0 + (row as f32) * (row_h + track_gap);
@@ -721,17 +707,16 @@ impl TimelineState {
                 rect: [pad + 6.0, ry, header_w, row_h],
                 color: [0.12, 0.115, 0.13, 1.0],
                 border: track_accents[row],
-                params: [6.0, 1.6, 0.0, 0.0],
+                params: [6.0, 1.6, 5.0, track_labels[row]], // style 5.0 = crisp label
             });
             push(UiQuad {
                 rect: [track_left, ry, track_w, row_h],
-                color: [0.095, 0.095, 0.105, 0.96],
+                color: [0.095, 0.095, 0.105, 1.0],
                 border: [0.17, 0.17, 0.19, 0.65],
                 params: [6.0, 1.0, 0.0, 0.0],
             });
         }
 
-        // Render Dynamic Clips (with Selection Glow + Trim Handles)
         for c in &g.clips {
             if c.track >= 4 {
                 continue;
