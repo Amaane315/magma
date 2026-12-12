@@ -28,13 +28,17 @@ unsafe impl Sync for AdpfSession {}
 
 impl AdpfSession {
     pub fn start(tids: &[i32], target_work_ns: i64) -> Option<Self> {
+        Self::start_diag(tids, target_work_ns).ok()
+    }
+
+    pub fn start_diag(tids: &[i32], target_work_ns: i64) -> Result<Self, &'static str> {
         if tids.is_empty() {
-            return None;
+            return Err("empty_tids");
         }
         unsafe {
             let lib = libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW);
             if lib.is_null() {
-                return None;
+                return Err("dlopen_libandroid_null");
             }
             let p_get = libc::dlsym(lib, c"APerformanceHint_getManager".as_ptr());
             let p_create = libc::dlsym(lib, c"APerformanceHint_createSession".as_ptr());
@@ -42,7 +46,7 @@ impl AdpfSession {
             let p_close = libc::dlsym(lib, c"APerformanceHint_closeSession".as_ptr());
             if p_get.is_null() || p_create.is_null() || p_report.is_null() || p_close.is_null() {
                 libc::dlclose(lib);
-                return None;
+                return Err("dlsym_missing");
             }
             let get_fn: GetManagerFn = core::mem::transmute(p_get);
             let create_fn: CreateSessionFn = core::mem::transmute(p_create);
@@ -52,14 +56,14 @@ impl AdpfSession {
             let mgr = get_fn();
             if mgr.is_null() {
                 libc::dlclose(lib);
-                return None;
+                return Err("oem_powerhal_mgr_null");
             }
             let session = create_fn(mgr, tids.as_ptr(), tids.len(), target_work_ns);
             if session.is_null() {
                 libc::dlclose(lib);
-                return None;
+                return Err("oem_session_null");
             }
-            Some(Self {
+            Ok(Self {
                 lib,
                 session,
                 report_fn,

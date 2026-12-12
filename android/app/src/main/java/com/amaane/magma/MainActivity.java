@@ -10,6 +10,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -31,6 +32,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     public static native String nativeInitEngine(String cacheDir);
     public static native void nativeStartVulkan(Surface surface);
     public static native void nativeStopVulkan();
+    public static native void nativeOnTouch(int action, float x, float y);
+    public static native void nativeSetEngineMode(int mode);
     public static native String nativeGetFpsHud();
     public static native String nativeGetKernelConsole(int minLevel);
     public static native long nativeGetKernelSeq();
@@ -40,7 +43,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private TextView fpsView;
     private TextView consoleView;
     private ScrollView consoleScroll;
-    private boolean consoleOpen = true;
+    private boolean consoleOpen = false; // Default OFF so pure Vulkan SDF Timeline is visible immediately
+    private int engineMode = 0; // 0 = LIVE, 1 = IDLE (0-FPS)
     private int filterLevel = 0;
     private long lastRenderedSeq = -1L;
 
@@ -64,10 +68,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private Button makeBtn(String label, View.OnClickListener onClick) {
         Button b = new Button(this);
         b.setText(label);
-        b.setTextSize(10f);
+        b.setTextSize(9.5f);
         b.setTextColor(Color.parseColor("#FFE8D6"));
-        b.setBackgroundColor(Color.parseColor("#AA2B1410"));
-        b.setPadding(16, 6, 16, 6);
+        b.setBackgroundColor(Color.parseColor("#CC2B1410"));
+        b.setPadding(14, 5, 14, 5);
         b.setMinHeight(0);
         b.setMinimumHeight(0);
         b.setMinWidth(0);
@@ -76,7 +80,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        lp.setMargins(6, 0, 0, 0);
+        lp.setMargins(5, 0, 0, 0);
         b.setLayoutParams(lp);
         b.setOnClickListener(onClick);
         return b;
@@ -95,11 +99,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         FrameLayout root = new FrameLayout(this);
         SurfaceView surfaceView = new SurfaceView(this);
         surfaceView.getHolder().addCallback(this);
+        surfaceView.setOnTouchListener((v, ev) -> {
+            nativeOnTouch(ev.getActionMasked(), ev.getX(), ev.getY());
+            return true;
+        });
         root.addView(surfaceView);
 
         LinearLayout overlay = new LinearLayout(this);
         overlay.setOrientation(LinearLayout.VERTICAL);
-        overlay.setPadding(16, 12, 16, 12);
+        overlay.setPadding(12, 8, 12, 8);
 
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
@@ -109,8 +117,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         fpsView.setTextColor(Color.parseColor("#7CFFB2"));
         fpsView.setBackgroundColor(Color.parseColor("#AA000000"));
         fpsView.setTypeface(Typeface.MONOSPACE);
-        fpsView.setTextSize(10f);
-        fpsView.setPadding(14, 10, 14, 10);
+        fpsView.setTextSize(9.0f);
+        fpsView.setPadding(10, 6, 10, 6);
         fpsView.setText("BOOT: " + bootStatus);
         LinearLayout.LayoutParams fpsLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         fpsView.setLayoutParams(fpsLp);
@@ -118,6 +126,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         LinearLayout btnBar = new LinearLayout(this);
         btnBar.setOrientation(LinearLayout.HORIZONTAL);
+
+        final Button modeBtn = makeBtn("LIVE", null);
+        modeBtn.setOnClickListener(v -> {
+            engineMode = (engineMode == 0) ? 1 : 0;
+            modeBtn.setText(engineMode == 0 ? "LIVE" : "IDLE");
+            nativeSetEngineMode(engineMode);
+        });
+        btnBar.addView(modeBtn);
+
         btnBar.addView(makeBtn("KLOG", v -> {
             consoleOpen = !consoleOpen;
             consoleScroll.setVisibility(consoleOpen ? View.VISIBLE : View.GONE);
@@ -152,14 +169,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         consoleView = new TextView(this);
         consoleView.setTextColor(Color.parseColor("#F4DFD0"));
         consoleView.setTypeface(Typeface.MONOSPACE);
-        consoleView.setTextSize(9.5f);
-        consoleView.setPadding(14, 10, 14, 10);
+        consoleView.setTextSize(9.0f);
+        consoleView.setPadding(12, 8, 12, 8);
 
         consoleScroll = new ScrollView(this);
-        consoleScroll.setBackgroundColor(Color.parseColor("#99080606"));
+        consoleScroll.setBackgroundColor(Color.parseColor("#BB080606"));
+        consoleScroll.setVisibility(View.GONE);
         LinearLayout.LayoutParams csLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-        csLp.setMargins(0, 8, 0, 0);
+        csLp.setMargins(0, 6, 0, 0);
         consoleScroll.setLayoutParams(csLp);
         consoleScroll.addView(consoleView);
         overlay.addView(consoleScroll);

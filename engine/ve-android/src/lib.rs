@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use ve_diag::{FpsMonitor, KLevel, klog};
 use ve_hal::cpu::CpuTopology;
 use ve_sched::PersistentWorkerPool;
+use ve_vulkan::ui::{EngineMode, TimelineState};
 
 #[link(name = "android")]
 unsafe extern "C" {
@@ -25,10 +26,15 @@ struct EngineRuntime {
 static TOPO: OnceLock<CpuTopology> = OnceLock::new();
 static WORKER_POOL: OnceLock<Arc<PersistentWorkerPool>> = OnceLock::new();
 static FPS_MON: OnceLock<Arc<FpsMonitor>> = OnceLock::new();
+static TIMELINE: OnceLock<Arc<TimelineState>> = OnceLock::new();
 static RUNTIME: OnceLock<Mutex<Option<EngineRuntime>>> = OnceLock::new();
 
 fn fps_mon() -> &'static Arc<FpsMonitor> {
     FPS_MON.get_or_init(|| Arc::new(FpsMonitor::new()))
+}
+
+fn timeline() -> &'static Arc<TimelineState> {
+    TIMELINE.get_or_init(|| Arc::new(TimelineState::new()))
 }
 
 fn runtime() -> &'static Mutex<Option<EngineRuntime>> {
@@ -58,7 +64,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
             let cache_path = cache_dir.try_to_string(env)?;
             let prev_crash = ve_diag::crash::install_blackbox(&cache_path);
 
-            klog::log(KLevel::Info, "BOOT", "Tensomic Magma M1.6 Engine Booting...");
+            klog::log(KLevel::Info, "BOOT", "Tensomic Magma M2 Engine Booting...");
             let api = ve_hal::android_api::probe_android_api();
             klog::log(
                 KLevel::Info,
@@ -70,22 +76,6 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
             );
 
             let cpu = TOPO.get_or_init(ve_hal::cpu::probe_cpu_topology).clone();
-            for c in &cpu.cores {
-                klog::log(
-                    KLevel::Info,
-                    "CPU",
-                    &format!(
-                        "C{} {:?} {}MHz NEON={:.2}ms S={:.2} W={:.1}%",
-                        c.id,
-                        c.tier,
-                        c.max_freq_khz / 1000,
-                        c.bench_ns as f64 / 1e6,
-                        c.score,
-                        c.work_share * 100.0
-                    ),
-                );
-            }
-
             let mem = ve_mem::run_m1_mem_benchmark(&cache_path);
             let mem_lvl = if mem.tlsf_leaked_bytes == 0 && mem.cold_tmp_status.starts_with("OK") {
                 KLevel::Info
@@ -108,19 +98,16 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
 
             let pool = WORKER_POOL.get_or_init(|| Arc::new(PersistentWorkerPool::spawn(&cpu)));
             let sched = pool.run_work_stealing_stress();
-            let skew_ms = sched.skew_ns as f64 / 1e6;
-            let sched_lvl = if skew_ms > 1.0 { KLevel::Warn } else { KLevel::Info };
             klog::log(
-                sched_lvl,
+                KLevel::Info,
                 "SCHED",
                 &format!(
-                    "PersistentPool(ADPF={}) 1xBig={:.2}ms All{}={:.2}ms Speedup={:.2}x Skew={:.2}ms",
-                    sched.adpf_workers,
-                    sched.single_big_ns as f64 / 1e6,
+                    "All{} Speedup={:.2}x (1x={:.2}ms All={:.2}ms Skew={:.2}ms)",
                     sched.per_core.len(),
-                    sched.all_core_wall_ns as f64 / 1e6,
                     sched.speedup,
-                    skew_ms
+                    sched.single_big_ns as f64 / 1e6,
+                    sched.all_core_wall_ns as f64 / 1e6,
+                    sched.skew_ns as f64 / 1e6
                 ),
             );
 
@@ -146,9 +133,9 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
             }
 
             let status = if prev_crash.is_some() {
-                "RECOVERED PREVIOUS CRASH (check CRIT logs)"
+                "RECOVERED PREVIOUS CRASH"
             } else {
-                "BOOT OK"
+                "MAGMA M2 READY"
             };
             JString::from_str(env, status)
         })
@@ -187,11 +174,12 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeStartVulkan<'loc
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
     let fps = Arc::clone(fps_mon());
+    let tl = Arc::clone(timeline());
 
     let handle = std::thread::spawn(move || {
         let ptr = win_addr as *mut c_void;
-        if let Err(e) = ve_vulkan::renderer::run_m1_loop(ptr, w, h, core_id, stop_clone, fps) {
-            klog::log(KLevel::Err, "VULKAN", &format!("Loop fatal exit: {e}"));
+        if let Err(e) = ve_vulkan::renderer::run_m2_loop(ptr, w, h, core_id, stop_clone, fps, tl) {
+            klog::log(KLevel::Err, "VULKAN", &format!("M2 loop fatal exit: {e}"));
         }
         unsafe { ANativeWindow_release(ptr) };
     });
@@ -210,6 +198,37 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeStopVulkan<'loca
     _class: JClass<'local>,
 ) {
     stop_internal();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeOnTouch<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    action: i32,
+    x: f32,
+    y: f32,
+) {
+    timeline().on_touch(action, x, y);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeSetEngineMode<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    mode: i32,
+) {
+    let m = if mode == 1 {
+        EngineMode::IdleShell
+    } else {
+        EngineMode::LiveTimeline
+    };
+    timeline().set_mode(m);
+    let label = if m == EngineMode::IdleShell {
+        "ENGINE 1: IDLE SHELL (0-FPS event-driven)"
+    } else {
+        "ENGINE 2: LIVE TIMELINE (VSync 60Hz)"
+    };
+    klog::log(KLevel::Info, "MODE", label);
 }
 
 #[unsafe(no_mangle)]

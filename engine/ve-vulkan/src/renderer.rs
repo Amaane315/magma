@@ -1,3 +1,5 @@
+use crate::choreographer::ChoreographerPacer;
+use crate::ui::{EngineMode, MAX_UI_QUADS, TimelineState, UiPushConstants, UiQuad};
 use ash::vk;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,25 +10,71 @@ use ve_hal::timer::{read_ticks, ticks_to_ns};
 
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
-pub fn run_m1_loop(
+const SDF_VERT_SPV: &[u8] = include_bytes!("../shaders/sdf_ui_vert.spv");
+const SDF_FRAG_SPV: &[u8] = include_bytes!("../shaders/sdf_ui_frag.spv");
+
+fn bytes_to_spv_words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn find_memory_type(
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    required: vk::MemoryPropertyFlags,
+) -> Option<u32> {
+    for i in 0..mem_props.memory_type_count {
+        if (type_bits & (1 << i)) != 0
+            && mem_props.memory_types[i as usize]
+                .property_flags
+                .contains(required)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub fn run_m2_loop(
     native_window: *mut c_void,
     width: u32,
     height: u32,
     big_core_id: usize,
     stop: Arc<AtomicBool>,
     fps: Arc<FpsMonitor>,
+    timeline: Arc<TimelineState>,
 ) -> Result<(), String> {
     let pinned = ve_hal::cpu::pin_current_thread(big_core_id);
     let tid = current_tid();
-    let adpf = AdpfSession::start(&[tid], 16_666_667);
+    let adpf = match AdpfSession::start_diag(&[tid], 16_666_667) {
+        Ok(s) => {
+            klog::log(KLevel::Info, "ADPF", &format!("Session ACTIVE on tid={tid}"));
+            Some(s)
+        }
+        Err(reason) => {
+            klog::log(KLevel::Info, "ADPF", &format!("Unavailable ({reason}) — using Big-Core pin"));
+            None
+        }
+    };
     fps.set_render_context(big_core_id, adpf.is_some());
+
+    let mut pacer = match ChoreographerPacer::init_on_current_thread() {
+        Ok(p) => {
+            klog::log(KLevel::Info, "VSYNC", "AChoreographer hardware VSync pacer ACTIVE");
+            Some(p)
+        }
+        Err(reason) => {
+            klog::log(KLevel::Warn, "VSYNC", &format!("AChoreographer fallback ({reason}) -> FIFO"));
+            None
+        }
+    };
+
     klog::log(
         KLevel::Info,
         "VULKAN",
-        &format!(
-            "Render thread C{big_core_id} (pin={pinned}, tid={tid}, ADPF={}) surface={width}x{height}",
-            adpf.is_some()
-        ),
+        &format!("M2 SDF UI loop C{big_core_id} (pin={pinned}) surface={width}x{height}"),
     );
 
     let entry = unsafe { ash::Entry::load().map_err(|e| format!("Entry::load: {e}"))? };
@@ -66,6 +114,7 @@ pub fn run_m1_loop(
     };
     let pdevice = *pdevices.first().ok_or("No GPU")?;
     let pdev_props = unsafe { instance.get_physical_device_properties(pdevice) };
+    let mem_props = unsafe { instance.get_physical_device_memory_properties(pdevice) };
     let timestamp_period = pdev_props.limits.timestamp_period as f64;
 
     let q_props = unsafe { instance.get_physical_device_queue_family_properties(pdevice) };
@@ -84,11 +133,6 @@ pub fn run_m1_loop(
         .ok_or("No graphics+present queue")?;
 
     let use_gpu_ts = ts_valid_bits > 0 && timestamp_period > 0.0;
-    klog::log(
-        KLevel::Info,
-        "VULKAN",
-        &format!("Q={q_family} | InFlight={MAX_FRAMES_IN_FLIGHT} | GPU-TS={use_gpu_ts} ({timestamp_period:.2}ns)"),
-    );
 
     let priorities = [1.0f32];
     let q_ci = [vk::DeviceQueueCreateInfo::default()
@@ -201,6 +245,184 @@ pub fn run_m1_loop(
             .map_err(|e| format!("create_render_pass err={}", e.as_raw()))?
     };
 
+    // === 1-Draw-Call Instanced SDF UI Graphics Pipeline ===
+    let vert_words = bytes_to_spv_words(SDF_VERT_SPV);
+    let frag_words = bytes_to_spv_words(SDF_FRAG_SPV);
+    let vert_mod = unsafe {
+        device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vert_words), None)
+            .map_err(|e| format!("vert_mod err={}", e.as_raw()))?
+    };
+    let frag_mod = unsafe {
+        device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&frag_words), None)
+            .map_err(|e| format!("frag_mod err={}", e.as_raw()))?
+    };
+
+    let push_ranges = [vk::PushConstantRange {
+        stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+        offset: 0,
+        size: core::mem::size_of::<UiPushConstants>() as u32,
+    }];
+    let pipe_layout = unsafe {
+        device
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_ranges),
+                None,
+            )
+            .map_err(|e| format!("pipeline_layout err={}", e.as_raw()))?
+    };
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert_mod)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag_mod)
+            .name(c"main"),
+    ];
+
+    let v_bind = [vk::VertexInputBindingDescription {
+        binding: 0,
+        stride: core::mem::size_of::<UiQuad>() as u32,
+        input_rate: vk::VertexInputRate::INSTANCE,
+    }];
+    let v_attrs = [
+        vk::VertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 0,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 1,
+            binding: 0,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 16,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 2,
+            binding: 0,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 32,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 3,
+            binding: 0,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 48,
+        },
+    ];
+
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&v_bind)
+        .vertex_attribute_descriptions(&v_attrs);
+    let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewports = [vk::Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: extent.width as f32,
+        height: extent.height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    }];
+    let scissors = [vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent,
+    }];
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewports(&viewports)
+        .scissors(&scissors);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::CLOCKWISE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+
+    let pipe_ci = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_asm)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .color_blend_state(&color_blend)
+        .layout(pipe_layout)
+        .render_pass(render_pass)
+        .subpass(0)];
+
+    let sdf_pipeline = unsafe {
+        device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_ci, None)
+            .map_err(|(_, e)| format!("create_graphics_pipelines err={}", e.as_raw()))?[0]
+    };
+    unsafe {
+        device.destroy_shader_module(vert_mod, None);
+        device.destroy_shader_module(frag_mod, None);
+    }
+
+    // Persistently mapped double-buffered instance buffer (64KB total, 0 runtime allocations)
+    let slot_bytes = (MAX_UI_QUADS * core::mem::size_of::<UiQuad>()) as vk::DeviceSize;
+    let total_vbuf_bytes = slot_bytes * (MAX_FRAMES_IN_FLIGHT as vk::DeviceSize);
+    let vbuf = unsafe {
+        device
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(total_vbuf_bytes)
+                    .usage(vk::BufferUsageFlags::VERTEX_BUFFER)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+            .map_err(|e| format!("create_buffer err={}", e.as_raw()))?
+    };
+    let req = unsafe { device.get_buffer_memory_requirements(vbuf) };
+    let mem_idx = find_memory_type(
+        &mem_props,
+        req.memory_type_bits,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    )
+    .ok_or("No HOST_VISIBLE|HOST_COHERENT memory")?;
+    let vbuf_mem = unsafe {
+        device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mem_idx),
+                None,
+            )
+            .map_err(|e| format!("allocate_memory err={}", e.as_raw()))?
+    };
+    unsafe {
+        device
+            .bind_buffer_memory(vbuf, vbuf_mem, 0)
+            .map_err(|e| format!("bind_buffer_memory err={}", e.as_raw()))?;
+    }
+    let mapped_ptr = unsafe {
+        device
+            .map_memory(vbuf_mem, 0, total_vbuf_bytes, vk::MemoryMapFlags::empty())
+            .map_err(|e| format!("map_memory err={}", e.as_raw()))? as *mut UiQuad
+    };
+    klog::log(
+        KLevel::Info,
+        "SDF-UI",
+        &format!("1-Draw-Call Pipeline ready | InstBuf={}KB (max {} quads/frame)", total_vbuf_bytes / 1024, MAX_UI_QUADS),
+    );
+
     let mut views = Vec::with_capacity(images.len());
     let mut fbs = Vec::with_capacity(images.len());
     let mut render_done_sems = Vec::with_capacity(images.len());
@@ -288,12 +510,35 @@ pub fn run_m1_loop(
         });
     }
 
+    let start_ticks = read_ticks();
     let mut frame_idx: u64 = 0;
     let mut slot: usize = 0;
-    let mut prev_frame_ticks = read_ticks();
+    let mut prev_frame_ticks = start_ticks;
     let mut last_gpu_hw_ns: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
+        // Engine 1 (IDLE SHELL): 0-FPS event-driven sleep until touch/dirty
+        if timeline.get_mode() == EngineMode::IdleShell && !timeline.dirty.swap(false, Ordering::AcqRel) {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            prev_frame_ticks = read_ticks();
+            continue;
+        }
+
+        // Hardware VSync gate: eliminates FIFO BufferQueue saturation & sawtooth spikes
+        if let Some(ref mut cp) = pacer {
+            if cp.wait_next_vsync(&stop).is_none() {
+                break;
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let frame_start_ticks = read_ticks();
+        let dt_ns = ticks_to_ns(frame_start_ticks.saturating_sub(prev_frame_ticks));
+        let dt_sec = (dt_ns as f32 / 1e9).clamp(0.0, 0.05);
+        timeline.advance_playback(dt_sec);
+
         let fence = in_flight_fences[slot];
         let img_avail = img_avail_sems[slot];
         let cmd = cmds[slot];
@@ -304,7 +549,6 @@ pub fn run_m1_loop(
             let _ = device.reset_fences(&[fence]);
         }
 
-        // Read completed hardware GPU timestamp for this completed slot (zero stall)
         if frame_idx >= MAX_FRAMES_IN_FLIGHT as u64 {
             if let Some(qp) = ts_pool {
                 let mut raw_ts = [0u64; 2];
@@ -340,10 +584,28 @@ pub fn run_m1_loop(
         let render_done = render_done_sems[idx as usize];
 
         let t_rec0 = read_ticks();
-        let pulse = ((frame_idx % 120) as f32 / 120.0) * 0.14;
+        // Zero-alloc direct write into mapped slot
+        let quad_slice = unsafe {
+            core::slice::from_raw_parts_mut(mapped_ptr.add(slot * MAX_UI_QUADS), MAX_UI_QUADS)
+        };
+        let quad_count = timeline.build_quads(extent.width as f32, extent.height as f32, quad_slice);
+
+        let time_sec = ticks_to_ns(t_rec0.saturating_sub(start_ticks)) as f32 / 1e9;
+        let pc = UiPushConstants {
+            viewport: [extent.width as f32, extent.height as f32],
+            time_sec,
+            playhead: timeline.playhead(),
+        };
+        let pc_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&pc as *const UiPushConstants) as *const u8,
+                core::mem::size_of::<UiPushConstants>(),
+            )
+        };
+
         let clear = [vk::ClearValue {
             color: vk::ClearColorValue {
-                float32: [0.09 + pulse, 0.03 + (pulse * 0.35), 0.03, 1.0],
+                float32: [0.045, 0.042, 0.048, 1.0],
             },
         }];
 
@@ -368,6 +630,21 @@ pub fn run_m1_loop(
                 })
                 .clear_values(&clear);
             device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+
+            // SINGLE 1-DRAW-CALL FOR ENTIRE MAGMA SDF UI + TIMELINE + CANVAS
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, sdf_pipeline);
+            device.cmd_push_constants(
+                cmd,
+                pipe_layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                pc_bytes,
+            );
+            let vbufs = [vbuf];
+            let offsets = [(slot as vk::DeviceSize) * slot_bytes];
+            device.cmd_bind_vertex_buffers(cmd, 0, &vbufs, &offsets);
+            device.cmd_draw(cmd, 6, quad_count, 0, 0);
+
             device.cmd_end_render_pass(cmd);
 
             if let Some(qp) = ts_pool {
@@ -409,28 +686,29 @@ pub fn run_m1_loop(
         }
         let t_pres1 = read_ticks();
 
-        // Report active work duration (excluding VSync acquire wait) to Android ADPF
         if let Some(ref hint) = adpf {
             let active_work_ns = ticks_to_ns(t_pres1.saturating_sub(t_acq1)).max(100_000);
             hint.report_work_ns(active_work_ns as i64);
         }
 
-        let total_ns = ticks_to_ns(t_pres1.saturating_sub(prev_frame_ticks));
-        prev_frame_ticks = t_pres1;
+        let total_ns = ticks_to_ns(frame_start_ticks.saturating_sub(prev_frame_ticks));
+        prev_frame_ticks = frame_start_ticks;
 
-        fps.push_frame(FrameSample {
-            total_ns,
-            cpu_rec_ns: ticks_to_ns(t_rec1.saturating_sub(t_rec0)),
-            acq_wait_ns: ticks_to_ns(t_acq1.saturating_sub(t_acq0)),
-            gpu_hw_ns: last_gpu_hw_ns,
-            pres_ns: ticks_to_ns(t_pres1.saturating_sub(t_pres0)),
-        });
+        if frame_idx > 0 && timeline.get_mode() == EngineMode::LiveTimeline {
+            fps.push_frame(FrameSample {
+                total_ns,
+                cpu_rec_ns: ticks_to_ns(t_rec1.saturating_sub(t_rec0)),
+                acq_wait_ns: ticks_to_ns(t_acq1.saturating_sub(t_acq0)),
+                gpu_hw_ns: last_gpu_hw_ns,
+                pres_ns: ticks_to_ns(t_pres1.saturating_sub(t_pres0)),
+            });
+        }
 
         frame_idx += 1;
         slot = (slot + 1) % MAX_FRAMES_IN_FLIGHT;
     }
 
-    klog::log(KLevel::Info, "VULKAN", &format!("Loop stopped cleanly after {frame_idx} frames"));
+    klog::log(KLevel::Info, "VULKAN", &format!("M2 loop stopped cleanly after {frame_idx} frames"));
 
     unsafe {
         let _ = device.device_wait_idle();
@@ -447,6 +725,11 @@ pub fn run_m1_loop(
             device.destroy_semaphore(s, None);
         }
         device.destroy_command_pool(cmd_pool, None);
+        device.unmap_memory(vbuf_mem);
+        device.destroy_buffer(vbuf, None);
+        device.free_memory(vbuf_mem, None);
+        device.destroy_pipeline(sdf_pipeline, None);
+        device.destroy_pipeline_layout(pipe_layout, None);
         for fb in fbs {
             device.destroy_framebuffer(fb, None);
         }
