@@ -68,6 +68,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
             let t_fg0 = read_ticks();
             klog::init_boot_clock();
             let cache_path = cache_dir.try_to_string(env)?;
+            ve_diag::flight_disk::init_dir(&cache_path);
             timeline().set_cache_dir(cache_path.clone());
             let prev_crash = ve_diag::crash::install_blackbox(&cache_path);
             let api = ve_hal::android_api::probe_android_api();
@@ -355,6 +356,86 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeImportVideoFd<'l
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeImportVideoMultiFd<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    video_fd: i32,
+    audio_fd: i32,
+    proxy_fd0: i32,
+    proxy_fd1: i32,
+    name: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            let clip_name = name.try_to_string(env)?;
+            let out = match ve_vulkan::mp4_probe::probe_mp4_fd(video_fd) {
+                Ok(info) => {
+                    let mode_tag = if info.needs_proxy {
+                        "PROXY_540P_2X_INDEP_FD"
+                    } else {
+                        "DIRECT_ZERO_COPY"
+                    };
+                    klog::log(
+                        KLevel::Info,
+                        "MP4",
+                        &format!(
+                            "'{}' {:.1}MB | {}x{} {:.1}fps dur={:.2}s frames={} kf={} gop={} -> {}",
+                            clip_name,
+                            info.file_size_bytes as f64 / (1024.0 * 1024.0),
+                            info.width,
+                            info.height,
+                            info.fps,
+                            info.duration_sec,
+                            info.total_frames,
+                            info.keyframes,
+                            info.avg_gop,
+                            mode_tag
+                        ),
+                    );
+                    let imported_msg = timeline().add_imported_clip(
+                        &clip_name,
+                        info.duration_sec,
+                        info.width,
+                        info.height,
+                    );
+                    timeline().attach_video_fds(
+                        video_fd,
+                        audio_fd,
+                        proxy_fd0,
+                        proxy_fd1,
+                        &clip_name,
+                        info.width,
+                        info.height,
+                    );
+                    imported_msg
+                }
+                Err(e) => {
+                    klog::log(KLevel::Warn, "MP4", &format!("Probe '{}' failed: {e}", clip_name));
+                    format!("Import probe error: {e}")
+                }
+            };
+            JString::from_str(env, &out)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeExecKernelCmd<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    cmd: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            let cmd_s = cmd.try_to_string(env)?;
+            let hud = fps_mon().format_hud();
+            let out = ve_diag::kshell::exec_cmd(&cmd_s, &hud);
+            JString::from_str(env, &out)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeOnTrimMemory<'local>(
     _unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
@@ -486,8 +567,9 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeDumpDiagnostics<
     unowned_env
         .with_env(|env| -> jni::errors::Result<JString<'local>> {
             let dir = cache_dir.try_to_string(env)?;
+            ve_diag::flight_disk::flush();
             let dump = format!(
-                "{}\n{}--- MAGMA KERNEL v7 KTRACE CONSOLE ---\n{}",
+                "{}\n{}--- MAGMA KERNEL v8 KTRACE CONSOLE ---\n{}",
                 fps_mon().format_hud(),
                 klog::format_stage_summary(),
                 klog::format_console(KLevel::Info, 128)

@@ -35,6 +35,54 @@ unsafe impl Send for DecodedVideoFrame {}
 unsafe impl Sync for DecodedVideoFrame {}
 
 impl DecodedVideoFrame {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_aimage(
+        api: &'static MediaNdkApi,
+        image: *mut c_void,
+        video_gen: u64,
+        pts_us: i64,
+        width: u32,
+        height: u32,
+        rotation_deg: i32,
+        is_sw_decoder: bool,
+    ) -> Option<Self> {
+        let mut ahb: *mut c_void = core::ptr::null_mut();
+        let hst = unsafe { (api.image_get_hardware_buffer)(image, &mut ahb) };
+        if hst != 0 || ahb.is_null() {
+            return None;
+        }
+        let mut desc = AHardwareBufferDesc::default();
+        unsafe { (api.ahb_describe)(ahb, &mut desc) };
+        let mut hw_id: u64 = ahb as usize as u64;
+        if let Some(get_id) = api.ahb_get_id {
+            let mut id_out: u64 = 0;
+            if unsafe { get_id(ahb, &mut id_out) } == 0 && id_out != 0 {
+                hw_id = id_out;
+            }
+        }
+        let ahb_w = if desc.width > 0 { desc.width } else { width };
+        let ahb_h = if desc.height > 0 { desc.height } else { height };
+        Some(Self {
+            image,
+            ahb,
+            video_gen,
+            pts_us,
+            width,
+            height,
+            ahb_width: ahb_w,
+            ahb_height: ahb_h,
+            ahb_id: hw_id,
+            ahb_format: desc.format,
+            rotation_deg,
+            is_sw_decoder,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn image_ptr(&self) -> *mut c_void {
+        self.image
+    }
+
     #[inline]
     pub fn ahb_ptr(&self) -> *mut c_void {
         self.ahb
@@ -86,7 +134,7 @@ struct PendingLoad {
 struct SharedPlayer {
     pending_load: Mutex<Option<PendingLoad>>,
     pending_unload: AtomicBool,
-    latest_frame: Mutex<Option<Arc<DecodedVideoFrame>>>,
+    latest_frame: Arc<Mutex<Option<Arc<DecodedVideoFrame>>>>,
     stats: Mutex<VpuStats>,
     source_time_bits: AtomicU32,
     playing: AtomicBool,
@@ -111,7 +159,9 @@ struct ActivePipeline {
     rotation_deg: i32,
     duration_us: i64,
     last_pts_us: i64,
+    last_req_us: i64,
     eos_in: bool,
+    eos_out: bool,
     is_sw_fallback: bool,
     is_proxy: bool,
 }
@@ -301,7 +351,7 @@ impl ActivePipeline {
                         width,
                         height,
                         if load.is_proxy {
-                            "HW_PROXY_720P"
+                            "HW_PROXY_540P"
                         } else if is_sw {
                             "SW_ALL8_CORES"
                         } else {
@@ -354,7 +404,9 @@ impl ActivePipeline {
             rotation_deg,
             duration_us: duration_us.max(100_000),
             last_pts_us: -1_000_000,
+            last_req_us: -1_000_000,
             eos_in: false,
+            eos_out: false,
             is_sw_fallback,
             is_proxy: load.is_proxy,
         })
@@ -410,34 +462,17 @@ impl ActivePipeline {
             let mut img: *mut c_void = core::ptr::null_mut();
             let st = unsafe { (self.api.image_reader_acquire_latest_image)(self.reader, &mut img) };
             if st == 0 && !img.is_null() {
-                let mut ahb: *mut c_void = core::ptr::null_mut();
-                let hst = unsafe { (self.api.image_get_hardware_buffer)(img, &mut ahb) };
-                if hst == 0 && !ahb.is_null() {
-                    let mut desc = AHardwareBufferDesc::default();
-                    unsafe { (self.api.ahb_describe)(ahb, &mut desc) };
-                    let mut hw_id: u64 = ahb as usize as u64;
-                    if let Some(get_id) = self.api.ahb_get_id {
-                        let mut id_out: u64 = 0;
-                        if unsafe { get_id(ahb, &mut id_out) } == 0 && id_out != 0 {
-                            hw_id = id_out;
-                        }
-                    }
-                    let ahb_w = if desc.width > 0 { desc.width } else { self.width };
-                    let ahb_h = if desc.height > 0 { desc.height } else { self.height };
-                    return Some(Arc::new(DecodedVideoFrame {
-                        image: img,
-                        ahb,
-                        video_gen: self.video_gen,
-                        pts_us,
-                        width: self.width,
-                        height: self.height,
-                        ahb_width: ahb_w,
-                        ahb_height: ahb_h,
-                        ahb_id: hw_id,
-                        ahb_format: desc.format,
-                        rotation_deg: self.rotation_deg,
-                        is_sw_decoder: self.is_sw_fallback,
-                    }));
+                if let Some(df) = DecodedVideoFrame::from_aimage(
+                    self.api,
+                    img,
+                    self.video_gen,
+                    pts_us,
+                    self.width,
+                    self.height,
+                    self.rotation_deg,
+                    self.is_sw_fallback,
+                ) {
+                    return Some(Arc::new(df));
                 }
                 unsafe { (self.api.image_delete)(img) };
             }
@@ -458,6 +493,8 @@ impl ActivePipeline {
             );
         }
         self.eos_in = false;
+        self.eos_out = false;
+        self.last_req_us = clamped;
 
         let mut frame_out: Option<Arc<DecodedVideoFrame>> = None;
         let mut info = AMediaCodecBufferInfo::default();
@@ -469,8 +506,11 @@ impl ActivePipeline {
                 unsafe { (self.api.codec_dequeue_output_buffer)(self.codec, &mut info, deq_timeout) };
             if out_idx >= 0 {
                 let pts = info.presentation_time_us;
-                let reached = pts + 20_000 >= clamped
-                    || (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+                let eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+                if eos {
+                    self.eos_out = true;
+                }
+                let reached = pts + 20_000 >= clamped || eos;
                 unsafe {
                     let _ = (self.api.codec_release_output_buffer)(
                         self.codec,
@@ -514,6 +554,9 @@ impl ActivePipeline {
             if out_idx >= 0 {
                 let pts = info.presentation_time_us;
                 let eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+                if eos {
+                    self.eos_out = true;
+                }
                 let render = pts + 28_000 >= clamped || eos || (self.is_sw_fallback && dropped >= 3);
                 unsafe {
                     let _ = (self.api.codec_release_output_buffer)(
@@ -570,7 +613,7 @@ impl VideoPlayer {
         let shared = Arc::new(SharedPlayer {
             pending_load: Mutex::new(None),
             pending_unload: AtomicBool::new(false),
-            latest_frame: Mutex::new(None),
+            latest_frame: Arc::new(Mutex::new(None)),
             stats: Mutex::new(init_stats),
             source_time_bits: AtomicU32::new(0.0f32.to_bits()),
             playing: AtomicBool::new(false),
@@ -665,8 +708,6 @@ impl VideoPlayer {
                     continue;
                 };
 
-                // Yield CPU to background 8-core 720p HW Proxy builder so it finishes 3x faster
-                // instead of running two 4K SW H.264 decoders simultaneously!
                 let proxy_building = sh.proxy_pct.load(Ordering::Relaxed) <= 100;
                 let scrubbing = sh.scrubbing.load(Ordering::Relaxed);
                 if pipe.is_sw_fallback && proxy_building && !scrubbing {
@@ -677,12 +718,28 @@ impl VideoPlayer {
                 let src_sec = f32::from_bits(sh.source_time_bits.load(Ordering::Relaxed)).max(0.0);
                 let playing = sh.playing.load(Ordering::Relaxed);
                 let target_us = ((src_sec * 1_000_000.0) as i64).min(pipe.duration_us);
+                let req_moved = (target_us - pipe.last_req_us).abs();
                 let delta_us = target_us - pipe.last_pts_us;
 
+                // ZERO-THRASH INVARIANT:
+                // 1) If paused/idle and target hasn't moved >25ms, NEVER seek or spin!
+                // 2) If at EOF and target is still at/past last_pts_us, idle cleanly!
+                if !playing && !scrubbing && req_moved < 25_000 && pipe.last_pts_us >= 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                    continue;
+                }
+                if pipe.eos_out && target_us >= pipe.last_pts_us.saturating_sub(40_000) {
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                    continue;
+                }
+
                 let jump_thresh = if pipe.is_sw_fallback { 6_000_000 } else { 2_500_000 };
-                let need_seek = delta_us < -45_000
+                let backward_jump = target_us + 120_000 < pipe.last_pts_us
+                    && target_us + 60_000 < pipe.last_req_us;
+                let need_seek = backward_jump
                     || delta_us > jump_thresh
-                    || (scrubbing && delta_us.abs() > 180_000);
+                    || (scrubbing && req_moved > 120_000 && delta_us.abs() > 150_000);
+                pipe.last_req_us = target_us;
 
                 if need_seek {
                     let (frame, seek_ms) = pipe.seek_and_decode(target_us);
@@ -772,33 +829,39 @@ impl VideoPlayer {
         }
     }
 
-    pub fn load_fd(
+    pub fn load_fds(
         &self,
-        raw_fd: i32,
+        raw_video_fd: i32,
+        raw_proxy_fd0: i32,
+        raw_proxy_fd1: i32,
         name: String,
         auto_proxy: bool,
         cache_dir: Option<&str>,
     ) -> Result<u64, String> {
         let mut st: libc::stat = unsafe { core::mem::zeroed() };
-        if unsafe { libc::fstat(raw_fd, &mut st) } != 0 {
+        if unsafe { libc::fstat(raw_video_fd, &mut st) } != 0 {
             return Err("fstat failed".to_string());
         }
-        // Atomically invalidate any previous proxy builder
+
         let my_proxy_gen = self.shared.proxy_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.shared.proxy_pct.store(255, Ordering::Relaxed);
         let video_gen = self.shared.gen_counter.fetch_add(1, Ordering::AcqRel);
 
-        // For 4K (>1080p) clips, dedicate 100% CPU & thermal budget to the 2x-GOP HW Proxy
-        // instead of spawning a 3rd 4K SW decoder that causes 61C throttling!
         if auto_proxy {
             if let Some(dir) = cache_dir {
-                let pxy_dup = unsafe { libc::dup(raw_fd) };
-                if pxy_dup >= 0 {
+                let p0 = unsafe { libc::dup(if raw_proxy_fd0 >= 0 { raw_proxy_fd0 } else { raw_video_fd }) };
+                let p1 = if raw_proxy_fd1 >= 0 {
+                    unsafe { libc::dup(raw_proxy_fd1) }
+                } else {
+                    -1
+                };
+                if p0 >= 0 {
                     if let Ok(mut lf) = self.shared.latest_frame.lock() {
                         *lf = None;
                     }
                     self.spawn_proxy_builder(
-                        pxy_dup,
+                        p0,
+                        p1,
                         st.st_size as i64,
                         name,
                         dir.to_string(),
@@ -806,11 +869,13 @@ impl VideoPlayer {
                         my_proxy_gen,
                     );
                     return Ok(video_gen);
+                } else if p1 >= 0 {
+                    unsafe { libc::close(p1) };
                 }
             }
         }
 
-        let dup_fd = unsafe { libc::dup(raw_fd) };
+        let dup_fd = unsafe { libc::dup(raw_video_fd) };
         if dup_fd < 0 {
             return Err("dup(fd) failed".to_string());
         }
@@ -829,9 +894,11 @@ impl VideoPlayer {
         Ok(video_gen)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_proxy_builder(
         &self,
-        pxy_dup_fd: i32,
+        pxy_fd0: i32,
+        pxy_fd1: i32,
         file_size: i64,
         name: String,
         cache_dir: String,
@@ -841,6 +908,8 @@ impl VideoPlayer {
         let sh = Arc::clone(&self.shared);
         let pgen = Arc::clone(&sh.proxy_gen);
         let pct = Arc::clone(&sh.proxy_pct);
+        let preview_sink = Arc::clone(&sh.latest_frame);
+        let dirty_wake = Arc::clone(&sh.dirty_wake);
         pct.store(0, Ordering::Relaxed);
 
         let out_path = PathBuf::from(&cache_dir)
@@ -856,14 +925,23 @@ impl VideoPlayer {
 
         std::thread::spawn(move || {
             let res = proxy::build_720p_hw_proxy(
-                pxy_dup_fd,
+                pxy_fd0,
+                pxy_fd1,
                 file_size,
                 out_path.clone(),
                 Arc::clone(&pgen),
                 my_proxy_gen,
                 pct,
+                preview_sink,
+                dirty_wake,
+                orig_gen,
             );
-            unsafe { libc::close(pxy_dup_fd) };
+            unsafe {
+                libc::close(pxy_fd0);
+                if pxy_fd1 >= 0 {
+                    libc::close(pxy_fd1);
+                }
+            }
 
             if pgen.load(Ordering::Relaxed) != my_proxy_gen {
                 let _ = std::fs::remove_file(&out_path);
@@ -894,7 +972,7 @@ impl VideoPlayer {
                                 klog::log(
                                     KLevel::Info,
                                     "PROXY",
-                                    &format!("Hot-swapped '{}' -> 720p HW-VPU Proxy!", name),
+                                    &format!("Hot-swapped '{}' -> 540p HW-VPU Proxy!", name),
                                 );
                             } else {
                                 unsafe { libc::close(pfd) };

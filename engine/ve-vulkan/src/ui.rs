@@ -130,6 +130,7 @@ struct EditorDoc {
     next_track_id: u32,
     clips: Vec<TimelineClip>,
     undo_stack: Vec<Vec<TimelineClip>>,
+    redo_stack: Vec<Vec<TimelineClip>>,
     next_id: u32,
     selected_id: Option<u32>,
     timeline_len_sec: f32,
@@ -168,6 +169,7 @@ impl EditorDoc {
             next_track_id: 3,
             clips: Vec::new(),
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             next_id: 1,
             selected_id: None,
             timeline_len_sec: 15.0,
@@ -191,6 +193,7 @@ impl EditorDoc {
             self.undo_stack.remove(0);
         }
         self.undo_stack.push(self.clips.clone());
+        self.redo_stack.clear();
     }
 
     fn active_video_clip_under_playhead(&self) -> Option<&TimelineClip> {
@@ -525,14 +528,35 @@ impl TimelineState {
         )
     }
 
-    pub fn attach_video_fd(&self, fd: i32, name: &str, width: u32, height: u32) {
+    pub fn attach_video_fds(
+        &self,
+        video_fd: i32,
+        audio_fd: i32,
+        proxy_fd0: i32,
+        proxy_fd1: i32,
+        name: &str,
+        width: u32,
+        height: u32,
+    ) {
         let cache_dir = self.doc.lock().ok().and_then(|g| g.cache_dir.clone());
         let auto_proxy = width.max(height) > 1920;
         let player = self.ensure_video_player(0);
-        if let Err(e) = player.load_fd(fd, name.to_string(), auto_proxy, cache_dir.as_deref()) {
-            klog::log(KLevel::Err, "VPU", &format!("attach_video_fd failed: {e}"));
+        if let Err(e) = player.load_fds(
+            video_fd,
+            proxy_fd0,
+            proxy_fd1,
+            name.to_string(),
+            auto_proxy,
+            cache_dir.as_deref(),
+        ) {
+            klog::log(KLevel::Err, "VPU", &format!("attach_video_fds failed: {e}"));
         }
-        self.ensure_audio_player().load_fd(fd, name.to_string());
+        let afd = if audio_fd >= 0 { audio_fd } else { video_fd };
+        self.ensure_audio_player().load_fd(afd, name.to_string());
+    }
+
+    pub fn attach_video_fd(&self, fd: i32, name: &str, width: u32, height: u32) {
+        self.attach_video_fds(fd, fd, fd, -1, name, width, height);
     }
 
     pub fn purge_tmp_proxies(&self) {
@@ -659,13 +683,32 @@ impl TimelineState {
                 }
                 4 => {
                     if let Some(prev) = g.undo_stack.pop() {
+                        if g.redo_stack.len() >= 24 {
+                            g.redo_stack.remove(0);
+                        }
+                        g.redo_stack.push(g.clips.clone());
                         g.clips = prev;
                         g.selected_id = g.clips.first().map(|c| c.id);
                         g.recalc_timeline_len();
-                        msg = "Undo applied".into();
+                        msg = format!("Undo (stack:{}/{})", g.undo_stack.len(), g.redo_stack.len());
                         klog::log(KLevel::Info, "EDITOR", &msg);
                     } else {
                         msg = "Undo stack empty".into();
+                    }
+                }
+                31 => {
+                    if let Some(next) = g.redo_stack.pop() {
+                        if g.undo_stack.len() >= 24 {
+                            g.undo_stack.remove(0);
+                        }
+                        g.undo_stack.push(g.clips.clone());
+                        g.clips = next;
+                        g.selected_id = g.clips.first().map(|c| c.id);
+                        g.recalc_timeline_len();
+                        msg = format!("Redo (stack:{}/{})", g.undo_stack.len(), g.redo_stack.len());
+                        klog::log(KLevel::Info, "EDITOR", &msg);
+                    } else {
+                        msg = "Redo stack empty".into();
                     }
                 }
                 5 => {

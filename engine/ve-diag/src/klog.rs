@@ -352,6 +352,20 @@ pub fn log(level: KLevel, subsys: &str, msg: &str) {
             msg: buf,
         };
     }
+
+    let secs = us / 1_000_000;
+    let usecs = us % 1_000_000;
+    let sub_s = core::str::from_utf8(&sub).unwrap_or("CORE    ");
+    let comm_s = core::str::from_utf8(&comm).unwrap_or("magma").trim();
+    let cpu = cpu_id.max(0);
+    let mut line = StackBuf::<256>::new();
+    let _ = write!(
+        line,
+        "[{secs:>5}.{usecs:06}] [{}] [{}] [C{cpu} {comm_s}:{tid}] {msg}",
+        level.tag(),
+        sub_s
+    );
+    crate::flight_disk::append_line(core::str::from_utf8(line.as_bytes()).unwrap_or(""));
 }
 
 pub fn clear() {

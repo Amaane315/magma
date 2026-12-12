@@ -27,6 +27,7 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -49,6 +50,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     public static native void nativeSetEngineMode(int mode);
     public static native String nativeEditorAction(int actionId, float value);
     public static native String nativeImportVideoFd(int fd, String name);
+    public static native String nativeImportVideoMultiFd(int videoFd, int audioFd, int proxyFd0, int proxyFd1, String name);
+    public static native String nativeExecKernelCmd(String cmd);
     public static native void nativeOnTrimMemory(int level);
     public static native String nativeGetStatusBar();
     public static native String nativeGetFpsHud();
@@ -87,6 +90,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean klogOpen = false;
     private int engineMode = 0;
     private int filterLevel = 0;
+    private boolean shellMode = false;
     private long lastRenderedSeq = -1L;
     private int lastSurfW = -1;
     private int lastSurfH = -1;
@@ -140,7 +144,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (hudOpen) {
                 hudView.setText(nativeGetFpsHud());
             }
-            if (klogOpen) {
+            if (klogOpen && !shellMode) {
                 long seq = nativeGetKernelSeq();
                 if (seq != lastRenderedSeq) {
                     lastRenderedSeq = seq;
@@ -404,7 +408,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (!m.isEmpty()) Toast.makeText(this, m, Toast.LENGTH_SHORT).show();
         }));
         editBtns.addView(makeBtn("DEL", "#CC4A1A1A", v -> nativeEditorAction(3, 0f)));
-        editBtns.addView(makeBtn("UNDO", "#CC262632", v -> nativeEditorAction(4, 0f)));
+        editBtns.addView(makeBtn("UNDO", "#CC262632", v -> {
+            String m = nativeEditorAction(4, 0f);
+            if (!m.isEmpty()) Toast.makeText(this, m, Toast.LENGTH_SHORT).show();
+        }));
+        editBtns.addView(makeBtn("REDO", "#CC262E38", v -> {
+            String m = nativeEditorAction(31, 0f);
+            if (!m.isEmpty()) Toast.makeText(this, m, Toast.LENGTH_SHORT).show();
+        }));
         editBtns.addView(makeBtn("+V", "#CC1E4478", v -> Toast.makeText(this, nativeEditorAction(15, 0f), Toast.LENGTH_SHORT).show()));
         editBtns.addView(makeBtn("+FX", "#CC5A2468", v -> Toast.makeText(this, nativeEditorAction(15, 1f), Toast.LENGTH_SHORT).show()));
         editBtns.addView(makeBtn("+A", "#CC185640", v -> Toast.makeText(this, nativeEditorAction(15, 2f), Toast.LENGTH_SHORT).show()));
@@ -623,11 +634,48 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             nativeClearConsole();
             lastRenderedSeq = -1L;
         }));
+        kTools.addView(makeBtn("LIVE-LOG", "#CC1B3440", v -> {
+            shellMode = false;
+            lastRenderedSeq = -1L;
+        }));
         kTools.addView(makeBtn("CLOSE", "#CC22222C", v -> {
             klogOpen = false;
             klogPanel.setVisibility(View.GONE);
         }));
         klogPanel.addView(kTools);
+
+        // === Interactive Kernel v8 Disk Flight-Recorder Shell Bar ===
+        LinearLayout kShellBar = new LinearLayout(this);
+        kShellBar.setOrientation(LinearLayout.HORIZONTAL);
+        kShellBar.setGravity(Gravity.CENTER_VERTICAL);
+        kShellBar.setPadding(0, 6, 0, 4);
+
+        final EditText cmdInput = new EditText(this);
+        cmdInput.setHint("kshell> top | frames | spikes | proxy | audio | grep X | ls | rmtmp");
+        cmdInput.setHintTextColor(Color.parseColor("#777078"));
+        cmdInput.setTextColor(Color.parseColor("#7CFFB2"));
+        cmdInput.setTypeface(Typeface.MONOSPACE);
+        cmdInput.setTextSize(8.2f);
+        cmdInput.setSingleLine(true);
+        cmdInput.setBackground(makePillBg("#DD14141D", "#333344", 8f));
+        cmdInput.setPadding(10, 5, 10, 5);
+        cmdInput.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        kShellBar.addView(cmdInput);
+
+        final java.util.function.Consumer<String> runShell = (c) -> {
+            shellMode = true;
+            String out = nativeExecKernelCmd(c);
+            consoleView.setText("$ " + c + "
+" + out);
+            consoleScroll.post(() -> consoleScroll.fullScroll(View.FOCUS_UP));
+        };
+        kShellBar.addView(makeBtn("RUN", "#CC225036", v -> runShell.accept(cmdInput.getText().toString())));
+        kShellBar.addView(makeBtn("TOP", "#CC2E223A", v -> runShell.accept("top")));
+        kShellBar.addView(makeBtn("FRAMES", "#CC223244", v -> runShell.accept("frames 30")));
+        kShellBar.addView(makeBtn("SPIKES", "#CC4A2018", v -> runShell.accept("spikes 30")));
+        kShellBar.addView(makeBtn("LS", "#CC262632", v -> runShell.accept("ls")));
+        kShellBar.addView(makeBtn("RMTMP", "#CC5A1C1C", v -> runShell.accept("rmtmp")));
+        klogPanel.addView(kShellBar);
 
         consoleView = new TextView(this);
         consoleView.setTextColor(Color.parseColor("#F4DFD0"));
@@ -663,9 +711,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             Uri uri = data.getData();
             if (uri != null) {
                 String name = queryDisplayName(uri);
-                try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r")) {
-                    if (pfd != null) {
-                        String res = nativeImportVideoFd(pfd.getFd(), name);
+                try (ParcelFileDescriptor pVid = getContentResolver().openFileDescriptor(uri, "r");
+                     ParcelFileDescriptor pAud = getContentResolver().openFileDescriptor(uri, "r");
+                     ParcelFileDescriptor pPx0 = getContentResolver().openFileDescriptor(uri, "r");
+                     ParcelFileDescriptor pPx1 = getContentResolver().openFileDescriptor(uri, "r")) {
+                    if (pVid != null) {
+                        int afd = pAud != null ? pAud.getFd() : -1;
+                        int x0 = pPx0 != null ? pPx0.getFd() : -1;
+                        int x1 = pPx1 != null ? pPx1.getFd() : -1;
+                        String res = nativeImportVideoMultiFd(pVid.getFd(), afd, x0, x1, name);
                         Toast.makeText(this, res, Toast.LENGTH_LONG).show();
                     }
                 } catch (Throwable e) {

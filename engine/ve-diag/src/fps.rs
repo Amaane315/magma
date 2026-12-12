@@ -1,8 +1,15 @@
-use crate::klog::{self, KLevel};
+use crate::flight_disk;
+use crate::klog::{self, KLevel, StackBuf};
 use crate::sensors;
+use core::fmt::Write as _;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use ve_hal::adpf::ThermalMonitor;
 use ve_hal::timer::{read_ticks, ticks_to_ns};
+
+static CACHED_BIG_MHZ: AtomicU32 = AtomicU32::new(0);
+static CACHED_LIT_MHZ: AtomicU32 = AtomicU32::new(0);
+static CACHED_TEMP_X10: AtomicU32 = AtomicU32::new(0);
 
 const WINDOW: usize = 120;
 
@@ -246,6 +253,45 @@ impl FpsMonitor {
         if let Some((lvl, msg)) = spike_msg {
             klog::log(lvl, "FRAMETM", &msg);
         }
+
+        // Direct-to-disk per-frame flight telemetry (0 heap allocations!)
+        let (fnum, target_ns, vid_fps) = if let Ok(g) = self.inner.lock() {
+            (g.total_frames, g.target_ns, g.video.video_fps)
+        } else {
+            (0, 16_666_667, 0.0)
+        };
+        if fnum > 0 {
+            let tot_ms = s.total_ns as f64 / 1e6;
+            let hz = if s.total_ns > 0 { 1e9 / s.total_ns as f64 } else { 0.0 };
+            let cpu_us = s.cpu_rec_ns / 1_000;
+            let gpu_us = s.gpu_hw_ns / 1_000;
+            let acq_ms = s.acq_wait_ns as f64 / 1e6;
+            let pres_us = s.pres_ns / 1_000;
+            let big = CACHED_BIG_MHZ.load(Ordering::Relaxed);
+            let lit = CACHED_LIT_MHZ.load(Ordering::Relaxed);
+            let tc = CACHED_TEMP_X10.load(Ordering::Relaxed) as f32 / 10.0;
+            let culprit = if s.total_ns < (target_ns * 125) / 100 {
+                "OK"
+            } else if pres_us >= 5_000 {
+                "LAG:SF_PRES"
+            } else if gpu_us >= 10_000 {
+                "LAG:GPU_FILL"
+            } else if cpu_us >= 2_500 {
+                "LAG:CPU_REC"
+            } else if acq_ms >= 5.0 {
+                "LAG:ACQ_WAIT"
+            } else if tc >= 45.0 {
+                "LAG:THERMAL"
+            } else {
+                "LAG:VSYNC_MISS"
+            };
+            let mut sb = StackBuf::<192>::new();
+            let _ = write!(
+                sb,
+                "F#{fnum:<5} tot={tot_ms:5.2}ms({hz:4.1}Hz) cpu={cpu_us:>4}us gpu={gpu_us:>5}us acq={acq_ms:4.2}ms pres={pres_us:>4}us | B:{big} L:{lit} {tc:4.1}C vid={vid_fps:4.1} | {culprit}"
+            );
+            flight_disk::append_line(core::str::from_utf8(sb.as_bytes()).unwrap_or(""));
+        }
     }
 
     fn update_thermal_slope(&self, temp_c: f32) -> f32 {
@@ -395,6 +441,9 @@ impl FpsMonitor {
     pub fn format_compact_pill(&self) -> String {
         let s = self.snapshot();
         let hw = sensors::sample_sensors(s.little_core, s.pinned_core);
+        CACHED_BIG_MHZ.store(hw.big_mhz, Ordering::Relaxed);
+        CACHED_LIT_MHZ.store(hw.little_mhz, Ordering::Relaxed);
+        CACHED_TEMP_X10.store((hw.temp_c * 10.0).max(0.0) as u32, Ordering::Relaxed);
         let _ = self.update_thermal_slope(hw.temp_c);
         let temp_s = if hw.temp_c > 0.1 {
             format!("{:.0}C", hw.temp_c)
@@ -410,6 +459,9 @@ impl FpsMonitor {
     pub fn format_hud(&self) -> String {
         let s = self.snapshot();
         let hw = sensors::sample_sensors(s.little_core, s.pinned_core);
+        CACHED_BIG_MHZ.store(hw.big_mhz, Ordering::Relaxed);
+        CACHED_LIT_MHZ.store(hw.little_mhz, Ordering::Relaxed);
+        CACHED_TEMP_X10.store((hw.temp_c * 10.0).max(0.0) as u32, Ordering::Relaxed);
         let slope = self.update_thermal_slope(hw.temp_c);
         const BARS: [char; 8] = ['_', '.', '-', '=', '+', '*', '#', '!'];
         let mut graph = String::with_capacity(32);

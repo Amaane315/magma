@@ -1,5 +1,7 @@
+use crate::decoder::DecodedVideoFrame;
 use crate::ndk_media::{
-    AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, AIMAGE_FORMAT_YUV_420_888, AImageCropRect,
+    AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+    AIMAGE_FORMAT_YUV_420_888, AImageCropRect,
     AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
     AMEDIACODEC_CONFIGURE_FLAG_ENCODE, AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED,
     AMEDIACODEC_INFO_TRY_AGAIN_LATER, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC, AMediaCodecBufferInfo,
@@ -9,13 +11,12 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use ve_diag::{KLevel, klog};
 use ve_hal::timer::{read_ticks, ticks_to_ns};
 
-const PROXY_READER_SLOTS: i32 = 5;
+const PROXY_READER_SLOTS: i32 = 8;
 
 fn round_down_16(v: u32) -> u32 {
     (v & !15).max(16)
@@ -76,18 +77,41 @@ fn is_droppable_h264_non_ref(data: &[u8]) -> bool {
     saw_slice
 }
 
-struct ProxyAImage {
-    api: &'static MediaNdkApi,
-    img: *mut c_void,
-    pts_us: i64,
+enum ProxyFrame {
+    Shared(Arc<DecodedVideoFrame>),
+    Owned {
+        api: &'static MediaNdkApi,
+        img: *mut c_void,
+        pts_us: i64,
+    },
 }
 
-unsafe impl Send for ProxyAImage {}
+unsafe impl Send for ProxyFrame {}
 
-impl Drop for ProxyAImage {
+impl ProxyFrame {
+    #[inline]
+    fn img_ptr(&self) -> *const c_void {
+        match self {
+            ProxyFrame::Shared(f) => f.image_ptr() as *const c_void,
+            ProxyFrame::Owned { img, .. } => *img as *const c_void,
+        }
+    }
+
+    #[inline]
+    fn pts_us(&self) -> i64 {
+        match self {
+            ProxyFrame::Shared(f) => f.pts_us,
+            ProxyFrame::Owned { pts_us, .. } => *pts_us,
+        }
+    }
+}
+
+impl Drop for ProxyFrame {
     fn drop(&mut self) {
-        if !self.img.is_null() {
-            unsafe { (self.api.image_delete)(self.img) };
+        if let ProxyFrame::Owned { api, img, .. } = self {
+            if !img.is_null() {
+                unsafe { (api.image_delete)(*img) };
+            }
         }
     }
 }
@@ -189,6 +213,12 @@ fn downscale_aimage_to_encoder(
     let sx_fp = ((src_w as u64) << 16) / (dst_w.max(1) as u64);
     let sy_fp = ((src_h as u64) << 16) / (dst_h.max(1) as u64);
     let max_sx = src_w.saturating_sub(2);
+    // Precompute X lookup table once per frame (eliminates per-pixel 64-bit shifts/clamps)
+    let mut sx_lut = [0u16; 1280];
+    let lut_len = dst_w.min(1280);
+    for (dx, slot) in sx_lut[..lut_len].iter_mut().enumerate() {
+        *slot = (((dx as u64 * sx_fp) >> 16) as usize).min(max_sx) as u16;
+    }
 
     for dy in 0..dst_h {
         let sy0 = crop_t + (((dy as u64 * sy_fp) >> 16) as usize).min(src_h - 1);
@@ -200,16 +230,14 @@ fn downscale_aimage_to_encoder(
         }
         let row0 = &y_slice[r0_base..];
         let row1 = &y_slice[r1_base..];
-        let out_row = &mut dst_y_buf[dy * enc_stride..dy * enc_stride + dst_w];
-        let mut sx_acc: u64 = 0;
-        for out_px in out_row.iter_mut() {
-            let sx0 = ((sx_acc >> 16) as usize).min(max_sx);
+        let out_row = &mut dst_y_buf[dy * enc_stride..dy * enc_stride + lut_len];
+        for (out_px, &sx16) in out_row.iter_mut().zip(sx_lut[..lut_len].iter()) {
+            let sx0 = sx16 as usize;
             let sum = row0[sx0] as u32
                 + row0[sx0 + 1] as u32
                 + row1[sx0] as u32
                 + row1[sx0 + 1] as u32;
             *out_px = ((sum + 2) >> 2) as u8;
-            sx_acc += sx_fp;
         }
     }
 
@@ -274,6 +302,7 @@ fn downscale_aimage_to_encoder(
 
 struct SegmentResult {
     pkt_path: PathBuf,
+    #[allow(dead_code)]
     enc_frames: u64,
     nref_skipped: u64,
     csd0: Vec<u8>,
@@ -294,6 +323,7 @@ fn encode_segment_to_pkt_file(
     shared_frames_done: Arc<AtomicU64>,
     est_total_frames: u64,
     progress_pct: Arc<AtomicU8>,
+    preview_opt: Option<(Arc<Mutex<Option<Arc<DecodedVideoFrame>>>>, Arc<AtomicBool>, u64)>,
 ) -> Result<SegmentResult, String> {
     klog::set_thread_name(if seg_id == 0 { "magma-px0" } else { "magma-px1" });
     let _ = ve_hal::cpu::unpin_current_thread_all_cores();
@@ -338,9 +368,11 @@ fn encode_segment_to_pkt_file(
 
     let mut src_w = 1920i32;
     let mut src_h = 1080i32;
+    let mut rot_deg = 0i32;
     unsafe {
         let _ = (api.format_get_int32)(track_fmt, c"width".as_ptr(), &mut src_w);
         let _ = (api.format_get_int32)(track_fmt, c"height".as_ptr(), &mut src_h);
+        let _ = (api.format_get_int32)(track_fmt, c"rotation-degrees".as_ptr(), &mut rot_deg);
         let _ = (api.extractor_select_track)(extractor, tidx);
         if start_us > 0 {
             let _ = (api.extractor_seek_to)(extractor, start_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
@@ -350,16 +382,35 @@ fn encode_segment_to_pkt_file(
     }
 
     let mut reader: *mut c_void = core::ptr::null_mut();
-    let r_st = unsafe {
-        (api.image_reader_new_with_usage)(
-            src_w.max(64),
-            src_h.max(64),
-            AIMAGE_FORMAT_YUV_420_888,
-            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
-            PROXY_READER_SLOTS,
-            &mut reader,
-        )
-    };
+    let mut gpu_preview_enabled = false;
+    let mut r_st = -1;
+    if preview_opt.is_some() {
+        r_st = unsafe {
+            (api.image_reader_new_with_usage)(
+                src_w.max(64),
+                src_h.max(64),
+                AIMAGE_FORMAT_YUV_420_888,
+                AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+                PROXY_READER_SLOTS,
+                &mut reader,
+            )
+        };
+        if r_st == 0 && !reader.is_null() {
+            gpu_preview_enabled = true;
+        }
+    }
+    if !gpu_preview_enabled {
+        r_st = unsafe {
+            (api.image_reader_new_with_usage)(
+                src_w.max(64),
+                src_h.max(64),
+                AIMAGE_FORMAT_YUV_420_888,
+                AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+                PROXY_READER_SLOTS,
+                &mut reader,
+            )
+        };
+    }
     if r_st != 0 || reader.is_null() {
         unsafe {
             (api.format_delete)(track_fmt);
@@ -491,7 +542,7 @@ fn encode_segment_to_pkt_file(
     let pkt_file = File::create(&pkt_path).map_err(|e| format!("create pkt file: {e}"))?;
     let mut pkt_writer = BufWriter::with_capacity(65536, pkt_file);
 
-    let (tx, rx) = mpsc::sync_channel::<ProxyAImage>(2);
+    let (tx, rx) = mpsc::sync_channel::<ProxyFrame>(2);
     let enc_addr = enc as usize;
     let pgen_enc = Arc::clone(&proxy_gen);
     let done_cnt = Arc::clone(&shared_frames_done);
@@ -570,7 +621,7 @@ fn encode_segment_to_pkt_file(
                     let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst_ptr, dst_cap) };
                     if downscale_aimage_to_encoder(
                         api,
-                        frame.img,
+                        frame.img_ptr(),
                         dst_slice,
                         dst_w as usize,
                         dst_h as usize,
@@ -585,7 +636,7 @@ fn encode_segment_to_pkt_file(
                                 ein as usize,
                                 0,
                                 frame_bytes,
-                                frame.pts_us.max(0) as u64,
+                                frame.pts_us().max(0) as u64,
                                 0,
                             );
                         }
@@ -600,7 +651,7 @@ fn encode_segment_to_pkt_file(
                                 ein as usize,
                                 0,
                                 0,
-                                frame.pts_us.max(0) as u64,
+                                frame.pts_us().max(0) as u64,
                                 0,
                             );
                         }
@@ -646,6 +697,7 @@ fn encode_segment_to_pkt_file(
     let mut fed_count: u64 = 0;
     let mut nref_skipped: u64 = 0;
     let mut d_info = AMediaCodecBufferInfo::default();
+    let mut last_preview_weak: Option<Weak<DecodedVideoFrame>> = None;
 
     while !dec_out_eos && !is_cancelled() {
         let tf0 = read_ticks();
@@ -749,11 +801,36 @@ fn encode_segment_to_pkt_file(
 
                 if !acquired.is_null() {
                     let ttx0 = read_ticks();
-                    let sent = tx.send(ProxyAImage {
-                        api,
-                        img: acquired,
-                        pts_us: pts,
-                    });
+                    let want_preview = gpu_preview_enabled && (kept_count == 1 || kept_count % 15 == 0);
+                    let msg = if want_preview {
+                        if let Some((ref sink, ref wake, pgen)) = preview_opt {
+                            if let Some(df) = DecodedVideoFrame::from_aimage(
+                                api,
+                                acquired,
+                                pgen,
+                                pts,
+                                src_w.max(64) as u32,
+                                src_h.max(64) as u32,
+                                rot_deg,
+                                true,
+                            ) {
+                                let arc_f = Arc::new(df);
+                                last_preview_weak = Some(Arc::downgrade(&arc_f));
+                                if let Ok(mut g) = sink.lock() {
+                                    *g = Some(Arc::clone(&arc_f));
+                                }
+                                wake.store(true, Ordering::Release);
+                                ProxyFrame::Shared(arc_f)
+                            } else {
+                                ProxyFrame::Owned { api, img: acquired, pts_us: pts }
+                            }
+                        } else {
+                            ProxyFrame::Owned { api, img: acquired, pts_us: pts }
+                        }
+                    } else {
+                        ProxyFrame::Owned { api, img: acquired, pts_us: pts }
+                    };
+                    let sent = tx.send(msg);
                     let ttx_us = ticks_to_ns(read_ticks().saturating_sub(ttx0)) / 1_000;
                     klog::record_stage_us("PXY_TX_BLK", ttx_us);
                     if sent.is_err() {
@@ -776,6 +853,22 @@ fn encode_segment_to_pkt_file(
 
     drop(tx);
     let (enc_frames, csd0) = enc_thread.join().unwrap_or((0, Vec::new()));
+
+    // CRITICAL SAFETY GATE: release any preview AImage held by Vulkan BEFORE deleting AImageReader!
+    if let Some((ref sink, ref wake, pgen)) = preview_opt {
+        if let Ok(mut g) = sink.lock() {
+            if g.as_ref().is_some_and(|f| f.video_gen == pgen) {
+                *g = None;
+            }
+        }
+        wake.store(true, Ordering::Release);
+        for _ in 0..50 {
+            if last_preview_weak.as_ref().is_none_or(|w| w.strong_count() == 0) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
 
     unsafe {
         let _ = (api.codec_stop)(enc);
@@ -987,13 +1080,18 @@ fn mux_segments_to_mp4(
     Ok(total_written)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_720p_hw_proxy(
-    src_dup_fd: i32,
+    src_fd0: i32,
+    src_fd1: i32,
     file_size: i64,
     out_path: PathBuf,
     proxy_gen: Arc<AtomicU64>,
     my_gen: u64,
     progress_pct: Arc<AtomicU8>,
+    preview_sink: Arc<Mutex<Option<Arc<DecodedVideoFrame>>>>,
+    dirty_wake: Arc<AtomicBool>,
+    preview_gen: u64,
 ) -> Result<PathBuf, String> {
     let t0 = read_ticks();
     let api = media_api().map_err(|e| format!("media_api: {e}"))?;
@@ -1001,7 +1099,7 @@ pub fn build_720p_hw_proxy(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let (src_w, src_h, rot_deg, dur_us, split_us) = find_split_keyframe_us(api, src_dup_fd, file_size);
+    let (src_w, src_h, rot_deg, dur_us, split_us) = find_split_keyframe_us(api, src_fd0, file_size);
     let (dst_w, dst_h) = compute_turbo_proxy_dims(src_w as u32, src_h as u32);
     let est_frames = ((dur_us as f64 / 1e6) * 30.0).max(10.0) as u64;
     let shared_done = Arc::new(AtomicU64::new(0));
@@ -1009,99 +1107,81 @@ pub fn build_720p_hw_proxy(
 
     let seg0_path = out_path.with_extension("seg0.pkt");
     let seg1_path = out_path.with_extension("seg1.pkt");
+    let p_opt = Some((preview_sink, dirty_wake, preview_gen));
 
-    let segs: Vec<SegmentResult> = if split_us > 0 {
-        let fd1 = unsafe { libc::dup(src_dup_fd) };
-        if fd1 >= 0 {
-            klog::log(
-                KLevel::Info,
-                "PROXY",
-                &format!(
-                    "2x-GOP Turbo Proxy START: {}x{} -> {}x{} | split@{:.2}s (no 3rd dec, GPU-idle)",
-                    src_w,
-                    src_h,
-                    dst_w,
-                    dst_h,
-                    split_us as f64 / 1e6
-                ),
-            );
-            let pgen1 = Arc::clone(&proxy_gen);
-            let done1 = Arc::clone(&shared_done);
-            let pct1 = Arc::clone(&progress_pct);
-            let s1_path = seg1_path.clone();
+    // Only run 2x parallel when we have a genuinely INDEPENDENT src_fd1 (zero lseek64 race!)
+    let segs: Vec<SegmentResult> = if split_us > 0 && src_fd1 >= 0 {
+        klog::log(
+            KLevel::Info,
+            "PROXY",
+            &format!(
+                "2x-GOP Independent-FD Proxy START: {}x{} -> {}x{} | split@{:.2}s + live preview",
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                split_us as f64 / 1e6
+            ),
+        );
+        let pgen1 = Arc::clone(&proxy_gen);
+        let done1 = Arc::clone(&shared_done);
+        let pct1 = Arc::clone(&progress_pct);
+        let s1_path = seg1_path.clone();
 
-            let h1 = std::thread::spawn(move || {
-                let res = encode_segment_to_pkt_file(
-                    1,
-                    fd1,
-                    file_size,
-                    split_us,
-                    0,
-                    dst_w,
-                    dst_h,
-                    s1_path,
-                    pgen1,
-                    my_gen,
-                    done1,
-                    est_frames,
-                    pct1,
-                );
-                unsafe { libc::close(fd1) };
-                res
-            });
-
-            let r0 = encode_segment_to_pkt_file(
-                0,
-                src_dup_fd,
+        let h1 = std::thread::spawn(move || {
+            encode_segment_to_pkt_file(
+                1,
+                src_fd1,
                 file_size,
-                0,
                 split_us,
+                0,
                 dst_w,
                 dst_h,
-                seg0_path.clone(),
-                Arc::clone(&proxy_gen),
+                s1_path,
+                pgen1,
                 my_gen,
-                Arc::clone(&shared_done),
+                done1,
                 est_frames,
-                Arc::clone(&progress_pct),
-            );
-            let r1 = h1.join().unwrap_or_else(|_| Err("seg1 panicked".to_string()));
-            match (r0, r1) {
-                (Ok(s0), Ok(s1)) => vec![s0, s1],
-                (Err(e), _) | (_, Err(e)) => {
-                    let _ = std::fs::remove_file(&seg0_path);
-                    let _ = std::fs::remove_file(&seg1_path);
-                    progress_pct.store(255, Ordering::Relaxed);
-                    return Err(e);
-                }
+                pct1,
+                None,
+            )
+        });
+
+        let r0 = encode_segment_to_pkt_file(
+            0,
+            src_fd0,
+            file_size,
+            0,
+            split_us,
+            dst_w,
+            dst_h,
+            seg0_path.clone(),
+            Arc::clone(&proxy_gen),
+            my_gen,
+            Arc::clone(&shared_done),
+            est_frames,
+            Arc::clone(&progress_pct),
+            p_opt,
+        );
+        let r1 = h1.join().unwrap_or_else(|_| Err("seg1 panicked".to_string()));
+        match (r0, r1) {
+            (Ok(s0), Ok(s1)) => vec![s0, s1],
+            (Err(e), _) | (_, Err(e)) => {
+                let _ = std::fs::remove_file(&seg0_path);
+                let _ = std::fs::remove_file(&seg1_path);
+                progress_pct.store(255, Ordering::Relaxed);
+                return Err(e);
             }
-        } else {
-            let s0 = encode_segment_to_pkt_file(
-                0,
-                src_dup_fd,
-                file_size,
-                0,
-                0,
-                dst_w,
-                dst_h,
-                seg0_path.clone(),
-                Arc::clone(&proxy_gen),
-                my_gen,
-                Arc::clone(&shared_done),
-                est_frames,
-                Arc::clone(&progress_pct),
-            )?;
-            vec![s0]
         }
     } else {
         klog::log(
             KLevel::Info,
             "PROXY",
-            &format!("1x Proxy START: {}x{} -> {}x{}", src_w, src_h, dst_w, dst_h),
+            &format!("1x Safe-FD Proxy START: {}x{} -> {}x{} + live preview", src_w, src_h, dst_w, dst_h),
         );
         let s0 = encode_segment_to_pkt_file(
             0,
-            src_dup_fd,
+            src_fd0,
             file_size,
             0,
             0,
@@ -1113,6 +1193,7 @@ pub fn build_720p_hw_proxy(
             Arc::clone(&shared_done),
             est_frames,
             Arc::clone(&progress_pct),
+            p_opt,
         )?;
         vec![s0]
     };
