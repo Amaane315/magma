@@ -8,6 +8,7 @@ name = "magma_engine"
 crate-type = ["cdylib"]
 
 [dependencies]
+libc.workspace = true
 jni.workspace = true
 ve-hal = { path = "../ve-hal" }
 ve-diag = { path = "../ve-diag" }
