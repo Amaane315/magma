@@ -554,11 +554,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         LinearLayout dBtns = new LinearLayout(this);
         dBtns.setOrientation(LinearLayout.HORIZONTAL);
         dBtns.addView(makeBtn("8-CORE STRESS", "#CC3B1D10", v -> nativeRunStressTest()));
-        dBtns.addView(makeBtn("DUMP KERNEL v6", "#CC18442C", v -> {
-            String dump = nativeDumpDiagnostics(getCacheDir().getAbsolutePath());
+        dBtns.addView(makeBtn("SAVE DUMP (DISK)", "#CC18442C", v -> {
+            String msg = nativeDumpDiagnostics(getCacheDir().getAbsolutePath());
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        }));
+        dBtns.addView(makeBtn("COPY TOP SUMMARY", "#CC1E3446", v -> {
+            String sum = nativeExecKernelCmd("top");
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("MagmaDiag", dump));
-            Toast.makeText(this, "Copied Kernel v6 KTrace Dump", Toast.LENGTH_SHORT).show();
+            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("MagmaTop", sum));
+            Toast.makeText(this, "Copied KTrace TOP Summary", Toast.LENGTH_SHORT).show();
         }));
         delivPanel.addView(dBtns);
         deliverInfoView = new TextView(this);
@@ -624,11 +628,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         });
         kTools.addView(filterBtn);
         kTools.addView(makeBtn("STRESS", "#CC3B1D10", v -> nativeRunStressTest()));
-        kTools.addView(makeBtn("DUMP/COPY", "#CC18442C", v -> {
-            String dump = nativeDumpDiagnostics(getCacheDir().getAbsolutePath());
+        kTools.addView(makeBtn("SAVE DUMP", "#CC18442C", v -> {
+            String msg = nativeDumpDiagnostics(getCacheDir().getAbsolutePath());
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        }));
+        kTools.addView(makeBtn("COPY VIEW", "#CC1E3852", v -> {
+            CharSequence txt = consoleView.getText();
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("MagmaDiag", dump));
-            Toast.makeText(this, "Saved & Copied Kernel v6 KTrace Dump", Toast.LENGTH_SHORT).show();
+            if (cm != null && txt != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("MagmaView", txt));
+            }
+            Toast.makeText(this, "Copied ONLY current view (" + (txt != null ? txt.length() : 0) + " chars)", Toast.LENGTH_SHORT).show();
         }));
         kTools.addView(makeBtn("CLR", "#CC3A1818", v -> {
             nativeClearConsole();
@@ -681,6 +691,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         consoleView.setTypeface(Typeface.MONOSPACE);
         consoleView.setTextSize(8.2f);
         consoleView.setPadding(8, 6, 8, 6);
+        consoleView.setTextIsSelectable(true);
 
         consoleScroll = new ScrollView(this);
         consoleScroll.setLayoutParams(new LinearLayout.LayoutParams(

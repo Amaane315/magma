@@ -135,6 +135,7 @@ struct ActiveAudio {
     duration_us: i64,
     last_pts_us: i64,
     eos_in: bool,
+    eos_out: bool,
     stream_started: bool,
     pcm_scratch: Vec<i16>,
 }
@@ -289,6 +290,7 @@ impl ActiveAudio {
             duration_us: dur_us.max(100_000),
             last_pts_us: -1_000_000,
             eos_in: false,
+            eos_out: false,
             stream_started: false,
             pcm_scratch: Vec::with_capacity(8192),
         })
@@ -329,6 +331,7 @@ impl ActiveAudio {
             }
         }
         self.eos_in = false;
+        self.eos_out = false;
         self.last_pts_us = clamped;
     }
 
@@ -415,7 +418,13 @@ impl ActiveAudio {
         }
 
         let pts = info.presentation_time_us;
-        self.last_pts_us = pts;
+        let eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+        if eos {
+            self.eos_out = true;
+        }
+        if info.size > 0 {
+            self.last_pts_us = pts;
+        }
         let skip_stale = pts + 60_000 < target_us;
 
         if !skip_stale && info.size > 0 {
@@ -559,9 +568,14 @@ impl AudioPlayer {
 
                 let src_sec = f32::from_bits(sh.source_time_bits.load(Ordering::Relaxed)).max(0.0);
                 let target_us = ((src_sec * 1_000_000.0) as i64).min(aud.duration_us);
+                let near_end = target_us >= aud.duration_us.saturating_sub(250_000);
+                if aud.eos_out && near_end {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
                 let drift = target_us - aud.last_pts_us;
-
-                if drift.abs() > 260_000 {
+                let wrapped_after_eos = aud.eos_out && !near_end;
+                if wrapped_after_eos || drift.abs() > 260_000 {
                     aud.seek_to(target_us);
                 }
 

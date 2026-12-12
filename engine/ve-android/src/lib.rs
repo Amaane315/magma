@@ -568,16 +568,34 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeDumpDiagnostics<
         .with_env(|env| -> jni::errors::Result<JString<'local>> {
             let dir = cache_dir.try_to_string(env)?;
             ve_diag::flight_disk::flush();
+            let frames_tail = ve_diag::flight_disk::read_filtered_tail(|l| l.starts_with("F#"), 60);
+            let frames_block = if frames_tail.is_empty() {
+                "  (no frames recorded yet)".to_string()
+            } else {
+                frames_tail.join("\n")
+            };
             let dump = format!(
-                "{}\n{}--- MAGMA KERNEL v8 KTRACE CONSOLE ---\n{}",
+                "{}\n{}--- LAST {} EXACT PER-FRAME FLIGHT RECORDS ---\n{}\n--- MAGMA KERNEL v8 KTRACE CONSOLE ---\n{}",
                 fps_mon().format_hud(),
                 klog::format_stage_summary(),
-                klog::format_console(KLevel::Info, 128)
+                frames_tail.len(),
+                frames_block,
+                klog::format_console(KLevel::Info, 256)
             );
-            let out_path = PathBuf::from(&dir).join("magma_diag.log");
-            let _ = fs::write(&out_path, &dump);
-            klog::log(KLevel::Info, "DUMP", &format!("Saved diag -> {}", out_path.display()));
-            JString::from_str(env, &dump)
+            let tmp_dir = PathBuf::from(&dir).join("magma_tmp");
+            let _ = fs::create_dir_all(&tmp_dir);
+            let up_s = klog::uptime_us() / 1_000_000;
+            let snap_name = format!("dump_{up_s}s.log");
+            let snap_path = tmp_dir.join(&snap_name);
+            let latest_path = tmp_dir.join("magma_diag.log");
+            let _ = fs::write(&snap_path, &dump);
+            let _ = fs::write(&latest_path, &dump);
+            let kb = dump.len() as f64 / 1024.0;
+            let summary = format!(
+                "Saved {kb:.1}KB -> magma_tmp/{snap_name} (NOT copied; use COPY VIEW or 'cat {snap_name}')"
+            );
+            klog::log(KLevel::Info, "DUMP", &summary);
+            JString::from_str(env, &summary)
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }

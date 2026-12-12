@@ -1,4 +1,6 @@
 use crate::{flight_disk, klog};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 
 pub fn exec_cmd(raw_cmd: &str, hud_text: &str) -> String {
     let trimmed = raw_cmd.trim();
@@ -13,8 +15,9 @@ pub fn exec_cmd(raw_cmd: &str, hud_text: &str) -> String {
                   freq         - Live HUD, CPU Big/Lit MHz, Thermal & Histogram\n\
                   grep <word>  - Search entire disk flight log (ktrace_session.log)\n\
                   tail [N]     - Last N raw disk flight-recorder lines\n\
-                  ls           - List files & sizes in <cache>/magma_tmp/\n\
-                  rmtmp        - Delete disk flight logs & temp .pkt files (free space)\n\
+                  ls           - List saved dumps & flight logs in <cache>/magma_tmp/\n\
+                  cat <file>   - Read tail (80 lines) of a saved dump/log in magma_tmp/\n\
+                  rmtmp        - Delete disk logs/dumps/.pkt files (free disk space)\n\
                   clear        - Clear in-memory KLOG ring & stage counters"
             .to_string();
     }
@@ -34,7 +37,11 @@ pub fn exec_cmd(raw_cmd: &str, hud_text: &str) -> String {
             if lines.is_empty() {
                 "No frame records on disk yet (play/scrub video first).".to_string()
             } else {
-                format!("=== LAST {} EXACT FRAMES (DISK FLIGHT LOG) ===\n{}", lines.len(), lines.join("\n"))
+                format!(
+                    "=== LAST {} EXACT FRAMES (DISK FLIGHT LOG) ===\n{}",
+                    lines.len(),
+                    lines.join("\n")
+                )
             }
         }
         "spikes" | "lag" | "drops" => {
@@ -51,7 +58,11 @@ pub fn exec_cmd(raw_cmd: &str, hud_text: &str) -> String {
             if lines.is_empty() {
                 "0 spikes/drops/thermal events recorded in this session!".to_string()
             } else {
-                format!("=== SPIKES / DROPS / LAG CULPRITS ({}) ===\n{}", lines.len(), lines.join("\n"))
+                format!(
+                    "=== SPIKES / DROPS / LAG CULPRITS ({}) ===\n{}",
+                    lines.len(),
+                    lines.join("\n")
+                )
             }
         }
         "proxy" => {
@@ -99,7 +110,33 @@ pub fn exec_cmd(raw_cmd: &str, hud_text: &str) -> String {
             let lines = flight_disk::read_filtered_tail(|_| true, n);
             format!("=== TAIL {} (ktrace_session.log) ===\n{}", lines.len(), lines.join("\n"))
         }
-        "ls" | "tmp" => flight_disk::list_tmp_files(),
+        "cat" | "read" => {
+            if arg.is_empty() || arg.contains('/') || arg.contains("..") {
+                return "Usage: cat <filename> (use 'ls' to see files in magma_tmp/)".to_string();
+            }
+            flight_disk::flush();
+            let Some(dir) = flight_disk::tmp_dir() else {
+                return "tmp_dir not initialized".to_string();
+            };
+            let path = dir.join(arg);
+            let Ok(f) = File::open(&path) else {
+                return format!("File not found: {}", path.display());
+            };
+            let mut ring = std::collections::VecDeque::with_capacity(81);
+            for line in BufReader::new(f).lines().map_while(Result::ok) {
+                if ring.len() >= 80 {
+                    ring.pop_front();
+                }
+                ring.push_back(line);
+            }
+            format!(
+                "=== {} (last {} lines) ===\n{}",
+                arg,
+                ring.len(),
+                ring.into_iter().collect::<Vec<_>>().join("\n")
+            )
+        }
+        "ls" | "tmp" | "dumps" => flight_disk::list_tmp_files(),
         "rmtmp" | "clean" => flight_disk::wipe_tmp_logs_and_stale(),
         "clear" | "cls" => {
             klog::clear();

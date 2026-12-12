@@ -271,7 +271,7 @@ pub fn record_stage_us(stage_name: &str, dt_us: u64) {
 
 pub fn format_stage_summary() -> String {
     let mut out = String::with_capacity(1024);
-    out.push_str("--- MAGMA KERNEL v7 KTRACE BOTTLENECK PROFILER ---\n");
+    out.push_str("--- MAGMA KERNEL v8 KTRACE BOTTLENECK PROFILER ---\n");
     if let Ok(g) = ring().lock() {
         let mut active: Vec<StageStat> = g
             .stages

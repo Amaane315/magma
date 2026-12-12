@@ -510,7 +510,8 @@ impl ActivePipeline {
                 if eos {
                     self.eos_out = true;
                 }
-                let reached = pts + 20_000 >= clamped || eos;
+                let has_data = info.size > 0;
+                let reached = has_data && (pts + 20_000 >= clamped || eos);
                 unsafe {
                     let _ = (self.api.codec_release_output_buffer)(
                         self.codec,
@@ -521,6 +522,9 @@ impl ActivePipeline {
                 if reached {
                     self.last_pts_us = pts;
                     frame_out = self.acquire_latest_frame(pts);
+                    break;
+                }
+                if eos {
                     break;
                 }
             } else if out_idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED
@@ -557,7 +561,12 @@ impl ActivePipeline {
                 if eos {
                     self.eos_out = true;
                 }
-                let render = pts + 28_000 >= clamped || eos || (self.is_sw_fallback && dropped >= 3);
+                let has_data = info.size > 0;
+                if has_data {
+                    self.last_pts_us = pts;
+                }
+                let render = has_data
+                    && (pts + 28_000 >= clamped || eos || (self.is_sw_fallback && dropped >= 3));
                 unsafe {
                     let _ = (self.api.codec_release_output_buffer)(
                         self.codec,
@@ -565,9 +574,10 @@ impl ActivePipeline {
                         render,
                     );
                 }
-                self.last_pts_us = pts;
                 if render {
                     rendered_pts = Some(pts);
+                    break;
+                } else if eos {
                     break;
                 } else {
                     dropped += 1;
@@ -728,15 +738,22 @@ impl VideoPlayer {
                     std::thread::sleep(std::time::Duration::from_millis(12));
                     continue;
                 }
-                if pipe.eos_out && target_us >= pipe.last_pts_us.saturating_sub(40_000) {
+                // Only idle at EOF while playhead is genuinely near the end of the clip.
+                // Once playhead wraps to 00:00 or seeks backward, immediately re-seek and replay!
+                let near_end = target_us >= pipe.duration_us.saturating_sub(250_000);
+                if pipe.eos_out && near_end && target_us >= pipe.last_pts_us.saturating_sub(40_000) {
+                    pipe.last_req_us = target_us;
                     std::thread::sleep(std::time::Duration::from_millis(12));
                     continue;
                 }
 
                 let jump_thresh = if pipe.is_sw_fallback { 6_000_000 } else { 2_500_000 };
-                let backward_jump = target_us + 120_000 < pipe.last_pts_us
-                    && target_us + 60_000 < pipe.last_req_us;
-                let need_seek = backward_jump
+                let wrapped_after_eos = pipe.eos_out && !near_end;
+                let backward_jump = (target_us + 120_000 < pipe.last_pts_us
+                    && target_us + 60_000 < pipe.last_req_us)
+                    || (!playing && target_us + 20_000 < pipe.last_pts_us && req_moved >= 20_000);
+                let need_seek = wrapped_after_eos
+                    || backward_jump
                     || delta_us > jump_thresh
                     || (scrubbing && req_moved > 120_000 && delta_us.abs() > 150_000);
                 pipe.last_req_us = target_us;
