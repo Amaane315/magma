@@ -24,7 +24,6 @@ pub struct DecodedVideoFrame {
     pub ahb_width: u32,
     pub ahb_height: u32,
     pub ahb_id: u64,
-    pub ahb_id: u64,
     pub ahb_format: u32,
     pub rotation_deg: i32,
     pub is_sw_decoder: bool,
