@@ -45,9 +45,9 @@ impl Default for FxParams {
     fn default() -> Self {
         Self {
             exposure: 0.0,
-            contrast: 1.05,
-            saturation: 1.05,
-            vignette: 0.22,
+            contrast: 1.0,
+            saturation: 1.0,
+            vignette: 0.0,
             zoom: 1.0,
             tilt_x: 0.0,
         }
@@ -60,6 +60,7 @@ pub struct TimelineClip {
     pub track: usize,
     pub start_sec: f32,
     pub duration_sec: f32,
+    pub trim_in_sec: f32,
     pub color: [f32; 4],
     pub style: f32,
     pub seed: f32,
@@ -90,92 +91,31 @@ struct EditorDoc {
     drag_start_x: f32,
     drag_orig_start: f32,
     drag_orig_dur: f32,
+    drag_orig_trim_in: f32,
     pinch_start_dist: f32,
     pinch_start_zoom: f32,
 }
 
 impl EditorDoc {
-    fn default_project() -> Self {
+    /// Clean real-editor state: 0 dummy clips, paused until real media is imported.
+    fn empty_project() -> Self {
         Self {
-            clips: vec![
-                TimelineClip {
-                    id: 1,
-                    track: 0,
-                    start_sec: 3.0,
-                    duration_sec: 7.0,
-                    color: [0.18, 0.36, 0.68, 0.96],
-                    style: 3.0,
-                    seed: 1.0,
-                },
-                TimelineClip {
-                    id: 2,
-                    track: 0,
-                    start_sec: 14.0,
-                    duration_sec: 9.0,
-                    color: [0.22, 0.42, 0.74, 0.96],
-                    style: 3.0,
-                    seed: 2.0,
-                },
-                TimelineClip {
-                    id: 3,
-                    track: 1,
-                    start_sec: 0.5,
-                    duration_sec: 12.0,
-                    color: [0.76, 0.27, 0.11, 0.97],
-                    style: 3.0,
-                    seed: 3.0,
-                },
-                TimelineClip {
-                    id: 4,
-                    track: 1,
-                    start_sec: 13.0,
-                    duration_sec: 15.5,
-                    color: [0.84, 0.32, 0.13, 0.97],
-                    style: 3.0,
-                    seed: 4.0,
-                },
-                TimelineClip {
-                    id: 5,
-                    track: 2,
-                    start_sec: 2.0,
-                    duration_sec: 9.5,
-                    color: [0.46, 0.20, 0.64, 0.93],
-                    style: 4.0,
-                    seed: 0.2,
-                },
-                TimelineClip {
-                    id: 6,
-                    track: 2,
-                    start_sec: 13.5,
-                    duration_sec: 11.0,
-                    color: [0.54, 0.24, 0.72, 0.93],
-                    style: 4.0,
-                    seed: 0.7,
-                },
-                TimelineClip {
-                    id: 7,
-                    track: 3,
-                    start_sec: 0.5,
-                    duration_sec: 28.0,
-                    color: [0.09, 0.24, 0.19, 0.97],
-                    style: 2.0,
-                    seed: 1.0,
-                },
-            ],
+            clips: Vec::new(),
             undo_stack: Vec::new(),
-            next_id: 8,
-            selected_id: Some(3),
+            next_id: 1,
+            selected_id: None,
             active_video_clip_id: None,
             active_tool: 0,
-            timeline_len_sec: 30.0,
-            playhead_sec: 4.0,
+            timeline_len_sec: 15.0,
+            playhead_sec: 0.0,
             zoom: 1.0,
-            playing: true,
+            playing: false,
             fx: FxParams::default(),
             drag: DragMode::None,
             drag_start_x: 0.0,
             drag_orig_start: 0.0,
             drag_orig_dur: 0.0,
+            drag_orig_trim_in: 0.0,
             pinch_start_dist: 0.0,
             pinch_start_zoom: 1.0,
         }
@@ -188,18 +128,29 @@ impl EditorDoc {
         self.undo_stack.push(self.clips.clone());
     }
 
-    fn active_video_tint(&self) -> [f32; 4] {
+    fn active_clip_under_playhead(&self) -> Option<&TimelineClip> {
+        let ph = self.playhead_sec;
+        // Prefer active imported video clip (or any split segment on V1/V2 under playhead)
         for trk in [0usize, 1usize] {
             for c in &self.clips {
-                if c.track == trk
-                    && self.playhead_sec >= c.start_sec
-                    && self.playhead_sec <= c.start_sec + c.duration_sec
-                {
-                    return c.color;
+                if c.track == trk && ph >= c.start_sec && ph <= c.start_sec + c.duration_sec {
+                    return Some(c);
                 }
             }
         }
-        [0.12, 0.10, 0.11, 1.0]
+        None
+    }
+
+    fn recalc_timeline_len(&mut self) {
+        let max_end = self
+            .clips
+            .iter()
+            .map(|c| c.start_sec + c.duration_sec)
+            .fold(0.0f32, f32::max);
+        self.timeline_len_sec = if max_end > 0.5 { max_end } else { 15.0 };
+        if self.playhead_sec > self.timeline_len_sec {
+            self.playhead_sec = 0.0;
+        }
     }
 }
 
@@ -226,7 +177,7 @@ impl TimelineState {
             last_width: AtomicU32::new(2293),
             last_height: AtomicU32::new(1080),
             video_player: OnceLock::new(),
-            doc: Mutex::new(EditorDoc::default_project()),
+            doc: Mutex::new(EditorDoc::empty_project()),
         }
     }
 
@@ -250,13 +201,17 @@ impl TimelineState {
         if let Ok(g) = self.doc.lock() {
             g.playing || g.drag != DragMode::None
         } else {
-            true
+            false
         }
     }
 
     pub fn advance_playback(&self, dt_sec: f32) {
         if let Ok(mut g) = self.doc.lock() {
             if g.playing && g.drag == DragMode::None && self.get_mode() == EngineMode::LiveTimeline {
+                if g.clips.is_empty() {
+                    g.playing = false;
+                    return;
+                }
                 g.playhead_sec += dt_sec;
                 if g.playhead_sec > g.timeline_len_sec {
                     g.playhead_sec = 0.0;
@@ -265,7 +220,13 @@ impl TimelineState {
         }
     }
 
-    pub fn push_constants(&self, width: f32, height: f32, time_sec: f32, rot_mode: u32) -> UiPushConstants {
+    pub fn push_constants(
+        &self,
+        width: f32,
+        height: f32,
+        time_sec: f32,
+        rot_mode: u32,
+    ) -> UiPushConstants {
         if let Ok(g) = self.doc.lock() {
             let norm_ph = (g.playhead_sec / g.timeline_len_sec.max(1.0)).clamp(0.0, 1.0);
             UiPushConstants {
@@ -273,7 +234,12 @@ impl TimelineState {
                 time_sec,
                 playhead: norm_ph,
                 fx_color: [g.fx.exposure, g.fx.contrast, g.fx.saturation, g.fx.vignette],
-                fx_geom: [g.fx.zoom, g.fx.tilt_x, rot_mode as f32, if g.playing { 1.0 } else { 0.0 }],
+                fx_geom: [
+                    g.fx.zoom,
+                    g.fx.tilt_x,
+                    rot_mode as f32,
+                    if g.playing { 1.0 } else { 0.0 },
+                ],
             }
         } else {
             UiPushConstants {
@@ -292,36 +258,52 @@ impl TimelineState {
             let mins = (ph / 60.0) as u32;
             let secs = ph % 60.0;
             let state = if g.playing { ">" } else { "||" };
-            let sel = g.selected_id.map(|id| format!("#{id}")).unwrap_or_else(|| "-".to_string());
+            let sel = g
+                .selected_id
+                .map(|id| format!("#{id}"))
+                .unwrap_or_else(|| "EMPTY".to_string());
             format!("{state} {mins:02}:{secs:05.2} C:{} {sel} {:.1}x", g.clips.len(), g.zoom)
         } else {
             "MAGMA".to_string()
         }
     }
 
-    pub fn add_imported_clip(&self, name: &str, duration_sec: f32, width: u32, height: u32) -> String {
+    pub fn add_imported_clip(
+        &self,
+        name: &str,
+        duration_sec: f32,
+        width: u32,
+        height: u32,
+    ) -> String {
         let mut msg = String::new();
         if let Ok(mut g) = self.doc.lock() {
             g.push_undo();
             let id = g.next_id;
             g.next_id += 1;
-            let dur = duration_sec.clamp(1.0, 600.0);
-            let start = g.playhead_sec;
-            if start + dur > g.timeline_len_sec {
-                g.timeline_len_sec = (start + dur + 5.0).max(g.timeline_len_sec);
-            }
+            let dur = duration_sec.clamp(0.5, 3600.0);
+            let start = g
+                .clips
+                .iter()
+                .filter(|c| c.track == 1)
+                .map(|c| c.start_sec + c.duration_sec)
+                .fold(0.0f32, f32::max);
+
             g.clips.push(TimelineClip {
                 id,
                 track: 1,
                 start_sec: start,
                 duration_sec: dur,
-                color: [0.95, 0.42, 0.12, 0.98],
+                trim_in_sec: 0.0,
+                color: [0.88, 0.34, 0.12, 1.0],
                 style: 3.0,
                 seed: id as f32,
             });
             g.selected_id = Some(id);
             g.active_video_clip_id = Some(id);
-            msg = format!("Imported #{id} '{name}' ({width}x{height}, {dur:.1}s) -> V1 @ {start:.1}s");
+            g.recalc_timeline_len();
+            g.playhead_sec = start;
+            g.playing = true;
+            msg = format!("Loaded #{id} '{name}' ({width}x{height}, {dur:.1}s) -> V1 @ {start:.1}s");
         }
         self.dirty.store(true, Ordering::Release);
         msg
@@ -335,33 +317,27 @@ impl TimelineState {
     }
 
     pub fn attach_video_fd(&self, fd: i32, name: &str) {
-        let clip_start = self
-            .doc
-            .lock()
-            .ok()
-            .and_then(|g| {
-                let cid = g.active_video_clip_id?;
-                g.clips.iter().find(|c| c.id == cid).map(|c| c.start_sec)
-            })
-            .unwrap_or(0.0);
         let player = self.ensure_video_player(0);
-        if let Err(e) = player.load_fd(fd, name.to_string(), clip_start) {
+        if let Err(e) = player.load_fd(fd, name.to_string()) {
             klog::log(KLevel::Err, "VPU", &format!("attach_video_fd failed: {e}"));
         }
     }
 
     pub fn sync_video_and_get_frame(&self) -> Option<Arc<DecodedVideoFrame>> {
         let player = self.video_player.get()?;
-        let (ph, clip_start, playing) = if let Ok(g) = self.doc.lock() {
-            let cs = g
-                .active_video_clip_id
-                .and_then(|cid| g.clips.iter().find(|c| c.id == cid).map(|c| c.start_sec))
-                .unwrap_or(0.0);
-            (g.playhead_sec, cs, g.playing)
+        let (src_sec_opt, playing) = if let Ok(g) = self.doc.lock() {
+            if let Some(c) = g.active_clip_under_playhead() {
+                let local = (g.playhead_sec - c.start_sec).max(0.0) + c.trim_in_sec;
+                (Some(local), g.playing)
+            } else {
+                (None, false)
+            }
         } else {
-            (0.0, 0.0, false)
+            (None, false)
         };
-        player.sync_timeline(ph, clip_start, playing);
+
+        let src_sec = src_sec_opt?;
+        player.sync_source_time(src_sec, playing);
         player.latest_frame()
     }
 
@@ -385,12 +361,17 @@ impl TimelineState {
 
     pub fn editor_action(&self, action_id: i32, value: f32) -> String {
         let mut msg = String::new();
+        let mut should_unload = false;
         if let Ok(mut g) = self.doc.lock() {
             match action_id {
                 1 => {
-                    g.playing = !g.playing;
-                    msg = if g.playing { "PLAY".into() } else { "PAUSE".into() };
-                    klog::log(KLevel::Info, "EDITOR", &format!("Transport -> {msg}"));
+                    if g.clips.is_empty() {
+                        msg = "Import a video first (+IMP)".into();
+                    } else {
+                        g.playing = !g.playing;
+                        msg = if g.playing { "PLAY".into() } else { "PAUSE".into() };
+                        klog::log(KLevel::Info, "EDITOR", &format!("Transport -> {msg}"));
+                    }
                 }
                 2 => {
                     if let Some(sel_id) = g.selected_id {
@@ -409,6 +390,7 @@ impl TimelineState {
                                     track: c.track,
                                     start_sec: ph,
                                     duration_sec: right_dur,
+                                    trim_in_sec: c.trim_in_sec + left_dur,
                                     color: c.color,
                                     style: c.style,
                                     seed: c.seed + 0.5,
@@ -428,6 +410,12 @@ impl TimelineState {
                             g.push_undo();
                             g.clips.remove(pos);
                             g.selected_id = g.clips.first().map(|c| c.id);
+                            if g.clips.is_empty() {
+                                g.active_video_clip_id = None;
+                                g.playing = false;
+                                should_unload = true;
+                            }
+                            g.recalc_timeline_len();
                             msg = format!("Deleted clip #{sel_id}");
                             klog::log(KLevel::Info, "EDITOR", &msg);
                         }
@@ -437,6 +425,7 @@ impl TimelineState {
                     if let Some(prev) = g.undo_stack.pop() {
                         g.clips = prev;
                         g.selected_id = g.clips.first().map(|c| c.id);
+                        g.recalc_timeline_len();
                         msg = "Undo applied".into();
                         klog::log(KLevel::Info, "EDITOR", &msg);
                     } else {
@@ -468,6 +457,11 @@ impl TimelineState {
                     msg = format!("Seek {:.2}s", g.playhead_sec);
                 }
                 _ => {}
+            }
+        }
+        if should_unload {
+            if let Some(p) = self.video_player.get() {
+                p.unload();
             }
         }
         self.dirty.store(true, Ordering::Release);
@@ -517,7 +511,11 @@ impl TimelineState {
                         let rel = ((y - (top_reserved + pad)) / rail_h).clamp(0.0, 0.99);
                         g.active_tool = (rel * 5.0) as u32;
                         let names = ["CUT", "FX", "3D", "LUT", "AUD"];
-                        klog::log(KLevel::Info, "TOOL", &format!("Active tool: {}", names[g.active_tool as usize]));
+                        klog::log(
+                            KLevel::Info,
+                            "TOOL",
+                            &format!("Active tool: {}", names[g.active_tool as usize]),
+                        );
                     } else if y >= tl_top && y <= tl_top + ruler_h + 8.0 && x >= track_left {
                         g.drag = DragMode::Scrub;
                         g.playhead_sec = ((x - track_left) * px_to_sec).clamp(0.0, g.timeline_len_sec);
@@ -539,30 +537,34 @@ impl TimelineState {
                                     } else {
                                         DragMode::MoveClip(c.id)
                                     };
-                                    hit = Some((c.id, c.start_sec, c.duration_sec, mode));
+                                    hit = Some((c.id, c.start_sec, c.duration_sec, c.trim_in_sec, mode));
                                     break;
                                 }
                             }
                         }
-                        if let Some((id, orig_s, orig_d, mode)) = hit {
+                        if let Some((id, orig_s, orig_d, orig_trim, mode)) = hit {
                             g.selected_id = Some(id);
                             g.drag = mode;
                             g.drag_start_x = x;
                             g.drag_orig_start = orig_s;
                             g.drag_orig_dur = orig_d;
+                            g.drag_orig_trim_in = orig_trim;
                             g.push_undo();
                         } else {
                             g.drag = DragMode::Scrub;
                             g.playhead_sec = ((x - track_left) * px_to_sec).clamp(0.0, g.timeline_len_sec);
                         }
                     } else if y >= top_reserved && y < tl_top && x > pad + rail_w && x < w - pad - rail_w {
-                        g.playing = !g.playing;
+                        if !g.clips.is_empty() {
+                            g.playing = !g.playing;
+                        }
                     }
                 }
                 2 => {
                     let dx_sec = (x - g.drag_start_x) * px_to_sec;
                     let orig_start = g.drag_orig_start;
                     let orig_dur = g.drag_orig_dur;
+                    let orig_trim = g.drag_orig_trim_in;
                     let tl_len = g.timeline_len_sec;
                     match g.drag {
                         DragMode::Scrub => {
@@ -576,14 +578,16 @@ impl TimelineState {
                         DragMode::TrimLeft(id) => {
                             if let Some(c) = g.clips.iter_mut().find(|c| c.id == id) {
                                 let max_shift = (orig_dur - 0.4).max(0.0);
-                                let shift = dx_sec.clamp(-orig_start, max_shift);
+                                let min_shift = -orig_start.min(orig_trim);
+                                let shift = dx_sec.clamp(min_shift, max_shift);
                                 c.start_sec = orig_start + shift;
                                 c.duration_sec = (orig_dur - shift).max(0.4);
+                                c.trim_in_sec = (orig_trim + shift).max(0.0);
                             }
                         }
                         DragMode::TrimRight(id) => {
                             if let Some(c) = g.clips.iter_mut().find(|c| c.id == id) {
-                                c.duration_sec = (orig_dur + dx_sec).clamp(0.4, tl_len);
+                                c.duration_sec = (orig_dur + dx_sec).clamp(0.4, tl_len.max(orig_dur));
                             }
                         }
                         DragMode::None => {}
@@ -618,7 +622,7 @@ impl TimelineState {
         let top_reserved = height * 0.085;
         let tl_top = height * 0.56;
 
-        // 1. Left Tool Rail with Shader-Rendered Crisp Labels (CUT, FX, 3D, LUT, AUD)
+        // 1. Left Tool Rail (CUT, FX, 3D, LUT, AUD)
         let rail_w = width * 0.062;
         let rail_h = (tl_top - top_reserved - pad * 2.0).max(40.0);
         push(UiQuad {
@@ -627,7 +631,7 @@ impl TimelineState {
             border: [0.22, 0.16, 0.15, 0.9],
             params: [10.0, 1.5, 0.0, 0.0],
         });
-        let tool_labels: [f32; 5] = [5.0, 3.0, 6.0, 7.0, 8.0]; // CUT, FX, 3D, LUT, AUD
+        let tool_labels: [f32; 5] = [5.0, 3.0, 6.0, 7.0, 8.0];
         let btn_gap = 6.0;
         let btn_h = ((rail_h - 16.0 - btn_gap * 4.0) / 5.0).max(16.0);
         for i in 0..5u32 {
@@ -645,36 +649,29 @@ impl TimelineState {
                 } else {
                     [0.30, 0.23, 0.21, 0.7]
                 },
-                params: [7.0, 1.4, 5.0, tool_labels[i as usize]], // style 5.0 = labeled badge
+                params: [7.0, 1.4, 5.0, tool_labels[i as usize]],
             });
         }
 
-        // 2. Center 16:9 Live Preview Monitor (style 1.0 = FP16 zero-trig FX/3D shader)
-        let avail_h = (tl_top - top_reserved - pad * 2.0).max(60.0);
-        let max_cw = (width - rail_w * 2.0 - pad * 4.0).max(100.0);
-        let mut cw = avail_h * (16.0 / 9.0);
-        let mut ch = avail_h;
-        if cw > max_cw {
-            cw = max_cw;
-            ch = cw * (9.0 / 16.0);
-        }
-        let cx = (width - cw) * 0.5;
-        let cy = top_reserved + pad + (avail_h - ch) * 0.5;
+        // 2. Center 16:9 Real Video Monitor Backdrop (Clean Matte Studio — ZERO Dummy Blobs)
+        let [cx, cy, cw, ch] = self.preview_rect(width, height);
         push(UiQuad {
             rect: [cx - 3.0, cy - 3.0, cw + 6.0, ch + 6.0],
-            color: [0.04, 0.04, 0.05, 1.0],
+            color: [0.03, 0.03, 0.038, 1.0],
             border: if g.playing {
                 [0.95, 0.38, 0.14, 0.95]
-            } else {
+            } else if !g.clips.is_empty() {
                 [0.45, 0.45, 0.50, 0.85]
+            } else {
+                [0.20, 0.18, 0.20, 0.75]
             },
             params: [10.0, 2.0, 0.0, 0.0],
         });
         push(UiQuad {
             rect: [cx, cy, cw, ch],
-            color: g.active_video_tint(),
-            border: [0.0, 0.0, 0.0, 0.0],
-            params: [7.0, 0.0, 1.0, 0.0],
+            color: [0.015, 0.015, 0.02, 1.0],
+            border: [0.12, 0.12, 0.14, 0.4],
+            params: [7.0, 1.0, 0.0, 0.0],
         });
 
         // 3. Right Live FX Meter Panel
@@ -712,7 +709,7 @@ impl TimelineState {
             });
         }
 
-        // 4. Bottom Multi-Track Pro Timeline Dock (Reduced Overdraw: direct lane layout)
+        // 4. Bottom Multi-Track Pro Timeline Dock
         let tl_h = (height - tl_top - pad).max(80.0);
         push(UiQuad {
             rect: [pad, tl_top, width - pad * 2.0, tl_h],
@@ -750,7 +747,7 @@ impl TimelineState {
             });
         }
 
-        // 4 Labeled Track Headers (V2, V1, FX, A1) + Track Lanes
+        // 4 Labeled Track Headers (V2, V1, FX, A1)
         let tracks_y0 = tl_top + ruler_h + 8.0;
         let track_gap = 6.0;
         let row_h = ((tl_h - ruler_h - 16.0 - track_gap * 3.0) / 4.0).max(20.0);
@@ -761,7 +758,7 @@ impl TimelineState {
             [0.74, 0.34, 0.96, 0.95],
             [0.16, 0.72, 0.52, 0.95],
         ];
-        let track_labels: [f32; 4] = [1.0, 2.0, 3.0, 4.0]; // V2, V1, FX, A1
+        let track_labels: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
 
         for row in 0..4 {
             let ry = tracks_y0 + (row as f32) * (row_h + track_gap);
@@ -769,7 +766,7 @@ impl TimelineState {
                 rect: [pad + 6.0, ry, header_w, row_h],
                 color: [0.12, 0.115, 0.13, 1.0],
                 border: track_accents[row],
-                params: [6.0, 1.6, 5.0, track_labels[row]], // style 5.0 = crisp label
+                params: [6.0, 1.6, 5.0, track_labels[row]],
             });
             push(UiQuad {
                 rect: [track_left, ry, track_w, row_h],
@@ -779,6 +776,7 @@ impl TimelineState {
             });
         }
 
+        // Render ONLY Real User Clips
         for c in &g.clips {
             if c.track >= 4 {
                 continue;

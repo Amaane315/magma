@@ -2,6 +2,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
 pub const AIMAGE_FORMAT_PRIVATE: i32 = 0x22;
+pub const AIMAGE_FORMAT_YUV_420_888: i32 = 0x23;
 pub const AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: u64 = 1u64 << 8;
 
 pub const AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC: u32 = 0;
@@ -51,8 +52,10 @@ pub struct MediaNdkApi {
     pub format_get_string: unsafe extern "C" fn(*mut c_void, *const c_char, *mut *const c_char) -> bool,
     pub format_get_int32: unsafe extern "C" fn(*mut c_void, *const c_char, *mut i32) -> bool,
     pub format_get_int64: unsafe extern "C" fn(*mut c_void, *const c_char, *mut i64) -> bool,
+    pub format_to_string: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
 
     pub codec_create_decoder_by_type: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    pub codec_create_by_name: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
     pub codec_configure: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, u32) -> i32,
     pub codec_start: unsafe extern "C" fn(*mut c_void) -> i32,
     pub codec_stop: unsafe extern "C" fn(*mut c_void) -> i32,
@@ -87,6 +90,15 @@ unsafe fn load_sym<T>(lib: *mut c_void, name: &CStr) -> Result<T, &'static str> 
     Ok(unsafe { core::mem::transmute_copy(&ptr) })
 }
 
+unsafe fn load_opt_sym<T>(lib: *mut c_void, name: &CStr) -> Option<T> {
+    let ptr = unsafe { libc::dlsym(lib, name.as_ptr()) };
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { core::mem::transmute_copy(&ptr) })
+    }
+}
+
 pub fn media_api() -> Result<&'static MediaNdkApi, &'static str> {
     let res = API.get_or_init(|| unsafe {
         let lib_media = libc::dlopen(c"libmediandk.so".as_ptr(), libc::RTLD_NOW);
@@ -118,8 +130,10 @@ pub fn media_api() -> Result<&'static MediaNdkApi, &'static str> {
                 format_get_string: load_sym(lib_media, c"AMediaFormat_getString")?,
                 format_get_int32: load_sym(lib_media, c"AMediaFormat_getInt32")?,
                 format_get_int64: load_sym(lib_media, c"AMediaFormat_getInt64")?,
+                format_to_string: load_opt_sym(lib_media, c"AMediaFormat_toString"),
 
                 codec_create_decoder_by_type: load_sym(lib_media, c"AMediaCodec_createDecoderByType")?,
+                codec_create_by_name: load_opt_sym(lib_media, c"AMediaCodec_createCodecByName"),
                 codec_configure: load_sym(lib_media, c"AMediaCodec_configure")?,
                 codec_start: load_sym(lib_media, c"AMediaCodec_start")?,
                 codec_stop: load_sym(lib_media, c"AMediaCodec_stop")?,

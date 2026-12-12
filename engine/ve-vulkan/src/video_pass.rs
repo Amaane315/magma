@@ -69,6 +69,7 @@ pub struct VideoVulkanPass {
     current_video_gen: u64,
     current_format: vk::Format,
     current_ext_format: u64,
+    use_ycbcr: bool,
 
     ycbcr_conv: vk::SamplerYcbcrConversion,
     sampler: vk::Sampler,
@@ -100,6 +101,7 @@ impl VideoVulkanPass {
             current_video_gen: 0,
             current_format: vk::Format::UNDEFINED,
             current_ext_format: 0,
+            use_ycbcr: false,
             ycbcr_conv: vk::SamplerYcbcrConversion::null(),
             sampler: vk::Sampler::null(),
             desc_set_layout: vk::DescriptorSetLayout::null(),
@@ -170,38 +172,50 @@ impl VideoVulkanPass {
 
         let use_ext_fmt =
             fmt_props.format == vk::Format::UNDEFINED && fmt_props.external_format != 0;
-        let linear_ok = fmt_props
-            .format_features
-            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER);
+        let need_ycbcr = use_ext_fmt
+            || fmt_props.suggested_ycbcr_model != vk::SamplerYcbcrModelConversion::RGB_IDENTITY;
+
+        let linear_ok = if need_ycbcr {
+            fmt_props
+                .format_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER)
+        } else {
+            fmt_props
+                .format_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+        };
         let filter = if linear_ok {
             vk::Filter::LINEAR
         } else {
             vk::Filter::NEAREST
         };
 
-        let mut ext_fmt =
-            vk::ExternalFormatANDROID::default().external_format(fmt_props.external_format);
-        let mut conv_ci = vk::SamplerYcbcrConversionCreateInfo::default()
-            .format(fmt_props.format)
-            .ycbcr_model(fmt_props.suggested_ycbcr_model)
-            .ycbcr_range(fmt_props.suggested_ycbcr_range)
-            .components(fmt_props.sampler_ycbcr_conversion_components)
-            .x_chroma_offset(fmt_props.suggested_x_chroma_offset)
-            .y_chroma_offset(fmt_props.suggested_y_chroma_offset)
-            .chroma_filter(filter)
-            .force_explicit_reconstruction(false);
-        if use_ext_fmt {
-            conv_ci = conv_ci.push_next(&mut ext_fmt);
-        }
-
-        let ycbcr_conv = unsafe {
-            device
-                .create_sampler_ycbcr_conversion(&conv_ci, None)
-                .map_err(|e| format!("create_sampler_ycbcr_conversion err={}", e.as_raw()))?
+        let ycbcr_conv = if need_ycbcr {
+            let mut ext_fmt =
+                vk::ExternalFormatANDROID::default().external_format(fmt_props.external_format);
+            let mut conv_ci = vk::SamplerYcbcrConversionCreateInfo::default()
+                .format(fmt_props.format)
+                .ycbcr_model(fmt_props.suggested_ycbcr_model)
+                .ycbcr_range(fmt_props.suggested_ycbcr_range)
+                .components(fmt_props.sampler_ycbcr_conversion_components)
+                .x_chroma_offset(fmt_props.suggested_x_chroma_offset)
+                .y_chroma_offset(fmt_props.suggested_ycbcr_chroma_offset_safe(fmt_props.suggested_y_chroma_offset))
+                .chroma_filter(filter)
+                .force_explicit_reconstruction(false);
+            if use_ext_fmt {
+                conv_ci = conv_ci.push_next(&mut ext_fmt);
+            }
+            unsafe {
+                device
+                    .create_sampler_ycbcr_conversion(&conv_ci, None)
+                    .map_err(|e| format!("create_sampler_ycbcr_conversion err={}", e.as_raw()))?
+            }
+        } else {
+            vk::SamplerYcbcrConversion::null()
         };
 
         let mut samp_ycbcr = vk::SamplerYcbcrConversionInfo::default().conversion(ycbcr_conv);
-        let samp_ci = vk::SamplerCreateInfo::default()
+        let mut samp_ci = vk::SamplerCreateInfo::default()
             .mag_filter(filter)
             .min_filter(filter)
             .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
@@ -210,8 +224,10 @@ impl VideoVulkanPass {
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .anisotropy_enable(false)
             .compare_enable(false)
-            .unnormalized_coordinates(false)
-            .push_next(&mut samp_ycbcr);
+            .unnormalized_coordinates(false);
+        if need_ycbcr {
+            samp_ci = samp_ci.push_next(&mut samp_ycbcr);
+        }
         let sampler = unsafe {
             device
                 .create_sampler(&samp_ci, None)
@@ -349,14 +365,16 @@ impl VideoVulkanPass {
         self.desc_pool = desc_pool;
         self.current_format = fmt_props.format;
         self.current_ext_format = fmt_props.external_format;
+        self.use_ycbcr = need_ycbcr;
 
         klog::log(
             KLevel::Info,
             "VK-VID",
             &format!(
-                "Zero-Copy YCbCr Pipeline built | fmt={} extFmt=0x{:x} linear={}",
+                "Zero-Copy Video Pipeline built | fmt={} extFmt=0x{:x} ycbcr={} linear={}",
                 fmt_props.format.as_raw(),
                 fmt_props.external_format,
+                need_ycbcr,
                 linear_ok
             ),
         );
@@ -390,7 +408,6 @@ impl VideoVulkanPass {
             });
         }
 
-        // Cache miss -> query AHardwareBuffer properties & import zero-copy VkImage
         let mut fmt_props = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
         let (alloc_size, mem_type_bits) = {
             let mut ahb_props =
@@ -474,7 +491,7 @@ impl VideoVulkanPass {
         }
 
         let mut view_ycbcr = vk::SamplerYcbcrConversionInfo::default().conversion(self.ycbcr_conv);
-        let view_ci = vk::ImageViewCreateInfo::default()
+        let mut view_ci = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(fmt_props.format)
@@ -485,8 +502,10 @@ impl VideoVulkanPass {
                 level_count: 1,
                 base_array_layer: 0,
                 layer_count: 1,
-            })
-            .push_next(&mut view_ycbcr);
+            });
+        if self.use_ycbcr {
+            view_ci = view_ci.push_next(&mut view_ycbcr);
+        }
         let view = unsafe {
             device
                 .create_image_view(&view_ci, None)
@@ -551,5 +570,15 @@ impl VideoVulkanPass {
 
     pub fn destroy(&mut self, device: &ash::Device) {
         self.destroy_pipeline_bundle(device);
+    }
+}
+
+trait ChromaHelper {
+    fn suggested_ycbcr_chroma_offset_safe(&self, y: vk::ChromaLocation) -> vk::ChromaLocation;
+}
+
+impl ChromaHelper for vk::AndroidHardwareBufferFormatPropertiesANDROID<'_> {
+    fn suggested_ycbcr_chroma_offset_safe(&self, y: vk::ChromaLocation) -> vk::ChromaLocation {
+        y
     }
 }
