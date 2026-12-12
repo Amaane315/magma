@@ -68,6 +68,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
             let t_fg0 = read_ticks();
             klog::init_boot_clock();
             let cache_path = cache_dir.try_to_string(env)?;
+            timeline().set_cache_dir(cache_path.clone());
             let prev_crash = ve_diag::crash::install_blackbox(&cache_path);
             let api = ve_hal::android_api::probe_android_api();
 
@@ -340,7 +341,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeImportVideoFd<'l
                         ),
                     );
                     let imported_msg = timeline().add_imported_clip(&clip_name, info.duration_sec, info.width, info.height);
-                    timeline().attach_video_fd(fd, &clip_name);
+                    timeline().attach_video_fd(fd, &clip_name, info.width, info.height);
                     imported_msg
                 }
                 Err(e) => {
@@ -360,6 +361,9 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeOnTrimMemory<'lo
     level: i32,
 ) {
     let lvl = if level >= 15 { KLevel::Warn } else { KLevel::Info };
+    if level >= 60 {
+        timeline().purge_tmp_proxies();
+    }
     klog::log(lvl, "MEMPRESS", &format!("Android onTrimMemory level={level} (iOS Jetsam purge hook)"));
 }
 
@@ -483,7 +487,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeDumpDiagnostics<
         .with_env(|env| -> jni::errors::Result<JString<'local>> {
             let dir = cache_dir.try_to_string(env)?;
             let dump = format!(
-                "{}\n--- MAGMA KERNEL v3 CONSOLE ---\n{}",
+                "{}\n--- MAGMA KERNEL v4 CONSOLE ---\n{}",
                 fps_mon().format_hud(),
                 klog::format_console(KLevel::Info, 128)
             );

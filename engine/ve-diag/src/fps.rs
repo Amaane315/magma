@@ -16,6 +16,21 @@ fn thermal_label() -> &'static str {
 }
 
 #[derive(Clone, Copy, Default)]
+pub struct VideoTelemetry {
+    pub active: bool,
+    pub is_sw: bool,
+    pub is_proxy: bool,
+    pub proxy_pct: u8, // 0..100 building, 255 = idle
+    pub video_fps: f32,
+    pub decode_ms: f32,
+    pub width: u32,
+    pub height: u32,
+    pub dropped_frames: u64,
+    pub ahb_hit_pct: f32,
+    pub ahb_slots: u32,
+}
+
+#[derive(Clone, Copy, Default)]
 pub struct FrameSample {
     pub total_ns: u64,
     pub cpu_rec_ns: u64,
@@ -45,6 +60,7 @@ pub struct FpsSnapshot {
     pub drops: u64,
     pub flickers: u64,
     pub last_bar: [u8; 32],
+    pub video: VideoTelemetry,
 }
 
 struct FpsState {
@@ -60,6 +76,7 @@ struct FpsState {
     drops: u64,
     flickers: u64,
     last_spike_log_frame: u64,
+    video: VideoTelemetry,
 }
 
 pub struct FpsMonitor {
@@ -74,6 +91,8 @@ impl Default for FpsMonitor {
 
 impl FpsMonitor {
     pub fn new() -> Self {
+        let mut vid = VideoTelemetry::default();
+        vid.proxy_pct = 255;
         Self {
             inner: Mutex::new(FpsState {
                 samples: [FrameSample::default(); WINDOW],
@@ -88,6 +107,7 @@ impl FpsMonitor {
                 drops: 0,
                 flickers: 0,
                 last_spike_log_frame: 0,
+                video: vid,
             }),
         }
     }
@@ -97,6 +117,12 @@ impl FpsMonitor {
             g.pinned_core = core_id;
             g.little_core = little_core;
             g.adpf_active = adpf_active;
+        }
+    }
+
+    pub fn update_video_telemetry(&self, vt: VideoTelemetry) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.video = vt;
         }
     }
 
@@ -202,6 +228,7 @@ impl FpsMonitor {
             out.spikes = g.spikes;
             out.drops = g.drops;
             out.flickers = g.flickers;
+            out.video = g.video;
 
             let n = g.filled;
             if n == 0 {
@@ -275,14 +302,16 @@ impl FpsMonitor {
 
     fn diagnose(s: &FpsSnapshot, temp_c: f32) -> &'static str {
         if temp_c >= 46.0 {
-            "THERMAL_WARN"
-        } else if s.gpu_hw_us >= 8_500.0 {
-            "GPU_FILL_HEAVY"
+            "THERMAL_THROTTLE"
+        } else if s.video.proxy_pct <= 100 {
+            "BUILDING_720P_PROXY"
+        } else if s.video.active && s.video.is_sw && s.video.video_fps > 0.1 && s.video.video_fps < 20.0 {
+            "4K_SW_DECODE_CAP"
         } else if s.cpu_rec_us >= 4_000.0 {
             "CPU_REC_BOUND"
         } else if s.pres_us >= 6_000.0 {
             "SF_PRESENT_STALL"
-        } else if s.drops > 0 {
+        } else if s.drops > 2 {
             "VSYNC_DROP_SEEN"
         } else {
             "OK:LOCKED"
@@ -298,11 +327,8 @@ impl FpsMonitor {
             thermal_label().to_string()
         };
         format!(
-            "{:.0}FPS GPU:{:.1}ms FOOT:{:.0}MB {}",
-            s.fps_avg,
-            s.gpu_hw_us / 1000.0,
-            hw.priv_dirty_mb,
-            temp_s
+            "UI:{:.0}Hz FOOT:{:.0}MB {}",
+            s.fps_avg, hw.priv_dirty_mb, temp_s
         )
     }
 
@@ -327,8 +353,40 @@ impl FpsMonitor {
         };
         let diag = Self::diagnose(&s, hw.temp_c);
 
+        let vid_line = if s.video.active {
+            let mode = if s.video.is_proxy {
+                "HW-PROXY"
+            } else if s.video.is_sw {
+                "SW-ALL8"
+            } else {
+                "HW-VPU"
+            };
+            let pxy = if s.video.proxy_pct <= 100 {
+                format!(" | PROXY:{}%", s.video.proxy_pct)
+            } else if s.video.is_proxy {
+                " | PROXY:ACTIVE".to_string()
+            } else {
+                String::new()
+            };
+            format!(
+                "VIDEO: {:.1}fps ({} {}x{}) | dec={:.1}ms drp={} | AHB:{:.1}%({}/32){}",
+                s.video.video_fps,
+                mode,
+                s.video.width,
+                s.video.height,
+                s.video.decode_ms,
+                s.video.dropped_frames,
+                s.video.ahb_hit_pct,
+                s.video.ahb_slots,
+                pxy
+            )
+        } else {
+            "VIDEO: IDLE (import video on MEDIA/EDIT tab)".to_string()
+        };
+
         format!(
-            "FPS:{:>5.1} (1%Low:{:>5.1}) | {:.0}Hz C{} | DIAG:[{}] | {}\n\
+            "UI-FPS:{:>5.1} (1%Low:{:>5.1}) | {:.0}Hz C{} | DIAG:[{}] | {}\n\
+             {}\n\
              MEM(iOS-Foot): Priv:{:.1}MB PSS:{:.1}MB RSS:{:.1}MB Swap:{:.1}MB | THR:{}\n\
              SILICON: {} | ProcCPU:{:.1}% | MajFlt:{} MinFlt:{}\n\
              FRAME: Avg {:>5.2}ms | P99 {:>5.2}ms | Max {:>5.2}ms | Jit ±{:.2}ms | F#{}\n\
@@ -341,6 +399,7 @@ impl FpsMonitor {
             s.pinned_core,
             diag,
             temp_s,
+            vid_line,
             hw.priv_dirty_mb,
             hw.pss_mb,
             hw.rss_mb,

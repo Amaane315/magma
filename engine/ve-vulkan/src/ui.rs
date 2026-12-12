@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use ve_diag::{KLevel, klog};
-use ve_media::{DecodedVideoFrame, VideoPlayer};
+use ve_media::{DecodedVideoFrame, VideoPlayer, VpuStats};
 
 pub const MAX_UI_QUADS: usize = 512;
 
@@ -20,8 +20,8 @@ pub struct UiPushConstants {
     pub viewport: [f32; 2],
     pub time_sec: f32,
     pub playhead: f32,
-    pub fx_color: [f32; 4], // exposure, contrast, saturation, vignette
-    pub fx_geom: [f32; 4],  // zoom, tilt_x, pre_rot_mode, playing
+    pub fx_color: [f32; 4],
+    pub fx_geom: [f32; 4],
 }
 
 #[repr(u32)]
@@ -31,14 +31,50 @@ pub enum EngineMode {
     IdleShell = 1,
 }
 
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StudioPage {
+    Media = 0,
+    Edit = 1,
+    Color = 2,
+    Fx3D = 3,
+    Audio = 4,
+    Deliver = 5,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrackKind {
+    Video,
+    Fx,
+    Audio,
+}
+
+#[derive(Clone, Debug)]
+pub struct TrackDef {
+    pub id: u32,
+    pub kind: TrackKind,
+    pub index: u32,
+    pub muted: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct FxParams {
     pub exposure: f32,
     pub contrast: f32,
     pub saturation: f32,
     pub vignette: f32,
+    pub sharpness: f32,
+    pub temp: f32,
+    pub lut_id: u32,
     pub zoom: f32,
     pub tilt_x: f32,
+    pub tilt_y: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub rot_rad: f32,
+    pub uv_mode: u32, // 0=AUTO, 1=FORCE_ON, 2=FORCE_OFF
+    pub audio_gain: f32,
+    pub audio_muted: bool,
 }
 
 impl Default for FxParams {
@@ -48,8 +84,18 @@ impl Default for FxParams {
             contrast: 1.0,
             saturation: 1.0,
             vignette: 0.0,
+            sharpness: 0.30,
+            temp: 0.0,
+            lut_id: 0,
             zoom: 1.0,
             tilt_x: 0.0,
+            tilt_y: 0.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            rot_rad: 0.0,
+            uv_mode: 0,
+            audio_gain: 1.0,
+            audio_muted: false,
         }
     }
 }
@@ -57,10 +103,13 @@ impl Default for FxParams {
 #[derive(Clone, Debug)]
 pub struct TimelineClip {
     pub id: u32,
-    pub track: usize,
+    pub track_id: u32,
+    pub name: String,
     pub start_sec: f32,
     pub duration_sec: f32,
     pub trim_in_sec: f32,
+    pub width: u32,
+    pub height: u32,
     pub color: [f32; 4],
     pub style: f32,
     pub seed: f32,
@@ -76,12 +125,13 @@ enum DragMode {
 }
 
 struct EditorDoc {
+    page: StudioPage,
+    tracks: Vec<TrackDef>,
+    next_track_id: u32,
     clips: Vec<TimelineClip>,
     undo_stack: Vec<Vec<TimelineClip>>,
     next_id: u32,
     selected_id: Option<u32>,
-    active_video_clip_id: Option<u32>,
-    active_tool: u32, // 0=CUT, 1=FX, 2=3D, 3=LUT, 4=AUD
     timeline_len_sec: f32,
     playhead_sec: f32,
     zoom: f32,
@@ -94,18 +144,32 @@ struct EditorDoc {
     drag_orig_trim_in: f32,
     pinch_start_dist: f32,
     pinch_start_zoom: f32,
+    cache_dir: Option<String>,
 }
 
 impl EditorDoc {
-    /// Clean real-editor state: 0 dummy clips, paused until real media is imported.
     fn empty_project() -> Self {
         Self {
+            page: StudioPage::Edit,
+            tracks: vec![
+                TrackDef {
+                    id: 1,
+                    kind: TrackKind::Video,
+                    index: 1,
+                    muted: false,
+                },
+                TrackDef {
+                    id: 2,
+                    kind: TrackKind::Audio,
+                    index: 1,
+                    muted: false,
+                },
+            ],
+            next_track_id: 3,
             clips: Vec::new(),
             undo_stack: Vec::new(),
             next_id: 1,
             selected_id: None,
-            active_video_clip_id: None,
-            active_tool: 0,
             timeline_len_sec: 15.0,
             playhead_sec: 0.0,
             zoom: 1.0,
@@ -118,6 +182,7 @@ impl EditorDoc {
             drag_orig_trim_in: 0.0,
             pinch_start_dist: 0.0,
             pinch_start_zoom: 1.0,
+            cache_dir: None,
         }
     }
 
@@ -128,12 +193,14 @@ impl EditorDoc {
         self.undo_stack.push(self.clips.clone());
     }
 
-    fn active_clip_under_playhead(&self) -> Option<&TimelineClip> {
+    fn active_video_clip_under_playhead(&self) -> Option<&TimelineClip> {
         let ph = self.playhead_sec;
-        // Prefer active imported video clip (or any split segment on V1/V2 under playhead)
-        for trk in [0usize, 1usize] {
+        for trk in &self.tracks {
+            if trk.kind != TrackKind::Video || trk.muted {
+                continue;
+            }
             for c in &self.clips {
-                if c.track == trk && ph >= c.start_sec && ph <= c.start_sec + c.duration_sec {
+                if c.track_id == trk.id && ph >= c.start_sec && ph <= c.start_sec + c.duration_sec {
                     return Some(c);
                 }
             }
@@ -151,6 +218,49 @@ impl EditorDoc {
         if self.playhead_sec > self.timeline_len_sec {
             self.playhead_sec = 0.0;
         }
+    }
+
+    fn add_track(&mut self, kind: TrackKind) -> String {
+        if self.tracks.len() >= 10 {
+            return "Max 10 tracks reached".to_string();
+        }
+        let next_num = self
+            .tracks
+            .iter()
+            .filter(|t| t.kind == kind)
+            .map(|t| t.index)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let id = self.next_track_id;
+        self.next_track_id += 1;
+        let t = TrackDef {
+            id,
+            kind,
+            index: next_num,
+            muted: false,
+        };
+        let label = match kind {
+            TrackKind::Video => {
+                self.tracks.insert(0, t);
+                format!("Added Track V{next_num}")
+            }
+            TrackKind::Fx => {
+                let pos = self
+                    .tracks
+                    .iter()
+                    .position(|x| x.kind == TrackKind::Audio)
+                    .unwrap_or(self.tracks.len());
+                self.tracks.insert(pos, t);
+                format!("Added Track FX{next_num}")
+            }
+            TrackKind::Audio => {
+                self.tracks.push(t);
+                format!("Added Track A{next_num}")
+            }
+        };
+        klog::log(KLevel::Info, "TRACK", &label);
+        label
     }
 }
 
@@ -178,6 +288,12 @@ impl TimelineState {
             last_height: AtomicU32::new(1080),
             video_player: OnceLock::new(),
             doc: Mutex::new(EditorDoc::empty_project()),
+        }
+    }
+
+    pub fn set_cache_dir(&self, dir: String) {
+        if let Ok(mut g) = self.doc.lock() {
+            g.cache_dir = Some(dir);
         }
     }
 
@@ -220,6 +336,20 @@ impl TimelineState {
         }
     }
 
+    pub fn fx_snapshot(&self) -> FxParams {
+        self.doc.lock().map(|g| g.fx).unwrap_or_default()
+    }
+
+    pub fn vpu_stats(&self) -> VpuStats {
+        self.video_player
+            .get()
+            .map(|p| p.stats())
+            .unwrap_or(VpuStats {
+                proxy_pct: 255,
+                ..VpuStats::default()
+            })
+    }
+
     pub fn push_constants(
         &self,
         width: f32,
@@ -257,25 +387,43 @@ impl TimelineState {
             let ph = g.playhead_sec;
             let mins = (ph / 60.0) as u32;
             let secs = ph % 60.0;
+            let tot_m = (g.timeline_len_sec / 60.0) as u32;
+            let tot_s = g.timeline_len_sec % 60.0;
             let state = if g.playing { ">" } else { "||" };
-            let sel = g
-                .selected_id
-                .map(|id| format!("#{id}"))
-                .unwrap_or_else(|| "EMPTY".to_string());
+            let page_tag = match g.page {
+                StudioPage::Media => "MEDIA",
+                StudioPage::Edit => "EDIT",
+                StudioPage::Color => "COLOR",
+                StudioPage::Fx3D => "3D/FX",
+                StudioPage::Audio => "AUDIO",
+                StudioPage::Deliver => "DELIV",
+            };
             let vid_tag = self
                 .video_player
                 .get()
                 .map(|p| {
                     let s = p.stats();
-                    if s.active {
-                        let m = if s.is_sw_decoder { "SW" } else { "HW" };
+                    if s.proxy_pct <= 100 {
+                        format!("PROXY:{}% VID:{:.1}fps", s.proxy_pct, s.video_fps)
+                    } else if s.active {
+                        let m = if s.is_proxy {
+                            "PROXY-HW"
+                        } else if s.is_sw_decoder {
+                            "SW"
+                        } else {
+                            "HW"
+                        };
                         format!("VID:{:.1}fps({m})", s.video_fps)
                     } else {
                         "NO-MEDIA".to_string()
                     }
                 })
                 .unwrap_or_else(|| "NO-MEDIA".to_string());
-            format!("{state} {mins:02}:{secs:05.2} {vid_tag} C:{} {sel} {:.1}x", g.clips.len(), g.zoom)
+            format!(
+                "[{page_tag}] {state} {mins:02}:{secs:05.2}/{tot_m:02}:{tot_s:04.1} | {vid_tag} | T:{} C:{}",
+                g.tracks.len(),
+                g.clips.len()
+            )
         } else {
             "MAGMA".to_string()
         }
@@ -294,29 +442,43 @@ impl TimelineState {
             let id = g.next_id;
             g.next_id += 1;
             let dur = duration_sec.clamp(0.5, 3600.0);
+            let v1_id = g
+                .tracks
+                .iter()
+                .rev()
+                .find(|t| t.kind == TrackKind::Video)
+                .map(|t| t.id)
+                .unwrap_or(1);
             let start = g
                 .clips
                 .iter()
-                .filter(|c| c.track == 1)
+                .filter(|c| c.track_id == v1_id)
                 .map(|c| c.start_sec + c.duration_sec)
                 .fold(0.0f32, f32::max);
 
             g.clips.push(TimelineClip {
                 id,
-                track: 1,
+                track_id: v1_id,
+                name: name.to_string(),
                 start_sec: start,
                 duration_sec: dur,
                 trim_in_sec: 0.0,
+                width,
+                height,
                 color: [0.88, 0.34, 0.12, 1.0],
                 style: 3.0,
                 seed: id as f32,
             });
             g.selected_id = Some(id);
-            g.active_video_clip_id = Some(id);
             g.recalc_timeline_len();
             g.playhead_sec = start;
             g.playing = true;
-            msg = format!("Loaded #{id} '{name}' ({width}x{height}, {dur:.1}s) -> V1 @ {start:.1}s");
+            let pxy_note = if width.max(height) > 1920 {
+                " [Auto 720p HW Proxy Started]"
+            } else {
+                " [HW Zero-Copy]"
+            };
+            msg = format!("Loaded #{id} '{name}' ({width}x{height}, {dur:.1}s){pxy_note}");
         }
         self.dirty.store(true, Ordering::Release);
         msg
@@ -329,17 +491,25 @@ impl TimelineState {
         )
     }
 
-    pub fn attach_video_fd(&self, fd: i32, name: &str) {
+    pub fn attach_video_fd(&self, fd: i32, name: &str, width: u32, height: u32) {
+        let cache_dir = self.doc.lock().ok().and_then(|g| g.cache_dir.clone());
+        let auto_proxy = width.max(height) > 1920;
         let player = self.ensure_video_player(0);
-        if let Err(e) = player.load_fd(fd, name.to_string()) {
+        if let Err(e) = player.load_fd(fd, name.to_string(), auto_proxy, cache_dir.as_deref()) {
             klog::log(KLevel::Err, "VPU", &format!("attach_video_fd failed: {e}"));
+        }
+    }
+
+    pub fn purge_tmp_proxies(&self) {
+        if let Some(p) = self.video_player.get() {
+            p.purge_tmp_proxies();
         }
     }
 
     pub fn sync_video_and_get_frame(&self) -> Option<Arc<DecodedVideoFrame>> {
         let player = self.video_player.get()?;
         let (src_sec_opt, playing, scrubbing) = if let Ok(g) = self.doc.lock() {
-            if let Some(c) = g.active_clip_under_playhead() {
+            if let Some(c) = g.active_video_clip_under_playhead() {
                 let local = (g.playhead_sec - c.start_sec).max(0.0) + c.trim_in_sec;
                 (Some(local), g.playing, g.drag == DragMode::Scrub)
             } else {
@@ -355,12 +525,11 @@ impl TimelineState {
     }
 
     pub fn preview_rect(&self, width: f32, height: f32) -> [f32; 4] {
-        let pad = (height * 0.012).clamp(8.0, 16.0);
+        let pad = (height * 0.012).clamp(8.0, 14.0);
         let top_reserved = height * 0.085;
-        let tl_top = height * 0.56;
-        let rail_w = width * 0.062;
-        let avail_h = (tl_top - top_reserved - pad * 2.0).max(60.0);
-        let max_cw = (width - rail_w * 2.0 - pad * 4.0).max(100.0);
+        let tl_top = height * 0.51;
+        let avail_h = (tl_top - top_reserved - pad * 2.0).max(80.0);
+        let max_cw = (width - pad * 4.0).max(160.0);
         let mut cw = avail_h * (16.0 / 9.0);
         let mut ch = avail_h;
         if cw > max_cw {
@@ -400,10 +569,13 @@ impl TimelineState {
                                 g.next_id += 1;
                                 g.clips.push(TimelineClip {
                                     id: new_id,
-                                    track: c.track,
+                                    track_id: c.track_id,
+                                    name: c.name,
                                     start_sec: ph,
                                     duration_sec: right_dur,
                                     trim_in_sec: c.trim_in_sec + left_dur,
+                                    width: c.width,
+                                    height: c.height,
                                     color: c.color,
                                     style: c.style,
                                     seed: c.seed + 0.5,
@@ -424,7 +596,6 @@ impl TimelineState {
                             g.clips.remove(pos);
                             g.selected_id = g.clips.first().map(|c| c.id);
                             if g.clips.is_empty() {
-                                g.active_video_clip_id = None;
                                 g.playing = false;
                                 should_unload = true;
                             }
@@ -446,8 +617,17 @@ impl TimelineState {
                     }
                 }
                 5 => {
-                    g.active_tool = (value as u32).min(4);
-                    msg = format!("Tool={}", g.active_tool);
+                    g.page = match value as i32 {
+                        0 => StudioPage::Media,
+                        1 => StudioPage::Edit,
+                        2 => StudioPage::Color,
+                        3 => StudioPage::Fx3D,
+                        4 => StudioPage::Audio,
+                        5 => StudioPage::Deliver,
+                        _ => StudioPage::Edit,
+                    };
+                    msg = format!("Page: {:?}", g.page);
+                    klog::log(KLevel::Info, "PAGE", &msg);
                 }
                 6 => g.fx.exposure = value.clamp(-1.0, 1.0),
                 7 => g.fx.contrast = value.clamp(0.5, 2.0),
@@ -456,18 +636,123 @@ impl TimelineState {
                 10 => g.fx.zoom = value.clamp(0.5, 2.5),
                 11 => g.fx.tilt_x = value.clamp(-0.6, 0.6),
                 12 => {
-                    g.fx = FxParams::default();
-                    msg = "FX & 3D reset".into();
-                    klog::log(KLevel::Info, "FX", &msg);
+                    g.fx.exposure = 0.0;
+                    g.fx.contrast = 1.0;
+                    g.fx.saturation = 1.0;
+                    g.fx.vignette = 0.0;
+                    g.fx.sharpness = 0.30;
+                    g.fx.temp = 0.0;
+                    g.fx.lut_id = 0;
+                    msg = "Color & LUT reset".into();
+                    klog::log(KLevel::Info, "COLOR", &msg);
                 }
                 13 => {
-                    g.zoom = (g.zoom * value).clamp(0.5, 5.0);
-                    msg = format!("Zoom {:.2}x", g.zoom);
+                    g.zoom = (g.zoom * value).clamp(0.5, 6.0);
+                    msg = format!("Timeline Zoom {:.2}x", g.zoom);
                 }
                 14 => {
                     g.playing = false;
-                    g.playhead_sec = (g.playhead_sec + value).clamp(0.0, g.timeline_len_sec);
+                    if value <= -9000.0 {
+                        g.playhead_sec = 0.0;
+                    } else if value >= 9000.0 {
+                        g.playhead_sec = g.timeline_len_sec;
+                    } else {
+                        g.playhead_sec = (g.playhead_sec + value).clamp(0.0, g.timeline_len_sec);
+                    }
                     msg = format!("Seek {:.2}s", g.playhead_sec);
+                }
+                15 => {
+                    let kind = match value as i32 {
+                        0 => TrackKind::Video,
+                        1 => TrackKind::Fx,
+                        _ => TrackKind::Audio,
+                    };
+                    msg = g.add_track(kind);
+                }
+                16 => g.fx.sharpness = value.clamp(0.0, 1.0),
+                17 => g.fx.temp = value.clamp(-1.0, 1.0),
+                18 => {
+                    g.fx.lut_id = (value as u32).min(5);
+                    let names = ["REC.709", "CINEMA", "TEAL-ORG", "NOIR", "WARM", "VIBRANT"];
+                    msg = format!("LUT -> {}", names[g.fx.lut_id as usize]);
+                    klog::log(KLevel::Info, "COLOR", &msg);
+                }
+                19 => g.fx.tilt_y = value.clamp(-0.6, 0.6),
+                20 => g.fx.pan_x = value.clamp(-0.5, 0.5),
+                21 => g.fx.pan_y = value.clamp(-0.5, 0.5),
+                22 => g.fx.rot_rad = value.clamp(-3.15, 3.15),
+                23 => {
+                    g.fx.zoom = 1.0;
+                    g.fx.tilt_x = 0.0;
+                    g.fx.tilt_y = 0.0;
+                    g.fx.pan_x = 0.0;
+                    g.fx.pan_y = 0.0;
+                    g.fx.rot_rad = 0.0;
+                    msg = "3D Transform reset".into();
+                    klog::log(KLevel::Info, "3D/FX", &msg);
+                }
+                24 => {
+                    g.fx.uv_mode = (g.fx.uv_mode + 1) % 3;
+                    let lbl = ["AUTO", "FORCE-FIX", "OFF"][g.fx.uv_mode as usize];
+                    msg = format!("Chroma UV-Swap: {lbl}");
+                    klog::log(KLevel::Info, "COLOR", &msg);
+                }
+                26 => {
+                    let visible = (g.timeline_len_sec / g.zoom).max(2.0);
+                    let mut out = String::new();
+                    for i in 0..=6 {
+                        let t = (visible * i as f32) / 6.0;
+                        let m = (t / 60.0) as u32;
+                        let s = t % 60.0;
+                        if i > 0 {
+                            out.push_str("    ");
+                        }
+                        out.push_str(&format!("{m:02}:{s:04.1}"));
+                    }
+                    return out;
+                }
+                27 => {
+                    let vs = self.vpu_stats();
+                    let pxy = if vs.proxy_pct <= 100 {
+                        format!("Building 720p HW Proxy: {}%", vs.proxy_pct)
+                    } else if vs.is_proxy {
+                        "720p Short-GOP HW Proxy ACTIVE (30-60fps)".to_string()
+                    } else if vs.active && vs.is_sw_decoder {
+                        "SW Decoder Active (4K -> Auto Proxy building...)".to_string()
+                    } else if vs.active {
+                        "Direct Hardware VPU Zero-Copy ACTIVE".to_string()
+                    } else {
+                        "No media loaded. Tap +IMPORT VIDEO.".to_string()
+                    };
+                    let mut list = format!(
+                        "ENGINE: {} | Tracks: {} | Clips: {} | Timeline: {:.2}s\n",
+                        pxy,
+                        g.tracks.len(),
+                        g.clips.len(),
+                        g.timeline_len_sec
+                    );
+                    for c in &g.clips {
+                        list.push_str(&format!(
+                            "  #{} '{}' | {}x{} | {:.1}s..{:.1}s (in={:.1}s)\n",
+                            c.id,
+                            c.name,
+                            c.width,
+                            c.height,
+                            c.start_sec,
+                            c.start_sec + c.duration_sec,
+                            c.trim_in_sec
+                        ));
+                    }
+                    return list;
+                }
+                28 => {
+                    if value < 0.0 {
+                        g.fx.audio_muted = !g.fx.audio_muted;
+                        msg = if g.fx.audio_muted { "Audio MUTED".into() } else { "Audio UNMUTED".into() };
+                    } else {
+                        g.fx.audio_gain = value.clamp(0.0, 2.0);
+                        msg = format!("Master Gain {:.0}%", g.fx.audio_gain * 100.0);
+                    }
                 }
                 _ => {}
             }
@@ -485,27 +770,36 @@ impl TimelineState {
         let w = self.last_width.load(Ordering::Relaxed).max(1) as f32;
         let h = self.last_height.load(Ordering::Relaxed).max(1) as f32;
 
-        let pad = (h * 0.012).clamp(8.0, 16.0);
+        let pad = (h * 0.012).clamp(8.0, 14.0);
         let top_reserved = h * 0.085;
-        let tl_top = h * 0.56;
-        let tl_h = (h - tl_top - pad).max(80.0);
-        let ruler_h = (tl_h * 0.14).clamp(22.0, 34.0);
-        let track_left = w * 0.085;
+        let tl_top = h * 0.61;
+        let bottom_reserved = h * 0.085;
+        let tl_h = (h - tl_top - bottom_reserved - pad).max(64.0);
+        let track_left = w * 0.082;
         let track_right = w - pad - 6.0;
         let track_w = (track_right - track_left).max(100.0);
-        let tracks_y0 = tl_top + ruler_h + 8.0;
-        let track_gap = 6.0;
-        let row_h = ((tl_h - ruler_h - 16.0 - track_gap * 3.0) / 4.0).max(20.0);
-        let rail_w = w * 0.062;
+        let track_gap = 5.0;
 
         if let Ok(mut g) = self.doc.lock() {
-            if pointer_count >= 2 && y >= tl_top {
+            if action == 0 && y >= top_reserved && y < h * 0.51 {
+                if !g.clips.is_empty() {
+                    g.playing = !g.playing;
+                }
+                self.dirty.store(true, Ordering::Release);
+                return;
+            }
+
+            if g.page != StudioPage::Edit {
+                return;
+            }
+
+            if pointer_count >= 2 && y >= tl_top - 40.0 {
                 let dist = ((x2 - x).hypot(y2 - y)).max(10.0);
                 if g.pinch_start_dist <= 1.0 {
                     g.pinch_start_dist = dist;
                     g.pinch_start_zoom = g.zoom;
                 } else {
-                    g.zoom = (g.pinch_start_zoom * (dist / g.pinch_start_dist)).clamp(0.5, 5.0);
+                    g.zoom = (g.pinch_start_zoom * (dist / g.pinch_start_dist)).clamp(0.5, 6.0);
                 }
                 g.drag = DragMode::None;
                 self.dirty.store(true, Ordering::Release);
@@ -514,62 +808,60 @@ impl TimelineState {
                 g.pinch_start_dist = 0.0;
             }
 
+            let num_tracks = g.tracks.len().max(1);
+            let row_h = ((tl_h - 10.0 - track_gap * (num_tracks.saturating_sub(1)) as f32)
+                / num_tracks as f32)
+                .max(20.0);
             let visible_sec = (g.timeline_len_sec / g.zoom).max(2.0);
             let px_to_sec = visible_sec / track_w;
 
             match action {
                 0 => {
-                    if x >= pad && x <= pad + rail_w && y >= top_reserved + pad && y < tl_top {
-                        let rail_h = (tl_top - top_reserved - pad * 2.0).max(40.0);
-                        let rel = ((y - (top_reserved + pad)) / rail_h).clamp(0.0, 0.99);
-                        g.active_tool = (rel * 5.0) as u32;
-                        let names = ["CUT", "FX", "3D", "LUT", "AUD"];
-                        klog::log(
-                            KLevel::Info,
-                            "TOOL",
-                            &format!("Active tool: {}", names[g.active_tool as usize]),
-                        );
-                    } else if y >= tl_top && y <= tl_top + ruler_h + 8.0 && x >= track_left {
+                    if y >= tl_top - 34.0 && y < tl_top && x >= track_left {
                         g.drag = DragMode::Scrub;
                         g.playhead_sec = ((x - track_left) * px_to_sec).clamp(0.0, g.timeline_len_sec);
-                    } else if y > tracks_y0 && x >= track_left {
-                        let row = ((y - tracks_y0) / (row_h + track_gap)) as usize;
-                        let mut hit = None;
-                        if row < 4 {
-                            for c in &g.clips {
-                                if c.track != row {
-                                    continue;
+                    } else if y >= tl_top && y < h - bottom_reserved {
+                        let row = ((y - tl_top) / (row_h + track_gap)) as usize;
+                        if row < g.tracks.len() {
+                            if x >= pad && x < track_left {
+                                g.tracks[row].muted = !g.tracks[row].muted;
+                                let tid = g.tracks[row].id;
+                                let muted = g.tracks[row].muted;
+                                klog::log(KLevel::Info, "TRACK", &format!("Track #{tid} muted={muted}"));
+                            } else if x >= track_left {
+                                let trk_id = g.tracks[row].id;
+                                let mut hit = None;
+                                for c in &g.clips {
+                                    if c.track_id != trk_id {
+                                        continue;
+                                    }
+                                    let cx = track_left + (c.start_sec / visible_sec) * track_w;
+                                    let cw = (c.duration_sec / visible_sec) * track_w;
+                                    if x >= cx - 10.0 && x <= cx + cw + 10.0 {
+                                        let mode = if (x - cx).abs() <= 22.0 {
+                                            DragMode::TrimLeft(c.id)
+                                        } else if (x - (cx + cw)).abs() <= 22.0 {
+                                            DragMode::TrimRight(c.id)
+                                        } else {
+                                            DragMode::MoveClip(c.id)
+                                        };
+                                        hit = Some((c.id, c.start_sec, c.duration_sec, c.trim_in_sec, mode));
+                                        break;
+                                    }
                                 }
-                                let cx = track_left + (c.start_sec / visible_sec) * track_w;
-                                let cw = (c.duration_sec / visible_sec) * track_w;
-                                if x >= cx - 10.0 && x <= cx + cw + 10.0 {
-                                    let mode = if (x - cx).abs() <= 22.0 {
-                                        DragMode::TrimLeft(c.id)
-                                    } else if (x - (cx + cw)).abs() <= 22.0 {
-                                        DragMode::TrimRight(c.id)
-                                    } else {
-                                        DragMode::MoveClip(c.id)
-                                    };
-                                    hit = Some((c.id, c.start_sec, c.duration_sec, c.trim_in_sec, mode));
-                                    break;
+                                if let Some((id, orig_s, orig_d, orig_trim, mode)) = hit {
+                                    g.selected_id = Some(id);
+                                    g.drag = mode;
+                                    g.drag_start_x = x;
+                                    g.drag_orig_start = orig_s;
+                                    g.drag_orig_dur = orig_d;
+                                    g.drag_orig_trim_in = orig_trim;
+                                    g.push_undo();
+                                } else {
+                                    g.drag = DragMode::Scrub;
+                                    g.playhead_sec = ((x - track_left) * px_to_sec).clamp(0.0, g.timeline_len_sec);
                                 }
                             }
-                        }
-                        if let Some((id, orig_s, orig_d, orig_trim, mode)) = hit {
-                            g.selected_id = Some(id);
-                            g.drag = mode;
-                            g.drag_start_x = x;
-                            g.drag_orig_start = orig_s;
-                            g.drag_orig_dur = orig_d;
-                            g.drag_orig_trim_in = orig_trim;
-                            g.push_undo();
-                        } else {
-                            g.drag = DragMode::Scrub;
-                            g.playhead_sec = ((x - track_left) * px_to_sec).clamp(0.0, g.timeline_len_sec);
-                        }
-                    } else if y >= top_reserved && y < tl_top && x > pad + rail_w && x < w - pad - rail_w {
-                        if !g.clips.is_empty() {
-                            g.playing = !g.playing;
                         }
                     }
                 }
@@ -584,8 +876,17 @@ impl TimelineState {
                             g.playhead_sec = ((x - track_left) * px_to_sec).clamp(0.0, tl_len);
                         }
                         DragMode::MoveClip(id) => {
+                            let target_row = ((y - tl_top) / (row_h + track_gap)) as usize;
+                            let target_video_trk = g
+                                .tracks
+                                .get(target_row)
+                                .filter(|t| t.kind == TrackKind::Video)
+                                .map(|t| t.id);
                             if let Some(c) = g.clips.iter_mut().find(|c| c.id == id) {
                                 c.start_sec = (orig_start + dx_sec).clamp(0.0, (tl_len - 0.5).max(0.0));
+                                if let Some(tid) = target_video_trk {
+                                    c.track_id = tid;
+                                }
                             }
                         }
                         DragMode::TrimLeft(id) => {
@@ -631,169 +932,87 @@ impl TimelineState {
             }
         };
 
-        let pad = (height * 0.012).clamp(8.0, 16.0);
-        let top_reserved = height * 0.085;
-        let tl_top = height * 0.56;
-
-        // 1. Left Tool Rail (CUT, FX, 3D, LUT, AUD)
-        let rail_w = width * 0.062;
-        let rail_h = (tl_top - top_reserved - pad * 2.0).max(40.0);
-        push(UiQuad {
-            rect: [pad, top_reserved + pad, rail_w, rail_h],
-            color: [0.08, 0.08, 0.09, 1.0],
-            border: [0.22, 0.16, 0.15, 0.9],
-            params: [10.0, 1.5, 0.0, 0.0],
-        });
-        let tool_labels: [f32; 5] = [5.0, 3.0, 6.0, 7.0, 8.0];
-        let btn_gap = 6.0;
-        let btn_h = ((rail_h - 16.0 - btn_gap * 4.0) / 5.0).max(16.0);
-        for i in 0..5u32 {
-            let by = top_reserved + pad + 8.0 + (i as f32) * (btn_h + btn_gap);
-            let active = i == g.active_tool;
-            push(UiQuad {
-                rect: [pad + 7.0, by, rail_w - 14.0, btn_h],
-                color: if active {
-                    [0.86, 0.30, 0.11, 1.0]
-                } else {
-                    [0.14, 0.13, 0.15, 1.0]
-                },
-                border: if active {
-                    [1.0, 0.72, 0.45, 0.95]
-                } else {
-                    [0.30, 0.23, 0.21, 0.7]
-                },
-                params: [7.0, 1.4, 5.0, tool_labels[i as usize]],
-            });
-        }
-
-        // 2. Center 16:9 Real Video Monitor Backdrop (Clean Matte Studio — ZERO Dummy Blobs)
         let [cx, cy, cw, ch] = self.preview_rect(width, height);
         push(UiQuad {
-            rect: [cx - 3.0, cy - 3.0, cw + 6.0, ch + 6.0],
-            color: [0.03, 0.03, 0.038, 1.0],
+            rect: [cx - 2.5, cy - 2.5, cw + 5.0, ch + 5.0],
+            color: [0.025, 0.025, 0.032, 1.0],
             border: if g.playing {
                 [0.95, 0.38, 0.14, 0.95]
             } else if !g.clips.is_empty() {
-                [0.45, 0.45, 0.50, 0.85]
+                [0.42, 0.44, 0.50, 0.85]
             } else {
-                [0.20, 0.18, 0.20, 0.75]
+                [0.18, 0.18, 0.22, 0.75]
             },
-            params: [10.0, 2.0, 0.0, 0.0],
+            params: [8.0, 1.8, 0.0, 0.0],
         });
         push(UiQuad {
             rect: [cx, cy, cw, ch],
-            color: [0.015, 0.015, 0.02, 1.0],
-            border: [0.12, 0.12, 0.14, 0.4],
-            params: [7.0, 1.0, 0.0, 0.0],
+            color: [0.012, 0.012, 0.016, 1.0],
+            border: [0.0, 0.0, 0.0, 0.0],
+            params: [6.0, 0.0, 0.0, 0.0],
         });
 
-        // 3. Right Live FX Meter Panel
-        let insp_x = width - pad - rail_w;
-        push(UiQuad {
-            rect: [insp_x, top_reserved + pad, rail_w, rail_h],
-            color: [0.08, 0.08, 0.09, 1.0],
-            border: [0.22, 0.16, 0.15, 0.9],
-            params: [10.0, 1.5, 0.0, 0.0],
-        });
-        let meters = [
-            (g.fx.exposure + 1.0) * 0.5,
-            (g.fx.contrast - 0.5) / 1.5,
-            g.fx.saturation * 0.5,
-            g.fx.vignette,
-            (g.fx.zoom - 0.5) / 2.0,
-            (g.fx.tilt_x + 0.6) / 1.2,
-        ];
-        let m_gap = 6.0;
-        let m_h = ((rail_h - 18.0 - m_gap * 5.0) / 6.0).max(10.0);
-        for (i, val) in meters.iter().enumerate() {
-            let my = top_reserved + pad + 9.0 + (i as f32) * (m_h + m_gap);
-            let bar_w = (rail_w - 14.0).max(10.0);
-            push(UiQuad {
-                rect: [insp_x + 7.0, my, bar_w, m_h],
-                color: [0.14, 0.13, 0.15, 1.0],
-                border: [0.25, 0.20, 0.20, 0.6],
-                params: [4.0, 1.0, 0.0, 0.0],
-            });
-            push(UiQuad {
-                rect: [insp_x + 7.0, my, (bar_w * val.clamp(0.05, 1.0)).max(4.0), m_h],
-                color: [0.92, 0.38, 0.14, 1.0],
-                border: [0.0, 0.0, 0.0, 0.0],
-                params: [4.0, 0.0, 0.0, 0.0],
-            });
+        if g.page != StudioPage::Edit {
+            return n as u32;
         }
 
-        // 4. Bottom Multi-Track Pro Timeline Dock
-        let tl_h = (height - tl_top - pad).max(80.0);
-        push(UiQuad {
-            rect: [pad, tl_top, width - pad * 2.0, tl_h],
-            color: [0.065, 0.065, 0.075, 1.0],
-            border: [0.24, 0.18, 0.17, 0.95],
-            params: [12.0, 1.5, 0.0, 0.0],
-        });
-
-        let track_left = width * 0.085;
+        let pad = (height * 0.012).clamp(8.0, 14.0);
+        let tl_top = height * 0.61;
+        let bottom_reserved = height * 0.085;
+        let tl_h = (height - tl_top - bottom_reserved - pad).max(64.0);
+        let track_left = width * 0.082;
         let track_right = width - pad - 6.0;
         let track_w = (track_right - track_left).max(100.0);
-        let ruler_h = (tl_h * 0.14).clamp(22.0, 34.0);
         let visible_sec = (g.timeline_len_sec / g.zoom).max(2.0);
 
         push(UiQuad {
-            rect: [track_left, tl_top + 4.0, track_w, ruler_h],
-            color: [0.10, 0.10, 0.115, 1.0],
-            border: [0.20, 0.19, 0.21, 0.85],
-            params: [5.0, 1.0, 0.0, 0.0],
+            rect: [pad, tl_top - 4.0, width - pad * 2.0, tl_h + 4.0],
+            color: [0.055, 0.055, 0.065, 1.0],
+            border: [0.20, 0.18, 0.20, 0.9],
+            params: [8.0, 1.2, 0.0, 0.0],
         });
-        let ticks = 30;
-        for t in 0..=ticks {
-            let tx = track_left + (t as f32 / ticks as f32) * track_w;
-            let major = t % 5 == 0;
-            let th = if major { ruler_h * 0.58 } else { ruler_h * 0.28 };
-            push(UiQuad {
-                rect: [tx, tl_top + 4.0 + ruler_h - th, 2.0, th],
-                color: if major {
-                    [0.82, 0.72, 0.65, 0.92]
-                } else {
-                    [0.36, 0.34, 0.36, 0.70]
-                },
-                border: [0.0, 0.0, 0.0, 0.0],
-                params: [1.0, 0.0, 0.0, 0.0],
-            });
-        }
 
-        // 4 Labeled Track Headers (V2, V1, FX, A1)
-        let tracks_y0 = tl_top + ruler_h + 8.0;
-        let track_gap = 6.0;
-        let row_h = ((tl_h - ruler_h - 16.0 - track_gap * 3.0) / 4.0).max(20.0);
+        let num_tracks = g.tracks.len().max(1);
+        let track_gap = 5.0;
+        let row_h = ((tl_h - 10.0 - track_gap * (num_tracks.saturating_sub(1)) as f32)
+            / num_tracks as f32)
+            .max(20.0);
         let header_w = (track_left - pad - 10.0).max(24.0);
-        let track_accents: [[f32; 4]; 4] = [
-            [0.32, 0.58, 0.98, 0.95],
-            [0.95, 0.38, 0.14, 0.95],
-            [0.74, 0.34, 0.96, 0.95],
-            [0.16, 0.72, 0.52, 0.95],
-        ];
-        let track_labels: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
 
-        for row in 0..4 {
-            let ry = tracks_y0 + (row as f32) * (row_h + track_gap);
+        for (row, trk) in g.tracks.iter().enumerate() {
+            let ry = tl_top + 4.0 + (row as f32) * (row_h + track_gap);
+            let (accent, label_id) = match trk.kind {
+                TrackKind::Video => {
+                    let col = if trk.index == 1 {
+                        [0.95, 0.38, 0.14, 0.95]
+                    } else {
+                        [0.32, 0.58, 0.98, 0.95]
+                    };
+                    let lbl = if trk.index == 1 { 2.0 } else { 1.0 };
+                    (col, lbl)
+                }
+                TrackKind::Fx => ([0.74, 0.34, 0.96, 0.95], 3.0),
+                TrackKind::Audio => ([0.16, 0.72, 0.52, 0.95], 4.0),
+            };
+            let dim = if trk.muted { 0.35 } else { 1.0 };
             push(UiQuad {
                 rect: [pad + 6.0, ry, header_w, row_h],
-                color: [0.12, 0.115, 0.13, 1.0],
-                border: track_accents[row],
-                params: [6.0, 1.6, 5.0, track_labels[row]],
+                color: [0.11 * dim, 0.11 * dim, 0.13 * dim, 1.0],
+                border: [accent[0] * dim, accent[1] * dim, accent[2] * dim, accent[3]],
+                params: [5.0, 1.5, 5.0, label_id],
             });
             push(UiQuad {
                 rect: [track_left, ry, track_w, row_h],
-                color: [0.095, 0.095, 0.105, 1.0],
-                border: [0.17, 0.17, 0.19, 0.65],
-                params: [6.0, 1.0, 0.0, 0.0],
+                color: [0.085, 0.085, 0.098, 1.0],
+                border: [0.15, 0.15, 0.18, 0.65],
+                params: [5.0, 1.0, 0.0, 0.0],
             });
         }
 
-        // Render ONLY Real User Clips
         for c in &g.clips {
-            if c.track >= 4 {
+            let Some(row) = g.tracks.iter().position(|t| t.id == c.track_id) else {
                 continue;
-            }
+            };
             let x0 = track_left + (c.start_sec / visible_sec) * track_w;
             let x1 = track_left + ((c.start_sec + c.duration_sec) / visible_sec) * track_w;
             if x1 < track_left || x0 > track_right {
@@ -801,41 +1020,41 @@ impl TimelineState {
             }
             let cx = x0.max(track_left);
             let cw = (x1.min(track_right) - cx).max(12.0);
-            let ry = tracks_y0 + (c.track as f32) * (row_h + track_gap) + 3.0;
-            let ch = (row_h - 6.0).max(12.0);
+            let ry = tl_top + 4.0 + (row as f32) * (row_h + track_gap) + 2.5;
+            let ch = (row_h - 5.0).max(12.0);
             let selected = g.selected_id == Some(c.id);
+            let dim = if g.tracks[row].muted { 0.38 } else { 1.0 };
 
             push(UiQuad {
                 rect: [cx, ry, cw, ch],
-                color: c.color,
+                color: [c.color[0] * dim, c.color[1] * dim, c.color[2] * dim, c.color[3]],
                 border: if selected {
                     [1.0, 0.88, 0.35, 1.0]
                 } else {
                     [0.95, 0.88, 0.82, 0.38]
                 },
-                params: [6.0, if selected { 2.6 } else { 1.1 }, c.style, c.seed],
+                params: [5.0, if selected { 2.4 } else { 1.1 }, c.style, c.seed],
             });
 
             let h_col = if selected {
                 [1.0, 0.90, 0.35, 0.98]
             } else {
-                [1.0, 0.92, 0.86, 0.60]
+                [1.0, 0.92, 0.86, 0.55]
             };
             push(UiQuad {
-                rect: [cx + 2.0, ry + 4.0, 5.0, (ch - 8.0).max(4.0)],
+                rect: [cx + 2.0, ry + 3.0, 4.5, (ch - 6.0).max(4.0)],
                 color: h_col,
                 border: [0.0, 0.0, 0.0, 0.0],
                 params: [2.0, 0.0, 0.0, 0.0],
             });
             push(UiQuad {
-                rect: [cx + cw - 7.0, ry + 4.0, 5.0, (ch - 8.0).max(4.0)],
+                rect: [cx + cw - 6.5, ry + 3.0, 4.5, (ch - 6.0).max(4.0)],
                 color: h_col,
                 border: [0.0, 0.0, 0.0, 0.0],
                 params: [2.0, 0.0, 0.0, 0.0],
             });
         }
 
-        // 5. Glowing Playhead Needle
         let ph_x = (track_left + (g.playhead_sec / visible_sec) * track_w).clamp(track_left, track_right);
         let ph_col = if g.drag == DragMode::Scrub {
             [1.0, 0.86, 0.25, 1.0]
@@ -843,13 +1062,13 @@ impl TimelineState {
             [1.0, 0.36, 0.14, 1.0]
         };
         push(UiQuad {
-            rect: [ph_x - 8.0, tl_top + 2.0, 16.0, ruler_h + 4.0],
+            rect: [ph_x - 6.0, tl_top - 4.0, 12.0, 10.0],
             color: ph_col,
             border: [1.0, 0.96, 0.90, 0.95],
-            params: [5.0, 1.5, 0.0, 0.0],
+            params: [3.0, 1.2, 0.0, 0.0],
         });
         push(UiQuad {
-            rect: [ph_x - 1.5, tl_top + ruler_h + 4.0, 3.0, (tl_h - ruler_h - 8.0).max(20.0)],
+            rect: [ph_x - 1.5, tl_top + 4.0, 3.0, (tl_h - 6.0).max(20.0)],
             color: ph_col,
             border: [0.0, 0.0, 0.0, 0.0],
             params: [1.5, 0.0, 0.0, 0.0],

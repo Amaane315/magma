@@ -6,10 +6,16 @@ pub const AIMAGE_FORMAT_YUV_420_888: i32 = 0x23;
 pub const AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: u64 = 1u64 << 8;
 
 pub const AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC: u32 = 0;
+pub const AMEDIACODEC_CONFIGURE_FLAG_ENCODE: u32 = 1;
+pub const AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
 pub const AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM: u32 = 4;
 pub const AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
 pub const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
 pub const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
+
+pub const COLOR_FORMAT_YUV420_PLANAR: i32 = 19;
+pub const COLOR_FORMAT_YUV420_SEMIPLANAR: i32 = 21;
+pub const COLOR_FORMAT_YUV420_FLEXIBLE: i32 = 2135033992;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -48,24 +54,38 @@ pub struct MediaNdkApi {
     pub extractor_get_sample_time: unsafe extern "C" fn(*mut c_void) -> i64,
     pub extractor_advance: unsafe extern "C" fn(*mut c_void) -> bool,
 
+    pub format_new: unsafe extern "C" fn() -> *mut c_void,
     pub format_delete: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub format_set_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
+    pub format_set_int32: unsafe extern "C" fn(*mut c_void, *const c_char, i32),
     pub format_get_string: unsafe extern "C" fn(*mut c_void, *const c_char, *mut *const c_char) -> bool,
     pub format_get_int32: unsafe extern "C" fn(*mut c_void, *const c_char, *mut i32) -> bool,
     pub format_get_int64: unsafe extern "C" fn(*mut c_void, *const c_char, *mut i64) -> bool,
-    pub format_to_string: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
 
     pub codec_create_decoder_by_type: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    pub codec_create_encoder_by_type: unsafe extern "C" fn(*const c_char) -> *mut c_void,
     pub codec_create_by_name: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
     pub codec_configure: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, u32) -> i32,
     pub codec_start: unsafe extern "C" fn(*mut c_void) -> i32,
     pub codec_stop: unsafe extern "C" fn(*mut c_void) -> i32,
     pub codec_flush: unsafe extern "C" fn(*mut c_void) -> i32,
     pub codec_delete: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub codec_get_input_format: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+    pub codec_get_output_format: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     pub codec_dequeue_input_buffer: unsafe extern "C" fn(*mut c_void, i64) -> isize,
     pub codec_get_input_buffer: unsafe extern "C" fn(*mut c_void, usize, *mut usize) -> *mut u8,
     pub codec_queue_input_buffer: unsafe extern "C" fn(*mut c_void, usize, i64, usize, u64, u32) -> i32,
     pub codec_dequeue_output_buffer: unsafe extern "C" fn(*mut c_void, *mut AMediaCodecBufferInfo, i64) -> isize,
+    pub codec_get_output_buffer: unsafe extern "C" fn(*mut c_void, usize, *mut usize) -> *mut u8,
     pub codec_release_output_buffer: unsafe extern "C" fn(*mut c_void, usize, bool) -> i32,
+
+    pub muxer_new: unsafe extern "C" fn(c_int, c_int) -> *mut c_void,
+    pub muxer_add_track: unsafe extern "C" fn(*mut c_void, *const c_void) -> isize,
+    pub muxer_set_orientation_hint: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
+    pub muxer_start: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub muxer_write_sample_data: unsafe extern "C" fn(*mut c_void, usize, *const u8, *const AMediaCodecBufferInfo) -> i32,
+    pub muxer_stop: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub muxer_delete: unsafe extern "C" fn(*mut c_void) -> i32,
 
     pub image_reader_new_with_usage: unsafe extern "C" fn(i32, i32, i32, u64, i32, *mut *mut c_void) -> i32,
     pub image_reader_delete: unsafe extern "C" fn(*mut c_void),
@@ -127,24 +147,38 @@ pub fn media_api() -> Result<&'static MediaNdkApi, &'static str> {
                 extractor_get_sample_time: load_sym(lib_media, c"AMediaExtractor_getSampleTime")?,
                 extractor_advance: load_sym(lib_media, c"AMediaExtractor_advance")?,
 
+                format_new: load_sym(lib_media, c"AMediaFormat_new")?,
                 format_delete: load_sym(lib_media, c"AMediaFormat_delete")?,
+                format_set_string: load_sym(lib_media, c"AMediaFormat_setString")?,
+                format_set_int32: load_sym(lib_media, c"AMediaFormat_setInt32")?,
                 format_get_string: load_sym(lib_media, c"AMediaFormat_getString")?,
                 format_get_int32: load_sym(lib_media, c"AMediaFormat_getInt32")?,
                 format_get_int64: load_sym(lib_media, c"AMediaFormat_getInt64")?,
-                format_to_string: load_opt_sym(lib_media, c"AMediaFormat_toString"),
 
                 codec_create_decoder_by_type: load_sym(lib_media, c"AMediaCodec_createDecoderByType")?,
+                codec_create_encoder_by_type: load_sym(lib_media, c"AMediaCodec_createEncoderByType")?,
                 codec_create_by_name: load_opt_sym(lib_media, c"AMediaCodec_createCodecByName"),
                 codec_configure: load_sym(lib_media, c"AMediaCodec_configure")?,
                 codec_start: load_sym(lib_media, c"AMediaCodec_start")?,
                 codec_stop: load_sym(lib_media, c"AMediaCodec_stop")?,
                 codec_flush: load_sym(lib_media, c"AMediaCodec_flush")?,
                 codec_delete: load_sym(lib_media, c"AMediaCodec_delete")?,
+                codec_get_input_format: load_opt_sym(lib_media, c"AMediaCodec_getInputFormat"),
+                codec_get_output_format: load_sym(lib_media, c"AMediaCodec_getOutputFormat")?,
                 codec_dequeue_input_buffer: load_sym(lib_media, c"AMediaCodec_dequeueInputBuffer")?,
                 codec_get_input_buffer: load_sym(lib_media, c"AMediaCodec_getInputBuffer")?,
                 codec_queue_input_buffer: load_sym(lib_media, c"AMediaCodec_queueInputBuffer")?,
                 codec_dequeue_output_buffer: load_sym(lib_media, c"AMediaCodec_dequeueOutputBuffer")?,
+                codec_get_output_buffer: load_sym(lib_media, c"AMediaCodec_getOutputBuffer")?,
                 codec_release_output_buffer: load_sym(lib_media, c"AMediaCodec_releaseOutputBuffer")?,
+
+                muxer_new: load_sym(lib_media, c"AMediaMuxer_new")?,
+                muxer_add_track: load_sym(lib_media, c"AMediaMuxer_addTrack")?,
+                muxer_set_orientation_hint: load_opt_sym(lib_media, c"AMediaMuxer_setOrientationHint"),
+                muxer_start: load_sym(lib_media, c"AMediaMuxer_start")?,
+                muxer_write_sample_data: load_sym(lib_media, c"AMediaMuxer_writeSampleData")?,
+                muxer_stop: load_sym(lib_media, c"AMediaMuxer_stop")?,
+                muxer_delete: load_sym(lib_media, c"AMediaMuxer_delete")?,
 
                 image_reader_new_with_usage: load_sym(lib_media, c"AImageReader_newWithUsage")?,
                 image_reader_delete: load_sym(lib_media, c"AImageReader_delete")?,

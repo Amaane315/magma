@@ -7,7 +7,7 @@ use ve_media::DecodedVideoFrame;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use ve_diag::{FpsMonitor, FrameSample, KLevel, klog};
+use ve_diag::{FpsMonitor, FrameSample, KLevel, VideoTelemetry, klog};
 use ve_hal::adpf::{AdpfSession, current_tid};
 use ve_hal::timer::{read_ticks, ticks_to_ns};
 
@@ -688,6 +688,16 @@ pub fn run_m2_loop(
                     let u_scale = (vf.width as f32 / vf.ahb_width.max(1) as f32).clamp(0.01, 1.0);
                     let v_scale = (vf.height as f32 / vf.ahb_height.max(1) as f32).clamp(0.01, 1.0);
 
+                    let fx = timeline.fx_snapshot();
+                    let auto_uv = vf.is_sw_decoder
+                        && (prep.ext_format == 0x268
+                            || vf.ahb_format == 0x23
+                            || vf.ahb_format == 0x11);
+                    let uv_flag = match fx.uv_mode {
+                        1 => 1.0,
+                        2 => 0.0,
+                        _ => if auto_uv { 1.0 } else { 0.0 },
+                    };
                     video_pc_opt = Some(VideoPushConstants {
                         rect: prect,
                         viewport: [
@@ -697,21 +707,10 @@ pub fn run_m2_loop(
                             vrot_mode as f32,
                         ],
                         uv_crop: [u_scale, v_scale, fit_x, fit_y],
-                        fx_color: pc.fx_color,
-                        fx_geom: [
-                            pc.fx_geom[0],
-                            pc.fx_geom[1],
-                            7.0,
-                            if vf.is_sw_decoder
-                                && (prep.ext_format == 0x268
-                                    || vf.ahb_format == 0x23
-                                    || vf.ahb_format == 0x11)
-                            {
-                                1.0
-                            } else {
-                                0.0
-                            },
-                        ],
+                        fx_color: [fx.exposure, fx.contrast, fx.saturation, fx.vignette],
+                        fx_geom: [fx.zoom, fx.tilt_x, 6.0, uv_flag],
+                        fx_extra: [fx.sharpness, fx.temp, fx.tilt_y, fx.lut_id as f32],
+                        fx_xform: [fx.pan_x, fx.pan_y, fx.rot_rad, 0.0],
                     });
                     prepared_video = Some(prep);
                     in_flight_frames[slot] = Some(Arc::clone(vf));
@@ -872,6 +871,27 @@ pub fn run_m2_loop(
 
         let total_ns = ticks_to_ns(frame_start_ticks.saturating_sub(prev_frame_ticks));
         prev_frame_ticks = frame_start_ticks;
+
+        if frame_idx % 12 == 0 {
+            let vs = timeline.vpu_stats();
+            let (hit_pct, slots) = video_pass
+                .as_ref()
+                .map(|vp| vp.cache_metrics())
+                .unwrap_or((0.0, 0));
+            fps.update_video_telemetry(VideoTelemetry {
+                active: vs.active,
+                is_sw: vs.is_sw_decoder,
+                is_proxy: vs.is_proxy,
+                proxy_pct: vs.proxy_pct,
+                video_fps: vs.video_fps,
+                decode_ms: vs.last_decode_ms,
+                width: vs.width,
+                height: vs.height,
+                dropped_frames: vs.dropped_frames,
+                ahb_hit_pct: hit_pct,
+                ahb_slots: slots,
+            });
+        }
 
         if frame_idx > 0 && active {
             fps.push_frame(FrameSample {

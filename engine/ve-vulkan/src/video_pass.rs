@@ -14,6 +14,8 @@ pub struct VideoPushConstants {
     pub uv_crop: [f32; 4],
     pub fx_color: [f32; 4],
     pub fx_geom: [f32; 4],
+    pub fx_extra: [f32; 4],
+    pub fx_xform: [f32; 4],
 }
 
 fn bytes_to_spv_words(bytes: &[u8]) -> Vec<u32> {
@@ -613,6 +615,12 @@ impl VideoVulkanPass {
             ext_format: self.current_ext_format,
             already_initialized: false,
         })
+    }
+
+    pub fn cache_metrics(&self) -> (f32, u32) {
+        let total = (self.cache_hits + self.cache_misses).max(1);
+        let pct = ((self.cache_hits as f64 * 100.0) / total as f64) as f32;
+        (pct, self.cache.len() as u32)
     }
 
     pub fn destroy(&mut self, device: &ash::Device) {

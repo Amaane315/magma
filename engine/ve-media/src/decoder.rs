@@ -5,8 +5,10 @@ use crate::ndk_media::{
     AMEDIACODEC_INFO_TRY_AGAIN_LATER, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC, AMediaCodecBufferInfo,
     MediaNdkApi, media_api,
 };
+use crate::proxy;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use ve_diag::{KLevel, klog};
@@ -58,6 +60,8 @@ impl Drop for DecodedVideoFrame {
 pub struct VpuStats {
     pub active: bool,
     pub is_sw_decoder: bool,
+    pub is_proxy: bool,
+    pub proxy_pct: u8, // 0..100 building, 255 idle
     pub video_gen: u64,
     pub width: u32,
     pub height: u32,
@@ -76,6 +80,7 @@ struct PendingLoad {
     file_size: i64,
     name: String,
     video_gen: u64,
+    is_proxy: bool,
 }
 
 struct SharedPlayer {
@@ -89,6 +94,9 @@ struct SharedPlayer {
     stop: AtomicBool,
     gen_counter: AtomicU64,
     dirty_wake: Arc<AtomicBool>,
+    proxy_gen: Arc<AtomicU64>,
+    proxy_pct: Arc<AtomicU8>,
+    last_proxy_path: Mutex<Option<PathBuf>>,
 }
 
 struct ActivePipeline {
@@ -105,6 +113,7 @@ struct ActivePipeline {
     last_pts_us: i64,
     eos_in: bool,
     is_sw_fallback: bool,
+    is_proxy: bool,
 }
 
 fn software_codec_candidates(mime: &str) -> &'static [&'static str] {
@@ -197,8 +206,6 @@ fn try_open_codec_and_reader(
 impl ActivePipeline {
     fn open(load: PendingLoad, little_core_id: usize) -> Result<Self, String> {
         let api = media_api().map_err(|e| format!("media_api: {e}"))?;
-        // CRITICAL: Always unpin to ALL 8 cores BEFORE opening AMediaCodec so internal
-        // Codec2/MediaCodec worker threads inherit full Big+LITTLE core access!
         let _ = ve_hal::cpu::unpin_current_thread_all_cores();
 
         let extractor = unsafe { (api.extractor_new)() };
@@ -266,27 +273,11 @@ impl ActivePipeline {
         width = width.max(64);
         height = height.max(64);
 
-        klog::log(
-            KLevel::Info,
-            "VPU",
-            &format!(
-                "Track #{} '{}' | {} {}x{} rot={} dur={:.2}s",
-                track_idx,
-                load.name,
-                chosen_mime,
-                width,
-                height,
-                rotation_deg,
-                duration_us as f64 / 1e6
-            ),
-        );
-
         let mut opened: Option<(*mut c_void, *mut c_void, String, bool)> = None;
         let mut attempts: Vec<(Option<&str>, i32, &str, bool)> = vec![
             (None, AIMAGE_FORMAT_PRIVATE, "HW_VPU_PRIVATE", false),
             (None, AIMAGE_FORMAT_YUV_420_888, "HW_VPU_YUV420", false),
         ];
-        // Prefer PRIVATE first on SW Codec2 to let Gralloc pick native GPU format; fallback to YUV420
         for &sw_name in software_codec_candidates(&chosen_mime) {
             attempts.push((Some(sw_name), AIMAGE_FORMAT_PRIVATE, sw_name, true));
             attempts.push((Some(sw_name), AIMAGE_FORMAT_YUV_420_888, sw_name, true));
@@ -305,10 +296,17 @@ impl ActivePipeline {
             ) {
                 Ok((codec, reader)) => {
                     let mode_name = format!(
-                        "{} (fmt=0x{:x}, {})",
+                        "{} ({}x{}, {})",
                         label,
-                        img_fmt,
-                        if is_sw { "SW_ALL8_CORES_YCBCR" } else { "HW_SILICON_ZERO_COPY" }
+                        width,
+                        height,
+                        if load.is_proxy {
+                            "HW_PROXY_720P"
+                        } else if is_sw {
+                            "SW_ALL8_CORES"
+                        } else {
+                            "HW_SILICON"
+                        }
                     );
                     opened = Some((codec, reader, mode_name, is_sw));
                     break;
@@ -334,8 +332,6 @@ impl ActivePipeline {
             return Err(format!("All HW & SW decoder tiers failed: {last_err}"));
         };
 
-        // Pin to LITTLE core ONLY when real HW VPU silicon does the heavy decoding;
-        // keep ALL 8 cores (Big+LITTLE) unlocked when SW Codec2 is decoding 4K!
         if !is_sw_fallback {
             let _ = ve_hal::cpu::pin_current_thread(little_core_id);
         }
@@ -343,10 +339,7 @@ impl ActivePipeline {
         klog::log(
             KLevel::Info,
             "VPU",
-            &format!(
-                "ACTIVE DECODER: {mode_desc} | Affinity={}",
-                if is_sw_fallback { "ALL-8-CORES" } else { "LITTLE-PIN" }
-            ),
+            &format!("ACTIVE DECODER '{}' -> {mode_desc}", load.name),
         );
 
         Ok(Self {
@@ -363,6 +356,7 @@ impl ActivePipeline {
             last_pts_us: -1_000_000,
             eos_in: false,
             is_sw_fallback,
+            is_proxy: load.is_proxy,
         })
     }
 
@@ -511,7 +505,6 @@ impl ActivePipeline {
         let deq_timeout = if self.is_sw_fallback { 22_000 } else { 2_500 };
         let max_iters = if self.is_sw_fallback { 14 } else { 8 };
 
-        // Feed decoder pipeline deeply so all internal threads stay saturated
         self.feed_inputs(6);
 
         for _ in 0..max_iters {
@@ -520,7 +513,6 @@ impl ActivePipeline {
             if out_idx >= 0 {
                 let pts = info.presentation_time_us;
                 let eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
-                // Always render if SW 4K has already dropped 3 frames so screen NEVER freezes at 0.0fps
                 let render = pts + 28_000 >= clamped || eos || (self.is_sw_fallback && dropped >= 3);
                 unsafe {
                     let _ = (self.api.codec_release_output_buffer)(
@@ -570,22 +562,28 @@ pub struct VideoPlayer {
 
 impl VideoPlayer {
     pub fn spawn(little_core_id: usize, dirty_wake: Arc<AtomicBool>) -> Self {
+        let mut init_stats = VpuStats::default();
+        init_stats.proxy_pct = 255;
+
         let shared = Arc::new(SharedPlayer {
             pending_load: Mutex::new(None),
             pending_unload: AtomicBool::new(false),
             latest_frame: Mutex::new(None),
-            stats: Mutex::new(VpuStats::default()),
+            stats: Mutex::new(init_stats),
             source_time_bits: AtomicU32::new(0.0f32.to_bits()),
             playing: AtomicBool::new(false),
             scrubbing: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             gen_counter: AtomicU64::new(1),
             dirty_wake,
+            proxy_gen: Arc::new(AtomicU64::new(1)),
+            proxy_pct: Arc::new(AtomicU8::new(255)),
+            last_proxy_path: Mutex::new(None),
         });
 
         let sh = Arc::clone(&shared);
         let worker = std::thread::spawn(move || {
-            klog::log(KLevel::Info, "VPU", "Zero-Copy Video Worker ready (dynamic HW/ALL-8 affinity)");
+            klog::log(KLevel::Info, "VPU", "Zero-Copy Video Worker ready (HW/Proxy/All-8)");
 
             let mut active: Option<ActivePipeline> = None;
             let mut fps_win_t0 = read_ticks();
@@ -594,12 +592,17 @@ impl VideoPlayer {
 
             while !sh.stop.load(Ordering::Relaxed) {
                 if sh.pending_unload.swap(false, Ordering::AcqRel) {
+                    sh.proxy_gen.fetch_add(1, Ordering::AcqRel);
+                    sh.proxy_pct.store(255, Ordering::Relaxed);
                     if let Ok(mut lf) = sh.latest_frame.lock() {
                         *lf = None;
                     }
                     drop(active.take());
                     if let Ok(mut st) = sh.stats.lock() {
-                        *st = VpuStats::default();
+                        *st = VpuStats {
+                            proxy_pct: 255,
+                            ..VpuStats::default()
+                        };
                     }
                     sh.dirty_wake.store(true, Ordering::Release);
                     klog::log(KLevel::Info, "VPU", "Unloaded active video pipeline");
@@ -611,9 +614,11 @@ impl VideoPlayer {
                         *lf = None;
                     }
                     drop(active.take());
+                    let cur_src_us = (f32::from_bits(sh.source_time_bits.load(Ordering::Relaxed)).max(0.0)
+                        * 1_000_000.0) as i64;
                     match ActivePipeline::open(load, little_core_id) {
                         Ok(mut pipe) => {
-                            let (first_frame, seek_ms) = pipe.seek_and_decode(0);
+                            let (first_frame, seek_ms) = pipe.seek_and_decode(cur_src_us);
                             let got_first = first_frame.is_some();
                             if let Some(f) = first_frame {
                                 if let Ok(mut lf) = sh.latest_frame.lock() {
@@ -621,15 +626,12 @@ impl VideoPlayer {
                                 }
                                 sh.dirty_wake.store(true, Ordering::Release);
                             }
-                            klog::log(
-                                if got_first { KLevel::Info } else { KLevel::Warn },
-                                "VPU",
-                                &format!("First frame ready={got_first} in {seek_ms:.1}ms"),
-                            );
                             if let Ok(mut st) = sh.stats.lock() {
                                 *st = VpuStats {
                                     active: true,
                                     is_sw_decoder: pipe.is_sw_fallback,
+                                    is_proxy: pipe.is_proxy,
+                                    proxy_pct: sh.proxy_pct.load(Ordering::Relaxed),
                                     video_gen: pipe.video_gen,
                                     width: pipe.width,
                                     height: pipe.height,
@@ -660,14 +662,20 @@ impl VideoPlayer {
                     continue;
                 };
 
+                // Yield CPU to background 8-core 720p HW Proxy builder so it finishes 3x faster
+                // instead of running two 4K SW H.264 decoders simultaneously!
+                let proxy_building = sh.proxy_pct.load(Ordering::Relaxed) <= 100;
+                let scrubbing = sh.scrubbing.load(Ordering::Relaxed);
+                if pipe.is_sw_fallback && proxy_building && !scrubbing {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    continue;
+                }
+
                 let src_sec = f32::from_bits(sh.source_time_bits.load(Ordering::Relaxed)).max(0.0);
                 let playing = sh.playing.load(Ordering::Relaxed);
-                let scrubbing = sh.scrubbing.load(Ordering::Relaxed);
                 let target_us = ((src_sec * 1_000_000.0) as i64).min(pipe.duration_us);
                 let delta_us = target_us - pipe.last_pts_us;
 
-                // NO SEEK-THRASH: only flush/re-seek on backward scrub, large manual jump (>2.5s),
-                // or scrub-while-paused. Never flush just because SW decode is 0.7s behind!
                 let jump_thresh = if pipe.is_sw_fallback { 6_000_000 } else { 2_500_000 };
                 let need_seek = delta_us < -45_000
                     || delta_us > jump_thresh
@@ -708,7 +716,6 @@ impl VideoPlayer {
                     std::thread::sleep(std::time::Duration::from_millis(3));
                 }
 
-                // Update True Real-Time Video Decode FPS every 500ms
                 let now = read_ticks();
                 let win_ns = ticks_to_ns(now.saturating_sub(fps_win_t0));
                 if win_ns >= 1_000_000_000 {
@@ -717,24 +724,30 @@ impl VideoPlayer {
                     } else {
                         0.0
                     };
+                    let pct = sh.proxy_pct.load(Ordering::Relaxed);
                     if let Ok(mut st) = sh.stats.lock() {
                         st.video_fps = real_vid_fps;
+                        st.proxy_pct = pct;
                     }
                     fps_win_t0 = now;
                     fps_win_frames = 0;
 
-                    // Log real video bottleneck in Kernel Console every 2.5s while playing
-                    if playing && ticks_to_ns(now.saturating_sub(perf_log_t0)) >= 2_500_000_000 {
+                    if playing && ticks_to_ns(now.saturating_sub(perf_log_t0)) >= 3_000_000_000 {
                         perf_log_t0 = now;
                         if let Ok(st) = sh.stats.lock() {
-                            let mode = if st.is_sw_decoder { "SW-ALL8" } else { "HW-VPU" };
-                            let lvl = if st.video_fps < 22.0 { KLevel::Warn } else { KLevel::Info };
-                            let tag = if st.video_fps < 22.0 { "VID-LAG" } else { "VID-FPS" };
+                            let mode = if st.is_proxy {
+                                "HW-PROXY"
+                            } else if st.is_sw_decoder {
+                                "SW-ALL8"
+                            } else {
+                                "HW-VPU"
+                            };
+                            let lvl = if st.video_fps < 20.0 { KLevel::Warn } else { KLevel::Info };
                             klog::log(
                                 lvl,
-                                tag,
+                                if st.video_fps < 20.0 { "VID-LAG" } else { "VID-FPS" },
                                 &format!(
-                                    "REAL_VID={:.1}fps ({} {}x{}) | dec={:.1}ms drops={} seeks={}",
+                                    "REAL_VID={:.1}fps ({} {}x{}) | dec={:.1}ms drp={} sk={}",
                                     st.video_fps, mode, st.width, st.height, st.last_decode_ms, st.dropped_frames, st.seeks
                                 ),
                             );
@@ -750,7 +763,13 @@ impl VideoPlayer {
         }
     }
 
-    pub fn load_fd(&self, raw_fd: i32, name: String) -> Result<u64, String> {
+    pub fn load_fd(
+        &self,
+        raw_fd: i32,
+        name: String,
+        auto_proxy: bool,
+        cache_dir: Option<&str>,
+    ) -> Result<u64, String> {
         let mut st: libc::stat = unsafe { core::mem::zeroed() };
         if unsafe { libc::fstat(raw_fd, &mut st) } != 0 {
             return Err("fstat failed".to_string());
@@ -759,23 +778,133 @@ impl VideoPlayer {
         if dup_fd < 0 {
             return Err("dup(fd) failed".to_string());
         }
+
+        // Atomically invalidate any previous proxy builder
+        let my_proxy_gen = self.shared.proxy_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.proxy_pct.store(255, Ordering::Relaxed);
+
         let video_gen = self.shared.gen_counter.fetch_add(1, Ordering::AcqRel);
         let load = PendingLoad {
             dup_fd,
             file_size: st.st_size as i64,
-            name,
+            name: name.clone(),
             video_gen,
+            is_proxy: false,
         };
         if let Ok(mut g) = self.shared.pending_load.lock() {
             if let Some(old) = g.replace(load) {
                 unsafe { libc::close(old.dup_fd) };
             }
         }
+
+        if auto_proxy {
+            if let Some(dir) = cache_dir {
+                let pxy_dup = unsafe { libc::dup(raw_fd) };
+                if pxy_dup >= 0 {
+                    self.spawn_proxy_builder(
+                        pxy_dup,
+                        st.st_size as i64,
+                        name,
+                        dir.to_string(),
+                        video_gen,
+                        my_proxy_gen,
+                    );
+                }
+            }
+        }
         Ok(video_gen)
+    }
+
+    fn spawn_proxy_builder(
+        &self,
+        pxy_dup_fd: i32,
+        file_size: i64,
+        name: String,
+        cache_dir: String,
+        orig_gen: u64,
+        my_proxy_gen: u64,
+    ) {
+        let sh = Arc::clone(&self.shared);
+        let pgen = Arc::clone(&sh.proxy_gen);
+        let pct = Arc::clone(&sh.proxy_pct);
+        pct.store(0, Ordering::Relaxed);
+
+        let out_path = PathBuf::from(&cache_dir)
+            .join("magma_tmp")
+            .join(format!("proxy_{orig_gen}.mp4"));
+
+        if let Ok(mut lp) = sh.last_proxy_path.lock() {
+            if let Some(old_p) = lp.take() {
+                let _ = std::fs::remove_file(old_p);
+            }
+            *lp = Some(out_path.clone());
+        }
+
+        std::thread::spawn(move || {
+            let res = proxy::build_720p_hw_proxy(
+                pxy_dup_fd,
+                file_size,
+                out_path.clone(),
+                Arc::clone(&pgen),
+                my_proxy_gen,
+                pct,
+            );
+            unsafe { libc::close(pxy_dup_fd) };
+
+            if pgen.load(Ordering::Relaxed) != my_proxy_gen {
+                let _ = std::fs::remove_file(&out_path);
+                return;
+            }
+
+            match res {
+                Ok(path) => {
+                    if let Ok(cpath) = CString::new(path.to_string_lossy().as_bytes()) {
+                        let pfd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY) };
+                        if pfd >= 0 {
+                            let mut pst: libc::stat = unsafe { core::mem::zeroed() };
+                            if unsafe { libc::fstat(pfd, &mut pst) } == 0 && pst.st_size > 1024 {
+                                let new_gen = sh.gen_counter.fetch_add(1, Ordering::AcqRel);
+                                let load = PendingLoad {
+                                    dup_fd: pfd,
+                                    file_size: pst.st_size as i64,
+                                    name: format!("PROXY:{name}"),
+                                    video_gen: new_gen,
+                                    is_proxy: true,
+                                };
+                                if let Ok(mut g) = sh.pending_load.lock() {
+                                    if let Some(old) = g.replace(load) {
+                                        unsafe { libc::close(old.dup_fd) };
+                                    }
+                                }
+                                sh.dirty_wake.store(true, Ordering::Release);
+                                klog::log(
+                                    KLevel::Info,
+                                    "PROXY",
+                                    &format!("Hot-swapped '{}' -> 720p HW-VPU Proxy!", name),
+                                );
+                            } else {
+                                unsafe { libc::close(pfd) };
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    klog::log(KLevel::Warn, "PROXY", &format!("Proxy skipped: {e}"));
+                }
+            }
+        });
     }
 
     pub fn unload(&self) {
         self.shared.pending_unload.store(true, Ordering::Release);
+    }
+
+    pub fn purge_tmp_proxies(&self) {
+        if let Ok(mut lp) = self.shared.last_proxy_path.lock() {
+            if let Some(p) = lp.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
 
     #[inline]
@@ -793,10 +922,13 @@ impl VideoPlayer {
     }
 
     pub fn stats(&self) -> VpuStats {
-        self.shared
+        let mut s = self
+            .shared
             .stats
             .lock()
             .map(|g| g.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        s.proxy_pct = self.shared.proxy_pct.load(Ordering::Relaxed);
+        s
     }
 }
