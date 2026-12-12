@@ -170,11 +170,15 @@ jobs:
             Java_com_amaane_magma_MainActivity_nativeStopVulkan \
             Java_com_amaane_magma_MainActivity_nativeOnTouch \
             Java_com_amaane_magma_MainActivity_nativeSetEngineMode \
+            Java_com_amaane_magma_MainActivity_nativeEditorAction \
+            Java_com_amaane_magma_MainActivity_nativeImportVideoFd \
+            Java_com_amaane_magma_MainActivity_nativeGetStatusBar \
             Java_com_amaane_magma_MainActivity_nativeGetFpsHud \
             Java_com_amaane_magma_MainActivity_nativeGetKernelConsole \
             Java_com_amaane_magma_MainActivity_nativeGetKernelSeq \
             Java_com_amaane_magma_MainActivity_nativeRunStressTest \
-            Java_com_amaane_magma_MainActivity_nativeClearConsole; do
+            Java_com_amaane_magma_MainActivity_nativeClearConsole \
+            Java_com_amaane_magma_MainActivity_nativeDumpDiagnostics; do
             if ! readelf -W --dyn-syms "$SO" | grep -Eq "[[:space:]]${sym}($|@)"; then
               echo "FATAL: Missing exported JNI symbol $sym"
               readelf -W --dyn-syms "$SO" | grep Java_ || true
@@ -227,7 +231,7 @@ jobs:
             exit 1
           fi
           "$APKSIGNER" verify --print-certs "$APK"
-          OUT="android/app/build/outputs/apk/release/Tensomic-Magma-M2-b${GITHUB_RUN_NUMBER}.apk"
+          OUT="android/app/build/outputs/apk/release/Tensomic-Magma-M2.5-b${GITHUB_RUN_NUMBER}.apk"
           cp "$APK" "$OUT"
           echo "=== FINAL APK SIZE BREAKDOWN ==="
           ls -lh "$OUT"
@@ -240,6 +244,6 @@ jobs:
       - name: Publish Signed Release APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: m2-b${{ github.run_number }}
-          name: Tensomic Magma M2 #${{ github.run_number }}
-          files: android/app/build/outputs/apk/release/Tensomic-Magma-M2-b${{ github.run_number }}.apk
+          tag_name: m2.5-b${{ github.run_number }}
+          name: Tensomic Magma M2.5 #${{ github.run_number }}
+          files: android/app/build/outputs/apk/release/Tensomic-Magma-M2.5-b${{ github.run_number }}.apk

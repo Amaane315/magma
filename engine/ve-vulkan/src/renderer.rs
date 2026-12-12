@@ -1,5 +1,5 @@
 use crate::choreographer::ChoreographerPacer;
-use crate::ui::{EngineMode, MAX_UI_QUADS, TimelineState, UiPushConstants, UiQuad};
+use crate::ui::{MAX_UI_QUADS, TimelineState, UiPushConstants, UiQuad};
 use ash::vk;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,11 +37,24 @@ fn find_memory_type(
     None
 }
 
+fn transform_mode_and_name(t: vk::SurfaceTransformFlagsKHR) -> (u32, &'static str) {
+    if t.contains(vk::SurfaceTransformFlagsKHR::ROTATE_90) {
+        (1, "ROTATE_90")
+    } else if t.contains(vk::SurfaceTransformFlagsKHR::ROTATE_180) {
+        (2, "ROTATE_180")
+    } else if t.contains(vk::SurfaceTransformFlagsKHR::ROTATE_270) {
+        (3, "ROTATE_270")
+    } else {
+        (0, "IDENTITY")
+    }
+}
+
 pub fn run_m2_loop(
     native_window: *mut c_void,
-    width: u32,
-    height: u32,
+    logical_width: u32,
+    logical_height: u32,
     big_core_id: usize,
+    little_core_id: usize,
     stop: Arc<AtomicBool>,
     fps: Arc<FpsMonitor>,
     timeline: Arc<TimelineState>,
@@ -54,11 +67,11 @@ pub fn run_m2_loop(
             Some(s)
         }
         Err(reason) => {
-            klog::log(KLevel::Info, "ADPF", &format!("Unavailable ({reason}) — using Big-Core pin"));
+            klog::log(KLevel::Info, "ADPF", &format!("Unavailable ({reason}) — Big-Core C{big_core_id} pinned"));
             None
         }
     };
-    fps.set_render_context(big_core_id, adpf.is_some());
+    fps.set_render_context(big_core_id, little_core_id, adpf.is_some());
 
     let mut pacer = match ChoreographerPacer::init_on_current_thread() {
         Ok(p) => {
@@ -70,12 +83,6 @@ pub fn run_m2_loop(
             None
         }
     };
-
-    klog::log(
-        KLevel::Info,
-        "VULKAN",
-        &format!("M2 SDF UI loop C{big_core_id} (pin={pinned}) surface={width}x{height}"),
-    );
 
     let entry = unsafe { ash::Entry::load().map_err(|e| format!("Entry::load: {e}"))? };
     let app_info = vk::ApplicationInfo::default()
@@ -167,13 +174,17 @@ pub fn run_m2_loop(
         .find(|f| f.format == vk::Format::R8G8B8A8_UNORM)
         .unwrap_or(formats[0]);
 
-    let extent = if caps.current_extent.width != u32::MAX {
-        caps.current_extent
+    // True Zero-Overhead Android Pre-Rotation:
+    // Swap physical swapchain dimensions on ROTATE_90 / ROTATE_270 while UI stays logical landscape
+    let (pre_rot_mode, pre_rot_name) = transform_mode_and_name(caps.current_transform);
+    let (raw_swap_w, raw_swap_h) = if pre_rot_mode == 1 || pre_rot_mode == 3 {
+        (logical_height, logical_width)
     } else {
-        vk::Extent2D {
-            width: width.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
-            height: height.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
-        }
+        (logical_width, logical_height)
+    };
+    let extent = vk::Extent2D {
+        width: raw_swap_w.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+        height: raw_swap_h.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
     };
 
     let mut image_count = caps.min_image_count.max(3);
@@ -217,7 +228,15 @@ pub fn run_m2_loop(
     klog::log(
         KLevel::Info,
         "SWAPCHN",
-        &format!("Created {}x{} x{} FIFO fmt={}", extent.width, extent.height, images.len(), format.format.as_raw()),
+        &format!(
+            "Logical={}x{} -> Phys={}x{} x{} PreRot={} (pin={pinned}) HWC-Direct",
+            logical_width,
+            logical_height,
+            extent.width,
+            extent.height,
+            images.len(),
+            pre_rot_name
+        ),
     );
 
     let attachment = [vk::AttachmentDescription::default()
@@ -245,7 +264,6 @@ pub fn run_m2_loop(
             .map_err(|e| format!("create_render_pass err={}", e.as_raw()))?
     };
 
-    // === 1-Draw-Call Instanced SDF UI Graphics Pipeline ===
     let vert_words = bytes_to_spv_words(SDF_VERT_SPV);
     let frag_words = bytes_to_spv_words(SDF_FRAG_SPV);
     let vert_mod = unsafe {
@@ -376,7 +394,6 @@ pub fn run_m2_loop(
         device.destroy_shader_module(frag_mod, None);
     }
 
-    // Persistently mapped double-buffered instance buffer (64KB total, 0 runtime allocations)
     let slot_bytes = (MAX_UI_QUADS * core::mem::size_of::<UiQuad>()) as vk::DeviceSize;
     let total_vbuf_bytes = slot_bytes * (MAX_FRAMES_IN_FLIGHT as vk::DeviceSize);
     let vbuf = unsafe {
@@ -420,7 +437,7 @@ pub fn run_m2_loop(
     klog::log(
         KLevel::Info,
         "SDF-UI",
-        &format!("1-Draw-Call Pipeline ready | InstBuf={}KB (max {} quads/frame)", total_vbuf_bytes / 1024, MAX_UI_QUADS),
+        &format!("Magma Studio 1-Draw-Call Pipeline ready | InstBuf={}KB | PC={}B", total_vbuf_bytes / 1024, core::mem::size_of::<UiPushConstants>()),
     );
 
     let mut views = Vec::with_capacity(images.len());
@@ -517,14 +534,13 @@ pub fn run_m2_loop(
     let mut last_gpu_hw_ns: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
-        // Engine 1 (IDLE SHELL): 0-FPS event-driven sleep until touch/dirty
-        if timeline.get_mode() == EngineMode::IdleShell && !timeline.dirty.swap(false, Ordering::AcqRel) {
+        let active = timeline.is_actively_rendering();
+        if !active && !timeline.dirty.swap(false, Ordering::AcqRel) {
             std::thread::sleep(std::time::Duration::from_millis(16));
             prev_frame_ticks = read_ticks();
             continue;
         }
 
-        // Hardware VSync gate: eliminates FIFO BufferQueue saturation & sawtooth spikes
         if let Some(ref mut cp) = pacer {
             if cp.wait_next_vsync(&stop).is_none() {
                 break;
@@ -584,18 +600,13 @@ pub fn run_m2_loop(
         let render_done = render_done_sems[idx as usize];
 
         let t_rec0 = read_ticks();
-        // Zero-alloc direct write into mapped slot
         let quad_slice = unsafe {
             core::slice::from_raw_parts_mut(mapped_ptr.add(slot * MAX_UI_QUADS), MAX_UI_QUADS)
         };
-        let quad_count = timeline.build_quads(extent.width as f32, extent.height as f32, quad_slice);
+        let quad_count = timeline.build_quads(logical_width as f32, logical_height as f32, quad_slice);
 
         let time_sec = ticks_to_ns(t_rec0.saturating_sub(start_ticks)) as f32 / 1e9;
-        let pc = UiPushConstants {
-            viewport: [extent.width as f32, extent.height as f32],
-            time_sec,
-            playhead: timeline.playhead(),
-        };
+        let pc = timeline.push_constants(logical_width as f32, logical_height as f32, time_sec, pre_rot_mode);
         let pc_bytes = unsafe {
             core::slice::from_raw_parts(
                 (&pc as *const UiPushConstants) as *const u8,
@@ -605,7 +616,7 @@ pub fn run_m2_loop(
 
         let clear = [vk::ClearValue {
             color: vk::ClearColorValue {
-                float32: [0.045, 0.042, 0.048, 1.0],
+                float32: [0.035, 0.035, 0.042, 1.0],
             },
         }];
 
@@ -631,7 +642,6 @@ pub fn run_m2_loop(
                 .clear_values(&clear);
             device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
 
-            // SINGLE 1-DRAW-CALL FOR ENTIRE MAGMA SDF UI + TIMELINE + CANVAS
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, sdf_pipeline);
             device.cmd_push_constants(
                 cmd,
@@ -652,8 +662,10 @@ pub fn run_m2_loop(
             }
             let _ = device.end_command_buffer(cmd);
 
+            // Wait at TOP_OF_PIPE so GPU-HW timestamp measures PURE silicon shader execution,
+            // NOT SurfaceFlinger swapchain semaphore wait time!
             let wait_sems = [img_avail];
-            let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+            let wait_stages = [vk::PipelineStageFlags::TOP_OF_PIPE];
             let sig_sems = [render_done];
             let sub_cmds = [cmd];
             let submit = [vk::SubmitInfo::default()
@@ -694,7 +706,7 @@ pub fn run_m2_loop(
         let total_ns = ticks_to_ns(frame_start_ticks.saturating_sub(prev_frame_ticks));
         prev_frame_ticks = frame_start_ticks;
 
-        if frame_idx > 0 && timeline.get_mode() == EngineMode::LiveTimeline {
+        if frame_idx > 0 && active {
             fps.push_frame(FrameSample {
                 total_ns,
                 cpu_rec_ns: ticks_to_ns(t_rec1.saturating_sub(t_rec0)),
@@ -708,7 +720,7 @@ pub fn run_m2_loop(
         slot = (slot + 1) % MAX_FRAMES_IN_FLIGHT;
     }
 
-    klog::log(KLevel::Info, "VULKAN", &format!("M2 loop stopped cleanly after {frame_idx} frames"));
+    klog::log(KLevel::Info, "VULKAN", &format!("Studio loop stopped cleanly after {frame_idx} frames"));
 
     unsafe {
         let _ = device.device_wait_idle();

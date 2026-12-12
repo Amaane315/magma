@@ -2,11 +2,13 @@ use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JClass, JObject, JString};
 use jni::EnvUnowned;
 use std::ffi::c_void;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use ve_diag::{FpsMonitor, KLevel, klog};
-use ve_hal::cpu::CpuTopology;
+use ve_hal::cpu::{CoreTier, CpuTopology};
 use ve_sched::PersistentWorkerPool;
 use ve_vulkan::ui::{EngineMode, TimelineState};
 
@@ -64,7 +66,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
             let cache_path = cache_dir.try_to_string(env)?;
             let prev_crash = ve_diag::crash::install_blackbox(&cache_path);
 
-            klog::log(KLevel::Info, "BOOT", "Tensomic Magma M2 Engine Booting...");
+            klog::log(KLevel::Info, "BOOT", "Tensomic Magma M2.5 Studio Booting...");
             let api = ve_hal::android_api::probe_android_api();
             klog::log(
                 KLevel::Info,
@@ -133,9 +135,9 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
             }
 
             let status = if prev_crash.is_some() {
-                "RECOVERED PREVIOUS CRASH"
+                "CRASH RECOVERED"
             } else {
-                "MAGMA M2 READY"
+                "MAGMA STUDIO READY"
             };
             JString::from_str(env, status)
         })
@@ -170,7 +172,19 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeStartVulkan<'loc
     let w = unsafe { ANativeWindow_getWidth(win) }.max(1) as u32;
     let h = unsafe { ANativeWindow_getHeight(win) }.max(1) as u32;
     let win_addr = win as usize;
-    let core_id = TOPO.get().map(|t| t.fastest_core_id).unwrap_or(0);
+    let (big_core, little_core) = TOPO
+        .get()
+        .map(|t| {
+            let lit = t
+                .cores
+                .iter()
+                .find(|c| c.tier == CoreTier::Little)
+                .map(|c| c.id)
+                .unwrap_or(0);
+            (t.fastest_core_id, lit)
+        })
+        .unwrap_or((0, 0));
+
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
     let fps = Arc::clone(fps_mon());
@@ -178,8 +192,17 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeStartVulkan<'loc
 
     let handle = std::thread::spawn(move || {
         let ptr = win_addr as *mut c_void;
-        if let Err(e) = ve_vulkan::renderer::run_m2_loop(ptr, w, h, core_id, stop_clone, fps, tl) {
-            klog::log(KLevel::Err, "VULKAN", &format!("M2 loop fatal exit: {e}"));
+        if let Err(e) = ve_vulkan::renderer::run_m2_loop(
+            ptr,
+            w,
+            h,
+            big_core,
+            little_core,
+            stop_clone,
+            fps,
+            tl,
+        ) {
+            klog::log(KLevel::Err, "VULKAN", &format!("Studio loop fatal exit: {e}"));
         }
         unsafe { ANativeWindow_release(ptr) };
     });
@@ -207,8 +230,11 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeOnTouch<'local>(
     action: i32,
     x: f32,
     y: f32,
+    x2: f32,
+    y2: f32,
+    pointer_count: i32,
 ) {
-    timeline().on_touch(action, x, y);
+    timeline().on_touch(action, x, y, x2, y2, pointer_count);
 }
 
 #[unsafe(no_mangle)]
@@ -229,6 +255,84 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeSetEngineMode<'l
         "ENGINE 2: LIVE TIMELINE (VSync 60Hz)"
     };
     klog::log(KLevel::Info, "MODE", label);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeEditorAction<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    action_id: i32,
+    value: f32,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            let res = timeline().editor_action(action_id, value);
+            JString::from_str(env, &res)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeImportVideoFd<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    fd: i32,
+    name: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            let clip_name = name.try_to_string(env)?;
+            let out = match ve_vulkan::mp4_probe::probe_mp4_fd(fd) {
+                Ok(info) => {
+                    let mode_tag = if info.needs_proxy {
+                        "PROXY_720P_GOP15"
+                    } else {
+                        "DIRECT_ZERO_COPY"
+                    };
+                    klog::log(
+                        KLevel::Info,
+                        "MP4",
+                        &format!(
+                            "'{}' {:.1}MB | {}x{} {:.1}fps dur={:.2}s frames={} kf={} gop={} -> {}",
+                            clip_name,
+                            info.file_size_bytes as f64 / (1024.0 * 1024.0),
+                            info.width,
+                            info.height,
+                            info.fps,
+                            info.duration_sec,
+                            info.total_frames,
+                            info.keyframes,
+                            info.avg_gop,
+                            mode_tag
+                        ),
+                    );
+                    timeline().add_imported_clip(&clip_name, info.duration_sec, info.width, info.height)
+                }
+                Err(e) => {
+                    klog::log(KLevel::Warn, "MP4", &format!("Probe '{}' failed: {e}", clip_name));
+                    format!("Import probe error: {e}")
+                }
+            };
+            JString::from_str(env, &out)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeGetStatusBar<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            let s = format!(
+                "{}  |  {}",
+                timeline().format_status_bar(),
+                fps_mon().format_compact_pill()
+            );
+            JString::from_str(env, &s)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
@@ -258,7 +362,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeGetKernelConsole
                 3 => KLevel::Crit,
                 _ => KLevel::Info,
             };
-            let s = klog::format_console(lvl, 96);
+            let s = klog::format_console(lvl, 128);
             JString::from_str(env, &s)
         })
         .resolve::<ThrowRuntimeExAndDefault>()
@@ -314,4 +418,26 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeClearConsole<'lo
 ) {
     klog::clear();
     klog::log(KLevel::Info, "KLOG", "Kernel console ring cleared by user");
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeDumpDiagnostics<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    cache_dir: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            let dir = cache_dir.try_to_string(env)?;
+            let dump = format!(
+                "{}\n--- MAGMA KERNEL v2 CONSOLE ---\n{}",
+                fps_mon().format_hud(),
+                klog::format_console(KLevel::Info, 128)
+            );
+            let out_path = PathBuf::from(&dir).join("magma_diag.log");
+            let _ = fs::write(&out_path, &dump);
+            klog::log(KLevel::Info, "DUMP", &format!("Saved diag -> {}", out_path.display()));
+            JString::from_str(env, &dump)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
 }

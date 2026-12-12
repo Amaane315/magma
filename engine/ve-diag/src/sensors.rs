@@ -1,0 +1,140 @@
+use crate::klog::{self, KLevel};
+use std::fs;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Clone, Copy, Default)]
+pub struct HardwareSensors {
+    pub little_mhz: u32,
+    pub big_mhz: u32,
+    pub temp_c: f32,
+    pub gpu_busy_pct: i32,
+    pub rss_mb: f32,
+    pub threads: u32,
+    pub maj_faults: u64,
+    pub min_faults: u64,
+}
+
+static TEMP_PATH: OnceLock<Option<String>> = OnceLock::new();
+static LAST_MAJFLT: AtomicU64 = AtomicU64::new(0);
+
+fn discover_temp_path() -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for i in 0..48 {
+        let tpath = format!("/sys/class/thermal/thermal_zone{i}/temp");
+        let Ok(raw) = fs::read_to_string(&tpath) else {
+            continue;
+        };
+        let Ok(v) = raw.trim().parse::<i64>() else {
+            continue;
+        };
+        let c = if v > 1000 { v as f32 / 1000.0 } else { v as f32 };
+        if !(15.0..=95.0).contains(&c) {
+            continue;
+        }
+        let kind = fs::read_to_string(format!("/sys/class/thermal/thermal_zone{i}/type"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if kind.contains("cpu") || kind.contains("soc") || kind.contains("tsens") || kind.contains("gpu") {
+            return Some(tpath);
+        }
+        if fallback.is_none() {
+            fallback = Some(tpath);
+        }
+    }
+    if fallback.is_some() {
+        return fallback;
+    }
+    let batt = "/sys/class/power_supply/battery/temp";
+    if fs::read_to_string(batt).is_ok() {
+        return Some(batt.to_string());
+    }
+    None
+}
+
+fn read_cur_mhz(core_id: usize) -> u32 {
+    let p = format!("/sys/devices/system/cpu/cpu{core_id}/cpufreq/scaling_cur_freq");
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|khz| khz / 1000)
+        .unwrap_or(0)
+}
+
+fn read_temp_c() -> f32 {
+    let Some(path) = TEMP_PATH.get_or_init(discover_temp_path) else {
+        return 0.0;
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return 0.0;
+    };
+    let Ok(v) = raw.trim().parse::<i64>() else {
+        return 0.0;
+    };
+    if path.contains("battery") {
+        v as f32 / 10.0
+    } else if v > 1000 {
+        v as f32 / 1000.0
+    } else {
+        v as f32
+    }
+}
+
+fn read_gpu_busy() -> i32 {
+    if let Ok(s) = fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage") {
+        let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+        if let Ok(v) = digits.parse::<i32>() {
+            return v.clamp(0, 100);
+        }
+    }
+    -1
+}
+
+fn read_proc_stat() -> (u32, u64, u64) {
+    let Ok(s) = fs::read_to_string("/proc/self/stat") else {
+        return (0, 0, 0);
+    };
+    let Some(rp) = s.rfind(')') else {
+        return (0, 0, 0);
+    };
+    let fields: Vec<&str> = s[rp + 1..].split_whitespace().collect();
+    if fields.len() <= 17 {
+        return (0, 0, 0);
+    }
+    let minflt = fields[7].parse::<u64>().unwrap_or(0);
+    let majflt = fields[9].parse::<u64>().unwrap_or(0);
+    let threads = fields[17].parse::<u32>().unwrap_or(0);
+    (threads, majflt, minflt)
+}
+
+fn read_rss_mb() -> f32 {
+    let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    if let Ok(s) = fs::read_to_string("/proc/self/statm") {
+        if let Some(rss_pages) = s.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()) {
+            return (rss_pages * page_sz) as f32 / (1024.0 * 1024.0);
+        }
+    }
+    0.0
+}
+
+pub fn sample_sensors(little_core: usize, big_core: usize) -> HardwareSensors {
+    let (threads, maj_faults, min_faults) = read_proc_stat();
+    let prev_maj = LAST_MAJFLT.swap(maj_faults, Ordering::Relaxed);
+    if prev_maj > 0 && maj_faults > prev_maj {
+        klog::log(
+            KLevel::Warn,
+            "PAGEFLT",
+            &format!("Major page faults increased: {} -> {}", prev_maj, maj_faults),
+        );
+    }
+    HardwareSensors {
+        little_mhz: read_cur_mhz(little_core),
+        big_mhz: read_cur_mhz(big_core),
+        temp_c: read_temp_c(),
+        gpu_busy_pct: read_gpu_busy(),
+        rss_mb: read_rss_mb(),
+        threads,
+        maj_faults,
+        min_faults,
+    }
+}

@@ -1,5 +1,5 @@
 use crate::klog::{self, KLevel};
-use std::fs;
+use crate::sensors;
 use std::sync::{Mutex, OnceLock};
 use ve_hal::adpf::ThermalMonitor;
 
@@ -15,16 +15,6 @@ fn thermal_label() -> &'static str {
         .unwrap_or("N/A")
 }
 
-fn read_process_rss_mb() -> f64 {
-    let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-    if let Ok(s) = fs::read_to_string("/proc/self/statm") {
-        if let Some(rss_pages) = s.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()) {
-            return (rss_pages * page_sz) as f64 / (1024.0 * 1024.0);
-        }
-    }
-    0.0
-}
-
 #[derive(Clone, Copy, Default)]
 pub struct FrameSample {
     pub total_ns: u64,
@@ -38,6 +28,7 @@ pub struct FrameSample {
 pub struct FpsSnapshot {
     pub total_frames: u64,
     pub pinned_core: usize,
+    pub little_core: usize,
     pub adpf_active: bool,
     pub target_hz: f64,
     pub fps_avg: f64,
@@ -62,6 +53,7 @@ struct FpsState {
     filled: usize,
     total_frames: u64,
     pinned_core: usize,
+    little_core: usize,
     adpf_active: bool,
     target_ns: u64,
     spikes: u64,
@@ -89,6 +81,7 @@ impl FpsMonitor {
                 filled: 0,
                 total_frames: 0,
                 pinned_core: 0,
+                little_core: 0,
                 adpf_active: false,
                 target_ns: 16_666_667,
                 spikes: 0,
@@ -99,9 +92,10 @@ impl FpsMonitor {
         }
     }
 
-    pub fn set_render_context(&self, core_id: usize, adpf_active: bool) {
+    pub fn set_render_context(&self, core_id: usize, little_core: usize, adpf_active: bool) {
         if let Ok(mut g) = self.inner.lock() {
             g.pinned_core = core_id;
+            g.little_core = little_core;
             g.adpf_active = adpf_active;
         }
     }
@@ -161,12 +155,12 @@ impl FpsMonitor {
                         spike_msg = Some((
                             KLevel::Err,
                             format!(
-                                "DROP f={} tot={:.2}ms | cpu={:.0}us acq={:.2}ms gpu={:.0}us pres={:.0}us",
+                                "DROP f={} tot={:.2}ms | cpu={:.0}us gpu={:.0}us acq={:.2}ms pres={:.0}us",
                                 g.total_frames,
                                 s.total_ns as f64 / 1e6,
                                 s.cpu_rec_ns as f64 / 1e3,
-                                s.acq_wait_ns as f64 / 1e6,
                                 s.gpu_hw_ns as f64 / 1e3,
+                                s.acq_wait_ns as f64 / 1e6,
                                 s.pres_ns as f64 / 1e3,
                             ),
                         ));
@@ -178,12 +172,12 @@ impl FpsMonitor {
                         spike_msg = Some((
                             KLevel::Warn,
                             format!(
-                                "SPIKE f={} tot={:.2}ms | cpu={:.0}us acq={:.2}ms gpu={:.0}us pres={:.0}us",
+                                "SPIKE f={} tot={:.2}ms | cpu={:.0}us gpu={:.0}us acq={:.2}ms pres={:.0}us",
                                 g.total_frames,
                                 s.total_ns as f64 / 1e6,
                                 s.cpu_rec_ns as f64 / 1e3,
-                                s.acq_wait_ns as f64 / 1e6,
                                 s.gpu_hw_ns as f64 / 1e3,
+                                s.acq_wait_ns as f64 / 1e6,
                                 s.pres_ns as f64 / 1e3,
                             ),
                         ));
@@ -202,6 +196,7 @@ impl FpsMonitor {
         if let Ok(g) = self.inner.lock() {
             out.total_frames = g.total_frames;
             out.pinned_core = g.pinned_core;
+            out.little_core = g.little_core;
             out.adpf_active = g.adpf_active;
             out.target_hz = 1_000_000_000.0 / g.target_ns.max(1) as f64;
             out.spikes = g.spikes;
@@ -256,7 +251,6 @@ impl FpsMonitor {
                 if k < n {
                     let pos = (g.cursor + WINDOW - 1 - (31 - k).min(n - 1)) % WINDOW;
                     let ratio = g.samples[pos].total_ns as f64 / base;
-                    // 0..3 = under/at target, 4..5 = mild jitter, 6..7 = spike/drop
                     let lvl = if ratio <= 0.85 {
                         0
                     } else if ratio <= 1.03 {
@@ -279,31 +273,66 @@ impl FpsMonitor {
         out
     }
 
+    pub fn format_compact_pill(&self) -> String {
+        let s = self.snapshot();
+        let hw = sensors::sample_sensors(s.little_core, s.pinned_core);
+        let temp_s = if hw.temp_c > 0.1 {
+            format!("{:.1}C", hw.temp_c)
+        } else {
+            thermal_label().to_string()
+        };
+        format!(
+            "{:.1}FPS | GPU {:.2}ms | {:.0}MB | {}",
+            s.fps_avg,
+            s.gpu_hw_us / 1000.0,
+            hw.rss_mb,
+            temp_s
+        )
+    }
+
     pub fn format_hud(&self) -> String {
         let s = self.snapshot();
-        // Pure ASCII levels guaranteed visible on every Android 9-17+ monospace font
+        let hw = sensors::sample_sensors(s.little_core, s.pinned_core);
         const BARS: [char; 8] = ['_', '.', '-', '=', '+', '*', '#', '!'];
         let mut graph = String::with_capacity(32);
         for b in s.last_bar {
             graph.push(BARS[(b as usize).min(7)]);
         }
         let (total_logs, warns, errs) = klog::counts();
-        let rss_mb = read_process_rss_mb();
-        let therm = thermal_label();
-        let adpf_tag = if s.adpf_active { "ON" } else { "OFF" };
+        let temp_s = if hw.temp_c > 0.1 {
+            format!("{:.1}C({})", hw.temp_c, thermal_label())
+        } else {
+            thermal_label().to_string()
+        };
+        let gpu_pct_s = if hw.gpu_busy_pct >= 0 {
+            format!("{}%", hw.gpu_busy_pct)
+        } else {
+            "N/A".to_string()
+        };
+        let clk_s = if hw.big_mhz > 0 || hw.little_mhz > 0 {
+            format!("Big:{}MHz Lit:{}MHz", hw.big_mhz, hw.little_mhz)
+        } else {
+            "Clks:sysfs-locked".to_string()
+        };
+
         format!(
-            "FPS:{:>5.1} (1%Low:{:>5.1}) | {:.0}Hz C{} ADPF:{} | RSS:{:.1}MB THRM:{}\n\
+            "FPS:{:>5.1} (1%Low:{:>5.1}) | {:.0}Hz C{} | RSS:{:.1}MB | THR:{} | {}\n\
+             SILICON: {} | GPU-Load:{} | MajFlt:{} MinFlt:{}\n\
              FRAME: Avg {:>5.2}ms | P99 {:>5.2}ms | Max {:>5.2}ms | Jit ±{:.2}ms | F#{}\n\
-             STAGE: CPU {:>4.0}us | GPU-HW {:>4.0}us | ACQ {:>5.2}ms | PRES {:>4.0}us\n\
+             STAGE: CPU {:>4.0}us | GPU-HW {:>4.0}us | ACQ {:>4.2}ms | PRES {:>4.0}us\n\
              ALERT: Spikes:{} Drops:{} Flicker:{} | KLOG:{} (W:{} E:{})\n\
-             GRAPH: [{}] (-=OK +=Jit #=Spike !=Drop)",
+             GRAPH: [{}]",
             s.fps_avg,
             s.fps_1pct_low,
             s.target_hz,
             s.pinned_core,
-            adpf_tag,
-            rss_mb,
-            therm,
+            hw.rss_mb,
+            hw.threads,
+            temp_s,
+            clk_s,
+            gpu_pct_s,
+            hw.maj_faults,
+            hw.min_faults,
             s.avg_ms,
             s.p99_ms,
             s.max_ms,
