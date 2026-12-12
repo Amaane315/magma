@@ -57,9 +57,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private TextView statusBarView;
     private TextView hudView;
     private TextView consoleView;
-    private TextView rulerView;
+    private TextView leftCardView;
+    private TextView rightCardView;
     private TextView mediaInfoView;
     private TextView deliverInfoView;
+    private final TextView[] rulerTicks = new TextView[7];
     private ScrollView consoleScroll;
     private LinearLayout klogPanel;
     private LinearLayout editStrip;
@@ -76,18 +78,49 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private int lastSurfW = -1;
     private int lastSurfH = -1;
 
+    private String lastStatusText = "";
+    private String lastRulerText = "";
+    private String lastSideText = "";
+    private String lastMediaText = "";
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable ticker = new Runnable() {
         @Override
         public void run() {
-            statusBarView.setText("MAGMA " + nativeGetStatusBar());
-            if (activePage == 1) {
-                rulerView.setText(nativeEditorAction(26, 0f));
-            } else if (activePage == 0) {
-                mediaInfoView.setText(nativeEditorAction(27, 0f));
-            } else if (activePage == 5) {
-                deliverInfoView.setText(nativeEditorAction(27, 0f));
+            String st = "MAGMA " + nativeGetStatusBar();
+            if (!st.equals(lastStatusText)) {
+                lastStatusText = st;
+                statusBarView.setText(st);
             }
+
+            String sideInfo = nativeEditorAction(29, 0f);
+            if (!sideInfo.equals(lastSideText)) {
+                lastSideText = sideInfo;
+                int sep = sideInfo.indexOf("|||");
+                if (sep > 0) {
+                    leftCardView.setText(sideInfo.substring(0, sep));
+                    rightCardView.setText(sideInfo.substring(sep + 3));
+                }
+            }
+
+            if (activePage == 1) {
+                String r = nativeEditorAction(26, 0f);
+                if (!r.equals(lastRulerText)) {
+                    lastRulerText = r;
+                    String[] parts = r.split("\\|");
+                    for (int i = 0; i < 7 && i < parts.length; i++) {
+                        rulerTicks[i].setText(parts[i]);
+                    }
+                }
+            } else if (activePage == 0 || activePage == 5) {
+                String m = nativeEditorAction(27, 0f);
+                if (!m.equals(lastMediaText)) {
+                    lastMediaText = m;
+                    if (activePage == 0) mediaInfoView.setText(m);
+                    else deliverInfoView.setText(m);
+                }
+            }
+
             if (hudOpen) {
                 hudView.setText(nativeGetFpsHud());
             }
@@ -106,7 +139,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private Button makeBtn(String label, String bgHex, View.OnClickListener onClick) {
         Button b = new Button(this);
         b.setText(label);
-        b.setTextSize(8.5f);
+        b.setTextSize(8.4f);
         b.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         b.setTextColor(Color.parseColor("#FFEFE5"));
         b.setBackgroundColor(Color.parseColor(bgHex));
@@ -125,17 +158,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return b;
     }
 
-    private LinearLayout makeSlider(String label, int max, int defVal, int actionId, float minOut, float maxOut) {
+    private LinearLayout makeSlider(String label, int max, int defVal, int actionId, float minOut, float maxOut, String unit) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(6, 2, 6, 2);
         box.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView tv = new TextView(this);
-        tv.setText(label);
+        final float initVal = minOut + ((float) defVal / (float) max) * (maxOut - minOut);
+        final TextView tv = new TextView(this);
+        tv.setText(String.format("%s: %.2f%s", label, initVal, unit));
         tv.setTextColor(Color.parseColor("#FFD6BE"));
         tv.setTypeface(Typeface.MONOSPACE);
-        tv.setTextSize(8.2f);
+        tv.setTextSize(8.1f);
 
         SeekBar sb = new SeekBar(this);
         sb.setMax(max);
@@ -143,9 +177,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                float val = minOut + ((float) progress / (float) max) * (maxOut - minOut);
+                tv.setText(String.format("%s: %.2f%s", label, val, unit));
                 if (fromUser) {
-                    float t = (float) progress / (float) max;
-                    nativeEditorAction(actionId, minOut + t * (maxOut - minOut));
+                    nativeEditorAction(actionId, val);
                 }
             }
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
@@ -165,6 +200,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void switchPage(int pageIdx) {
         activePage = pageIdx;
+        lastMediaText = "";
         nativeEditorAction(5, (float) pageIdx);
         editStrip.setVisibility(pageIdx == 1 ? View.VISIBLE : View.GONE);
         pageDrawerContainer.setVisibility(pageIdx == 1 ? View.GONE : View.VISIBLE);
@@ -200,11 +236,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         DisplayMetrics dm = getResources().getDisplayMetrics();
         int screenH = Math.min(dm.widthPixels, dm.heightPixels);
         int screenW = Math.max(dm.widthPixels, dm.heightPixels);
-        int topSafe = Math.max(46, Math.round(screenH * 0.065f));
+        int topSafe = Math.max(46, Math.round(screenH * 0.068f));
         int bottomNavH = Math.max(52, Math.round(screenH * 0.082f));
         int editStripBottom = Math.round(screenH * 0.39f);
-        int drawerH = Math.round(screenH * 0.38f);
-        int rulerLeftPad = Math.round(screenW * 0.082f);
+        int drawerH = Math.round(screenH * 0.385f);
+        int sideCardW = Math.round(screenW * 0.21f);
+        int sideCardH = Math.round(screenH * 0.36f);
+        int rulerLeftMargin = Math.round(screenW * 0.082f);
 
         String bootStatus = nativeInitEngine(getCacheDir().getAbsolutePath());
 
@@ -232,7 +270,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         statusBarView = new TextView(this);
         statusBarView.setTextColor(Color.parseColor("#FFE8D6"));
         statusBarView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        statusBarView.setTextSize(8.6f);
+        statusBarView.setTextSize(8.5f);
         statusBarView.setSingleLine(true);
         statusBarView.setEllipsize(TextUtils.TruncateAt.END);
         statusBarView.setText("MAGMA " + bootStatus);
@@ -263,10 +301,31 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         root.addView(topBar, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP));
 
-        // === 2. EDIT Page Toolbar + Synced Real Timecode Ruler ===
+        // === 1B. DaVinci Left & Right Studio Info Cards ===
+        leftCardView = new TextView(this);
+        leftCardView.setTextColor(Color.parseColor("#E8DDD4"));
+        leftCardView.setBackgroundColor(Color.parseColor("#B80E0D12"));
+        leftCardView.setTypeface(Typeface.MONOSPACE);
+        leftCardView.setTextSize(8.2f);
+        leftCardView.setPadding(10, 8, 10, 8);
+        FrameLayout.LayoutParams lcLp = new FrameLayout.LayoutParams(sideCardW, sideCardH, Gravity.TOP | Gravity.START);
+        lcLp.setMargins(10, topSafe + 8, 0, 0);
+        root.addView(leftCardView, lcLp);
+
+        rightCardView = new TextView(this);
+        rightCardView.setTextColor(Color.parseColor("#B8F2D0"));
+        rightCardView.setBackgroundColor(Color.parseColor("#B80E0D12"));
+        rightCardView.setTypeface(Typeface.MONOSPACE);
+        rightCardView.setTextSize(8.2f);
+        rightCardView.setPadding(10, 8, 10, 8);
+        FrameLayout.LayoutParams rcLp = new FrameLayout.LayoutParams(sideCardW, sideCardH, Gravity.TOP | Gravity.END);
+        rcLp.setMargins(0, topSafe + 8, 10, 0);
+        root.addView(rightCardView, rcLp);
+
+        // === 2. EDIT Page Toolbar + Mathematically Aligned 7-Slot Full-Width Timecode Ruler ===
         editStrip = new LinearLayout(this);
         editStrip.setOrientation(LinearLayout.VERTICAL);
-        editStrip.setBackgroundColor(Color.parseColor("#D8100F14"));
+        editStrip.setBackgroundColor(Color.parseColor("#DC100F14"));
         editStrip.setPadding(10, 4, 10, 3);
 
         LinearLayout editBtns = new LinearLayout(this);
@@ -286,13 +345,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         editBtns.addView(makeBtn("Z+", "#CC24242A", v -> nativeEditorAction(13, 1.33f)));
         editStrip.addView(editBtns);
 
-        rulerView = new TextView(this);
-        rulerView.setTextColor(Color.parseColor("#C8B8AC"));
-        rulerView.setTypeface(Typeface.MONOSPACE);
-        rulerView.setTextSize(8.2f);
-        rulerView.setPadding(rulerLeftPad, 2, 4, 0);
-        rulerView.setText("00:00.0    00:02.5    00:05.0    00:07.5    00:10.0    00:12.5    00:15.0");
-        editStrip.addView(rulerView);
+        LinearLayout rulerRow = new LinearLayout(this);
+        rulerRow.setOrientation(LinearLayout.HORIZONTAL);
+        rulerRow.setPadding(Math.max(0, rulerLeftMargin - 10), 3, 6, 0);
+        for (int i = 0; i < 7; i++) {
+            TextView tv = new TextView(this);
+            tv.setTextColor(Color.parseColor("#C8B8AC"));
+            tv.setTypeface(Typeface.MONOSPACE);
+            tv.setTextSize(8.0f);
+            tv.setGravity(i == 6 ? Gravity.END : (i == 0 ? Gravity.START : Gravity.CENTER_HORIZONTAL));
+            tv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            tv.setText("00:00");
+            rulerTicks[i] = tv;
+            rulerRow.addView(tv);
+        }
+        editStrip.addView(rulerRow);
 
         FrameLayout.LayoutParams editStripLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
@@ -302,11 +369,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         // === 3. DaVinci Page-Specific Bottom Workspace Drawer ===
         pageDrawerContainer = new LinearLayout(this);
         pageDrawerContainer.setOrientation(LinearLayout.VERTICAL);
-        pageDrawerContainer.setBackgroundColor(Color.parseColor("#EB0F0E13"));
+        pageDrawerContainer.setBackgroundColor(Color.parseColor("#EE0F0E13"));
         pageDrawerContainer.setPadding(14, 10, 14, 10);
         pageDrawerContainer.setVisibility(View.GONE);
 
-        // Page 0: MEDIA POOL
         LinearLayout mediaPanel = new LinearLayout(this);
         mediaPanel.setOrientation(LinearLayout.VERTICAL);
         LinearLayout mediaActs = new LinearLayout(this);
@@ -317,13 +383,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         mediaInfoView = new TextView(this);
         mediaInfoView.setTextColor(Color.parseColor("#E8DDD4"));
         mediaInfoView.setTypeface(Typeface.MONOSPACE);
-        mediaInfoView.setTextSize(9.0f);
+        mediaInfoView.setTextSize(8.8f);
         mediaInfoView.setPadding(4, 8, 4, 4);
         mediaPanel.addView(mediaInfoView);
         pagePanels[0] = mediaPanel;
         pageDrawerContainer.addView(mediaPanel);
 
-        // Page 2: COLOR GRADING + ANALYTICAL LUTS + AMD CAS
         LinearLayout colorPanel = new LinearLayout(this);
         colorPanel.setOrientation(LinearLayout.VERTICAL);
         LinearLayout lutBar = new LinearLayout(this);
@@ -339,21 +404,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         LinearLayout cRow1 = new LinearLayout(this);
         cRow1.setOrientation(LinearLayout.HORIZONTAL);
-        cRow1.addView(makeSlider("EXPOSURE", 100, 50, 6, -1.0f, 1.0f));
-        cRow1.addView(makeSlider("CONTRAST", 100, 33, 7, 0.5f, 2.0f));
-        cRow1.addView(makeSlider("SATURATION", 100, 50, 8, 0.0f, 2.0f));
+        cRow1.addView(makeSlider("EXP", 100, 50, 6, -1.0f, 1.0f, "EV"));
+        cRow1.addView(makeSlider("CON", 100, 33, 7, 0.5f, 2.0f, "x"));
+        cRow1.addView(makeSlider("SAT", 100, 50, 8, 0.0f, 2.0f, "x"));
         colorPanel.addView(cRow1);
 
         LinearLayout cRow2 = new LinearLayout(this);
         cRow2.setOrientation(LinearLayout.HORIZONTAL);
-        cRow2.addView(makeSlider("VIGNETTE", 100, 0, 9, 0.0f, 1.0f));
-        cRow2.addView(makeSlider("AMD CAS SHARP", 100, 30, 16, 0.0f, 1.0f));
-        cRow2.addView(makeSlider("TEMP (COOL/WARM)", 100, 50, 17, -1.0f, 1.0f));
+        cRow2.addView(makeSlider("VIG", 100, 0, 9, 0.0f, 1.0f, ""));
+        cRow2.addView(makeSlider("CAS", 100, 30, 16, 0.0f, 1.0f, ""));
+        cRow2.addView(makeSlider("TEMP", 100, 50, 17, -1.0f, 1.0f, ""));
         colorPanel.addView(cRow2);
         pagePanels[2] = colorPanel;
         pageDrawerContainer.addView(colorPanel);
 
-        // Page 3: 3D / TRANSFORM STUDIO
         LinearLayout fx3dPanel = new LinearLayout(this);
         fx3dPanel.setOrientation(LinearLayout.VERTICAL);
         LinearLayout fxTop = new LinearLayout(this);
@@ -363,55 +427,53 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         LinearLayout gRow1 = new LinearLayout(this);
         gRow1.setOrientation(LinearLayout.HORIZONTAL);
-        gRow1.addView(makeSlider("2D ZOOM", 100, 25, 10, 0.5f, 2.5f));
-        gRow1.addView(makeSlider("ROTATION", 100, 50, 22, -3.14f, 3.14f));
-        gRow1.addView(makeSlider("3D TILT-X", 100, 50, 11, -0.6f, 0.6f));
+        gRow1.addView(makeSlider("ZOOM", 100, 25, 10, 0.5f, 2.5f, "x"));
+        gRow1.addView(makeSlider("ROT", 100, 50, 22, -3.14f, 3.14f, "r"));
+        gRow1.addView(makeSlider("TILT-X", 100, 50, 11, -0.6f, 0.6f, ""));
         fx3dPanel.addView(gRow1);
 
         LinearLayout gRow2 = new LinearLayout(this);
         gRow2.setOrientation(LinearLayout.HORIZONTAL);
-        gRow2.addView(makeSlider("PAN-X", 100, 50, 20, -0.5f, 0.5f));
-        gRow2.addView(makeSlider("PAN-Y", 100, 50, 21, -0.5f, 0.5f));
-        gRow2.addView(makeSlider("3D TILT-Y", 100, 50, 19, -0.6f, 0.6f));
+        gRow2.addView(makeSlider("PAN-X", 100, 50, 20, -0.5f, 0.5f, ""));
+        gRow2.addView(makeSlider("PAN-Y", 100, 50, 21, -0.5f, 0.5f, ""));
+        gRow2.addView(makeSlider("TILT-Y", 100, 50, 19, -0.6f, 0.6f, ""));
         fx3dPanel.addView(gRow2);
         pagePanels[3] = fx3dPanel;
         pageDrawerContainer.addView(fx3dPanel);
 
-        // Page 4: AUDIO MIXER
         LinearLayout audioPanel = new LinearLayout(this);
         audioPanel.setOrientation(LinearLayout.VERTICAL);
         LinearLayout aRow = new LinearLayout(this);
         aRow.setOrientation(LinearLayout.HORIZONTAL);
         aRow.addView(makeBtn("MUTE / UNMUTE", "#CC1B4B38", v -> Toast.makeText(this, nativeEditorAction(28, -1f), Toast.LENGTH_SHORT).show()));
-        aRow.addView(makeSlider("MASTER GAIN (0%..200%)", 100, 50, 28, 0.0f, 2.0f));
+        aRow.addView(makeSlider("GAIN", 100, 50, 28, 0.0f, 2.0f, "x"));
         audioPanel.addView(aRow);
         TextView aNote = new TextView(this);
-        aNote.setText("Audio Mixer ready — AAudio real-time DSP bus scheduled for M5.");
+        aNote.setText("Audio Mixer Bus ready — AAudio zero-latency DSP scheduled for M5.");
         aNote.setTextColor(Color.parseColor("#A8C8BC"));
         aNote.setTypeface(Typeface.MONOSPACE);
-        aNote.setTextSize(8.8f);
+        aNote.setTextSize(8.6f);
         aNote.setPadding(6, 10, 6, 4);
         audioPanel.addView(aNote);
         pagePanels[4] = audioPanel;
         pageDrawerContainer.addView(audioPanel);
 
-        // Page 5: DELIVER & PROXY ENGINE
         LinearLayout delivPanel = new LinearLayout(this);
         delivPanel.setOrientation(LinearLayout.VERTICAL);
         LinearLayout dBtns = new LinearLayout(this);
         dBtns.setOrientation(LinearLayout.HORIZONTAL);
         dBtns.addView(makeBtn("8-CORE STRESS", "#CC3B1D10", v -> nativeRunStressTest()));
-        dBtns.addView(makeBtn("DUMP KERNEL v4", "#CC1B3A26", v -> {
+        dBtns.addView(makeBtn("DUMP KERNEL v5", "#CC1B3A26", v -> {
             String dump = nativeDumpDiagnostics(getCacheDir().getAbsolutePath());
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("MagmaDiag", dump));
-            Toast.makeText(this, "Copied Kernel v4 Dump", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Copied Kernel v5 Dump", Toast.LENGTH_SHORT).show();
         }));
         delivPanel.addView(dBtns);
         deliverInfoView = new TextView(this);
         deliverInfoView.setTextColor(Color.parseColor("#E8DDD4"));
         deliverInfoView.setTypeface(Typeface.MONOSPACE);
-        deliverInfoView.setTextSize(9.0f);
+        deliverInfoView.setTextSize(8.8f);
         deliverInfoView.setPadding(4, 8, 4, 4);
         delivPanel.addView(deliverInfoView);
         pagePanels[5] = delivPanel;
@@ -441,12 +503,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         root.addView(pageBar, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
 
-        // === 5. Toggleable Kernel v4 Telemetry HUD ===
+        // === 5. Toggleable Kernel v5 Telemetry HUD ===
         hudView = new TextView(this);
         hudView.setTextColor(Color.parseColor("#7CFFB2"));
-        hudView.setBackgroundColor(Color.parseColor("#D4070808"));
+        hudView.setBackgroundColor(Color.parseColor("#DC070808"));
         hudView.setTypeface(Typeface.MONOSPACE);
-        hudView.setTextSize(8.6f);
+        hudView.setTextSize(8.4f);
         hudView.setPadding(12, 8, 12, 8);
         hudView.setVisibility(View.GONE);
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
@@ -454,10 +516,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hudLp.setMargins(12, topSafe, 12, 0);
         root.addView(hudView, hudLp);
 
-        // === 6. Toggleable Kernel v4 Console Drawer ===
+        // === 6. Toggleable Kernel v5 Console Drawer ===
         klogPanel = new LinearLayout(this);
         klogPanel.setOrientation(LinearLayout.VERTICAL);
-        klogPanel.setBackgroundColor(Color.parseColor("#EC080606"));
+        klogPanel.setBackgroundColor(Color.parseColor("#F0080606"));
         klogPanel.setPadding(10, 8, 10, 8);
         klogPanel.setVisibility(View.GONE);
 
@@ -475,7 +537,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             String dump = nativeDumpDiagnostics(getCacheDir().getAbsolutePath());
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("MagmaDiag", dump));
-            Toast.makeText(this, "Saved & Copied Kernel v4 Dump", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Saved & Copied Kernel v5 Dump", Toast.LENGTH_SHORT).show();
         }));
         kTools.addView(makeBtn("CLR", "#CC331818", v -> {
             nativeClearConsole();
@@ -490,7 +552,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         consoleView = new TextView(this);
         consoleView.setTextColor(Color.parseColor("#F4DFD0"));
         consoleView.setTypeface(Typeface.MONOSPACE);
-        consoleView.setTextSize(8.6f);
+        consoleView.setTextSize(8.4f);
         consoleView.setPadding(8, 6, 8, 6);
 
         consoleScroll = new ScrollView(this);

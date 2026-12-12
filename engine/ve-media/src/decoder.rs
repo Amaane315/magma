@@ -718,15 +718,21 @@ impl VideoPlayer {
 
                 let now = read_ticks();
                 let win_ns = ticks_to_ns(now.saturating_sub(fps_win_t0));
-                if win_ns >= 1_000_000_000 {
-                    let real_vid_fps = if playing || scrubbing {
+                if win_ns >= 500_000_000 {
+                    let inst_fps = if playing || scrubbing {
                         (fps_win_frames as f64 / (win_ns as f64 / 1e9)) as f32
                     } else {
                         0.0
                     };
                     let pct = sh.proxy_pct.load(Ordering::Relaxed);
                     if let Ok(mut st) = sh.stats.lock() {
-                        st.video_fps = real_vid_fps;
+                        st.video_fps = if !playing && !scrubbing {
+                            0.0
+                        } else if st.video_fps > 0.1 && inst_fps > 0.1 {
+                            st.video_fps * 0.45 + inst_fps * 0.55
+                        } else {
+                            inst_fps
+                        };
                         st.proxy_pct = pct;
                     }
                     fps_win_t0 = now;

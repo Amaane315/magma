@@ -2,6 +2,7 @@ use crate::klog::{self, KLevel};
 use crate::sensors;
 use std::sync::{Mutex, OnceLock};
 use ve_hal::adpf::ThermalMonitor;
+use ve_hal::timer::{read_ticks, ticks_to_ns};
 
 const WINDOW: usize = 120;
 
@@ -59,6 +60,10 @@ pub struct FpsSnapshot {
     pub spikes: u64,
     pub drops: u64,
     pub flickers: u64,
+    pub hist_ok: u64,
+    pub hist_jit: u64,
+    pub hist_spike: u64,
+    pub hist_drop: u64,
     pub last_bar: [u8; 32],
     pub video: VideoTelemetry,
 }
@@ -75,7 +80,15 @@ struct FpsState {
     spikes: u64,
     drops: u64,
     flickers: u64,
+    hist_ok: u64,
+    hist_jit: u64,
+    hist_spike: u64,
+    hist_drop: u64,
     last_spike_log_frame: u64,
+    temp_base_c: f32,
+    temp_base_ticks: u64,
+    temp_slope_cpm: f32,
+    last_therm_warn_ticks: u64,
     video: VideoTelemetry,
 }
 
@@ -106,7 +119,15 @@ impl FpsMonitor {
                 spikes: 0,
                 drops: 0,
                 flickers: 0,
+                hist_ok: 0,
+                hist_jit: 0,
+                hist_spike: 0,
+                hist_drop: 0,
                 last_spike_log_frame: 0,
+                temp_base_c: 0.0,
+                temp_base_ticks: 0,
+                temp_slope_cpm: 0.0,
+                last_therm_warn_ticks: 0,
                 video: vid,
             }),
         }
@@ -150,6 +171,16 @@ impl FpsMonitor {
                 g.filled += 1;
             }
             g.total_frames += 1;
+
+            if s.total_ns < 17_500_000 {
+                g.hist_ok += 1;
+            } else if s.total_ns < 22_500_000 {
+                g.hist_jit += 1;
+            } else if s.total_ns < 34_000_000 {
+                g.hist_spike += 1;
+            } else {
+                g.hist_drop += 1;
+            }
 
             if g.total_frames == 60 {
                 let mut sorted: Vec<u64> = g.samples[..g.filled].iter().map(|x| x.total_ns).collect();
@@ -217,6 +248,44 @@ impl FpsMonitor {
         }
     }
 
+    fn update_thermal_slope(&self, temp_c: f32) -> f32 {
+        if temp_c <= 1.0 {
+            return 0.0;
+        }
+        let now = read_ticks();
+        let mut warn = false;
+        let mut slope = 0.0f32;
+        if let Ok(mut g) = self.inner.lock() {
+            if g.temp_base_ticks == 0 {
+                g.temp_base_ticks = now;
+                g.temp_base_c = temp_c;
+            } else {
+                let dt_sec = ticks_to_ns(now.saturating_sub(g.temp_base_ticks)) as f32 / 1e9;
+                if dt_sec >= 10.0 {
+                    g.temp_slope_cpm = ((temp_c - g.temp_base_c) / dt_sec) * 60.0;
+                    g.temp_base_c = temp_c;
+                    g.temp_base_ticks = now;
+                }
+                slope = g.temp_slope_cpm;
+            }
+            if temp_c >= 45.0 {
+                let since = ticks_to_ns(now.saturating_sub(g.last_therm_warn_ticks)) / 1_000_000_000;
+                if g.last_therm_warn_ticks == 0 || since >= 15 {
+                    g.last_therm_warn_ticks = now;
+                    warn = true;
+                }
+            }
+        }
+        if warn {
+            klog::log(
+                KLevel::Warn,
+                "THERM",
+                &format!("SoC temp {temp_c:.1}C (slope {slope:+.1}C/min) — thermal headroom tight"),
+            );
+        }
+        slope
+    }
+
     pub fn snapshot(&self) -> FpsSnapshot {
         let mut out = FpsSnapshot::default();
         if let Ok(g) = self.inner.lock() {
@@ -228,6 +297,10 @@ impl FpsMonitor {
             out.spikes = g.spikes;
             out.drops = g.drops;
             out.flickers = g.flickers;
+            out.hist_ok = g.hist_ok;
+            out.hist_jit = g.hist_jit;
+            out.hist_spike = g.hist_spike;
+            out.hist_drop = g.hist_drop;
             out.video = g.video;
 
             let n = g.filled;
@@ -304,14 +377,14 @@ impl FpsMonitor {
         if temp_c >= 46.0 {
             "THERMAL_THROTTLE"
         } else if s.video.proxy_pct <= 100 {
-            "BUILDING_720P_PROXY"
+            "TURBO_540P_PROXY"
         } else if s.video.active && s.video.is_sw && s.video.video_fps > 0.1 && s.video.video_fps < 20.0 {
             "4K_SW_DECODE_CAP"
         } else if s.cpu_rec_us >= 4_000.0 {
             "CPU_REC_BOUND"
         } else if s.pres_us >= 6_000.0 {
             "SF_PRESENT_STALL"
-        } else if s.drops > 2 {
+        } else if s.drops > 4 {
             "VSYNC_DROP_SEEN"
         } else {
             "OK:LOCKED"
@@ -321,6 +394,7 @@ impl FpsMonitor {
     pub fn format_compact_pill(&self) -> String {
         let s = self.snapshot();
         let hw = sensors::sample_sensors(s.little_core, s.pinned_core);
+        let _ = self.update_thermal_slope(hw.temp_c);
         let temp_s = if hw.temp_c > 0.1 {
             format!("{:.0}C", hw.temp_c)
         } else {
@@ -335,6 +409,7 @@ impl FpsMonitor {
     pub fn format_hud(&self) -> String {
         let s = self.snapshot();
         let hw = sensors::sample_sensors(s.little_core, s.pinned_core);
+        let slope = self.update_thermal_slope(hw.temp_c);
         const BARS: [char; 8] = ['_', '.', '-', '=', '+', '*', '#', '!'];
         let mut graph = String::with_capacity(32);
         for b in s.last_bar {
@@ -342,7 +417,7 @@ impl FpsMonitor {
         }
         let (total_logs, warns, errs) = klog::counts();
         let temp_s = if hw.temp_c > 0.1 {
-            format!("{:.1}C({})", hw.temp_c, thermal_label())
+            format!("{:.1}C({:+.1}/m,{})", hw.temp_c, slope, thermal_label())
         } else {
             thermal_label().to_string()
         };
@@ -384,12 +459,14 @@ impl FpsMonitor {
             "VIDEO: IDLE (import video on MEDIA/EDIT tab)".to_string()
         };
 
+        let tot_h = (s.hist_ok + s.hist_jit + s.hist_spike + s.hist_drop).max(1) as f64;
         format!(
             "UI-FPS:{:>5.1} (1%Low:{:>5.1}) | {:.0}Hz C{} | DIAG:[{}] | {}\n\
              {}\n\
              MEM(iOS-Foot): Priv:{:.1}MB PSS:{:.1}MB RSS:{:.1}MB Swap:{:.1}MB | THR:{}\n\
              SILICON: {} | ProcCPU:{:.1}% | MajFlt:{} MinFlt:{}\n\
              FRAME: Avg {:>5.2}ms | P99 {:>5.2}ms | Max {:>5.2}ms | Jit ±{:.2}ms | F#{}\n\
+             HIST : <17ms:{:.0}% | 17-22:{:.0}% | 22-34:{:.0}% | >34ms:{:.0}%\n\
              STAGE: CPU {:>4.0}us | GPU-HW {:>4.0}us | ACQ {:>4.2}ms | PRES {:>4.0}us\n\
              ALERT: Spikes:{} Drops:{} Flicker:{} | KLOG:{} (W:{} E:{})\n\
              GRAPH: [{}]",
@@ -414,6 +491,10 @@ impl FpsMonitor {
             s.max_ms,
             s.jitter_ms,
             s.total_frames,
+            (s.hist_ok as f64 * 100.0) / tot_h,
+            (s.hist_jit as f64 * 100.0) / tot_h,
+            (s.hist_spike as f64 * 100.0) / tot_h,
+            (s.hist_drop as f64 * 100.0) / tot_h,
             s.cpu_rec_us,
             s.gpu_hw_us,
             s.acq_wait_ms,

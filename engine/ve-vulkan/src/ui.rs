@@ -705,7 +705,7 @@ impl TimelineState {
                         let m = (t / 60.0) as u32;
                         let s = t % 60.0;
                         if i > 0 {
-                            out.push_str("    ");
+                            out.push('|');
                         }
                         out.push_str(&format!("{m:02}:{s:04.1}"));
                     }
@@ -753,6 +753,75 @@ impl TimelineState {
                         g.fx.audio_gain = value.clamp(0.0, 2.0);
                         msg = format!("Master Gain {:.0}%", g.fx.audio_gain * 100.0);
                     }
+                }
+                29 => {
+                    let ph = g.playhead_sec;
+                    let m = (ph / 60.0) as u32;
+                    let s = ph % 60.0;
+                    let sel_line = g
+                        .selected_id
+                        .and_then(|sid| g.clips.iter().find(|c| c.id == sid))
+                        .map(|c| {
+                            format!(
+                                "CLIP #{}
+{}x{}
+IN :{:.1}s
+DUR:{:.1}s",
+                                c.id, c.width, c.height, c.trim_in_sec, c.duration_sec
+                            )
+                        })
+                        .unwrap_or_else(|| "NO CLIP
+Tap +IMP
+to load
+MP4/MOV".to_string());
+                    let left = format!(
+                        "TC {:02}:{:05.2}
+ZOOM {:.1}x
+TRK:{} CLP:{}
+----------
+{}",
+                        m, s, g.zoom, g.tracks.len(), g.clips.len(), sel_line
+                    );
+
+                    let vs = self.vpu_stats();
+                    let luts = ["REC709", "CINEMA", "TEAL", "NOIR", "WARM", "VIBR"];
+                    let lut = luts[(g.fx.lut_id as usize).min(5)];
+                    let dec_line = if vs.proxy_pct <= 100 {
+                        format!("PROXY:{}%
+BUILDING
+540p HW", vs.proxy_pct)
+                    } else if vs.is_proxy {
+                        format!("HW-PROXY
+{}x{}
+{:.1} fps", vs.width, vs.height, vs.video_fps)
+                    } else if vs.active {
+                        format!(
+                            "{}
+{}x{}
+{:.1} fps",
+                            if vs.is_sw_decoder { "SW-ALL8" } else { "HW-VPU" },
+                            vs.width,
+                            vs.height,
+                            vs.video_fps
+                        )
+                    } else {
+                        "VPU IDLE
+0% LOAD".to_string()
+                    };
+                    let right = format!(
+                        "{}
+----------
+LUT:{}
+EXP:{:+.1} CON:{:.1}
+CAS:{:.0}% Z:{:.1}x",
+                        dec_line,
+                        lut,
+                        g.fx.exposure,
+                        g.fx.contrast,
+                        g.fx.sharpness * 100.0,
+                        g.fx.zoom
+                    );
+                    return format!("{left}|||{right}");
                 }
                 _ => {}
             }

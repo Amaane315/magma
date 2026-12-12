@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 
 pub const AIMAGE_FORMAT_PRIVATE: i32 = 0x22;
 pub const AIMAGE_FORMAT_YUV_420_888: i32 = 0x23;
+pub const AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN: u64 = 3u64;
 pub const AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: u64 = 1u64 << 8;
 
 pub const AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC: u32 = 0;
@@ -15,7 +16,6 @@ pub const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
 
 pub const COLOR_FORMAT_YUV420_PLANAR: i32 = 19;
 pub const COLOR_FORMAT_YUV420_SEMIPLANAR: i32 = 21;
-pub const COLOR_FORMAT_YUV420_FLEXIBLE: i32 = 2135033992;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -37,6 +37,15 @@ pub struct AHardwareBufferDesc {
     pub stride: u32,
     pub rfu0: u32,
     pub rfu1: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct AImageCropRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
 }
 
 pub struct MediaNdkApi {
@@ -91,8 +100,15 @@ pub struct MediaNdkApi {
     pub image_reader_delete: unsafe extern "C" fn(*mut c_void),
     pub image_reader_get_window: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32,
     pub image_reader_acquire_latest_image: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32,
+    pub image_reader_acquire_next_image: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32,
     pub image_delete: unsafe extern "C" fn(*mut c_void),
     pub image_get_hardware_buffer: unsafe extern "C" fn(*const c_void, *mut *mut c_void) -> i32,
+    pub image_get_plane_data: unsafe extern "C" fn(*const c_void, c_int, *mut *mut u8, *mut c_int) -> i32,
+    pub image_get_plane_row_stride: unsafe extern "C" fn(*const c_void, c_int, *mut c_int) -> i32,
+    pub image_get_plane_pixel_stride: unsafe extern "C" fn(*const c_void, c_int, *mut c_int) -> i32,
+    pub image_get_crop_rect: Option<unsafe extern "C" fn(*const c_void, *mut AImageCropRect) -> i32>,
+    pub image_get_width: unsafe extern "C" fn(*const c_void, *mut i32) -> i32,
+    pub image_get_height: unsafe extern "C" fn(*const c_void, *mut i32) -> i32,
 
     pub ahb_describe: unsafe extern "C" fn(*const c_void, *mut AHardwareBufferDesc),
     pub ahb_get_id: Option<unsafe extern "C" fn(*const c_void, *mut u64) -> i32>,
@@ -184,8 +200,15 @@ pub fn media_api() -> Result<&'static MediaNdkApi, &'static str> {
                 image_reader_delete: load_sym(lib_media, c"AImageReader_delete")?,
                 image_reader_get_window: load_sym(lib_media, c"AImageReader_getWindow")?,
                 image_reader_acquire_latest_image: load_sym(lib_media, c"AImageReader_acquireLatestImage")?,
+                image_reader_acquire_next_image: load_sym(lib_media, c"AImageReader_acquireNextImage")?,
                 image_delete: load_sym(lib_media, c"AImage_delete")?,
                 image_get_hardware_buffer: load_sym(lib_media, c"AImage_getHardwareBuffer")?,
+                image_get_plane_data: load_sym(lib_media, c"AImage_getPlaneData")?,
+                image_get_plane_row_stride: load_sym(lib_media, c"AImage_getPlaneRowStride")?,
+                image_get_plane_pixel_stride: load_sym(lib_media, c"AImage_getPlanePixelStride")?,
+                image_get_crop_rect: load_opt_sym(lib_media, c"AImage_getCropRect"),
+                image_get_width: load_sym(lib_media, c"AImage_getWidth")?,
+                image_get_height: load_sym(lib_media, c"AImage_getHeight")?,
 
                 ahb_describe: load_sym(lib_android, c"AHardwareBuffer_describe")?,
                 ahb_get_id: load_opt_sym(lib_android, c"AHardwareBuffer_getId"),
