@@ -487,8 +487,9 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeDumpDiagnostics<
         .with_env(|env| -> jni::errors::Result<JString<'local>> {
             let dir = cache_dir.try_to_string(env)?;
             let dump = format!(
-                "{}\n--- MAGMA KERNEL v5 CONSOLE ---\n{}",
+                "{}\n{}--- MAGMA KERNEL v6 KTRACE CONSOLE ---\n{}",
                 fps_mon().format_hud(),
+                klog::format_stage_summary(),
                 klog::format_console(KLevel::Info, 128)
             );
             let out_path = PathBuf::from(&dir).join("magma_diag.log");

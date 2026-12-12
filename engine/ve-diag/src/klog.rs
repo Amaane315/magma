@@ -1,9 +1,12 @@
+use core::fmt::Write as _;
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use ve_hal::timer::{read_ticks, ticks_to_ns};
 
 const RING_CAP: usize = 512;
 const MSG_CAP: usize = 168;
+const MAX_STAGES: usize = 12;
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,12 +28,52 @@ impl KLevel {
     }
 }
 
+pub struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Default for StackBuf<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> StackBuf<N> {
+    pub fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> core::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let rem = N.saturating_sub(self.len);
+        let take = s.len().min(rem);
+        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct KEntry {
     pub seq: u64,
     pub uptime_us: u64,
     pub level: KLevel,
     pub subsys: [u8; 8],
+    pub comm: [u8; 10],
+    pub tid: i32,
     pub cpu_id: i16,
     pub msg_len: u8,
     pub msg: [u8; MSG_CAP],
@@ -43,9 +86,34 @@ impl Default for KEntry {
             uptime_us: 0,
             level: KLevel::Info,
             subsys: *b"CORE    ",
+            comm: *b"magma     ",
+            tid: 0,
             cpu_id: -1,
             msg_len: 0,
             msg: [0u8; MSG_CAP],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StageStat {
+    name: [u8; 10],
+    used: bool,
+    count: u64,
+    total_us: u64,
+    max_us: u64,
+    last_us: u64,
+}
+
+impl Default for StageStat {
+    fn default() -> Self {
+        Self {
+            name: [b' '; 10],
+            used: false,
+            count: 0,
+            total_us: 0,
+            max_us: 0,
+            last_us: 0,
         }
     }
 }
@@ -56,11 +124,16 @@ struct KRing {
     clear_floor_seq: u64,
     warn_count: u64,
     err_count: u64,
+    stages: [StageStat; MAX_STAGES],
 }
 
 static BOOT_TICKS: AtomicU64 = AtomicU64::new(0);
 static LIVE_SEQ: AtomicU64 = AtomicU64::new(0);
 static RING: std::sync::OnceLock<Mutex<KRing>> = std::sync::OnceLock::new();
+
+thread_local! {
+    static CACHED_THREAD: Cell<(i32, u16, [u8; 10])> = const { Cell::new((0, 0, *b"magma     ")) };
+}
 
 fn ring() -> &'static Mutex<KRing> {
     RING.get_or_init(|| {
@@ -71,6 +144,7 @@ fn ring() -> &'static Mutex<KRing> {
             clear_floor_seq: 0,
             warn_count: 0,
             err_count: 0,
+            stages: [StageStat::default(); MAX_STAGES],
         })
     })
 }
@@ -78,6 +152,21 @@ fn ring() -> &'static Mutex<KRing> {
 pub fn init_boot_clock() {
     let _ = BOOT_TICKS.compare_exchange(0, read_ticks(), Ordering::Relaxed, Ordering::Relaxed);
     let _ = ring();
+}
+
+pub fn set_thread_name(name: &str) {
+    let mut cbuf = [0u8; 16];
+    let nb = name.as_bytes();
+    let n = nb.len().min(15);
+    cbuf[..n].copy_from_slice(&nb[..n]);
+    unsafe {
+        let _ = libc::prctl(libc::PR_SET_NAME, cbuf.as_ptr() as libc::c_ulong, 0, 0, 0);
+    }
+    let mut comm = [b' '; 10];
+    let cn = nb.len().min(10);
+    comm[..cn].copy_from_slice(&nb[..cn]);
+    let tid = current_tid();
+    CACHED_THREAD.with(|c| c.set((tid, 0, comm)));
 }
 
 pub fn uptime_us() -> u64 {
@@ -88,6 +177,11 @@ pub fn uptime_us() -> u64 {
 
 pub fn live_seq() -> u64 {
     LIVE_SEQ.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn current_tid() -> i32 {
+    unsafe { libc::syscall(libc::SYS_gettid) as i32 }
 }
 
 #[inline]
@@ -102,9 +196,115 @@ fn current_cpu_id() -> i16 {
     }
 }
 
+fn read_comm_fixed() -> [u8; 10] {
+    let mut out = [b' '; 10];
+    unsafe {
+        let fd = libc::syscall(
+            libc::SYS_openat,
+            libc::AT_FDCWD,
+            c"/proc/self/comm".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+            0,
+        ) as libc::c_int;
+        if fd >= 0 {
+            let mut raw = [0u8; 24];
+            let r = libc::syscall(libc::SYS_read, fd, raw.as_mut_ptr(), raw.len() - 1);
+            libc::syscall(libc::SYS_close, fd);
+            if r > 0 {
+                let slice = &raw[..r as usize];
+                let end = slice
+                    .iter()
+                    .position(|&b| b == b'\n' || b == 0)
+                    .unwrap_or(slice.len());
+                let take = end.min(10);
+                out[..take].copy_from_slice(&slice[..take]);
+            }
+        }
+    }
+    out
+}
+
+fn current_thread_meta() -> (i32, [u8; 10]) {
+    let tid = current_tid();
+    CACHED_THREAD.with(|c| {
+        let (ctid, cnt, comm) = c.get();
+        if ctid == tid && cnt < 128 {
+            c.set((ctid, cnt.saturating_add(1), comm));
+            (tid, comm)
+        } else {
+            let fresh = read_comm_fixed();
+            c.set((tid, 0, fresh));
+            (tid, fresh)
+        }
+    })
+}
+
+pub fn record_stage_us(stage_name: &str, dt_us: u64) {
+    let mut key = [b' '; 10];
+    let sb = stage_name.as_bytes();
+    let sl = sb.len().min(10);
+    key[..sl].copy_from_slice(&sb[..sl]);
+
+    if let Ok(mut g) = ring().lock() {
+        for s in g.stages.iter_mut() {
+            if s.used && s.name == key {
+                s.count += 1;
+                s.total_us = s.total_us.saturating_add(dt_us);
+                if dt_us > s.max_us {
+                    s.max_us = dt_us;
+                }
+                s.last_us = dt_us;
+                return;
+            }
+        }
+        for s in g.stages.iter_mut() {
+            if !s.used {
+                *s = StageStat {
+                    name: key,
+                    used: true,
+                    count: 1,
+                    total_us: dt_us,
+                    max_us: dt_us,
+                    last_us: dt_us,
+                };
+                return;
+            }
+        }
+    }
+}
+
+pub fn format_stage_summary() -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str("--- MAGMA KTRACE STAGE PROFILER ---\n");
+    if let Ok(g) = ring().lock() {
+        let mut any = false;
+        for s in &g.stages {
+            if !s.used || s.count == 0 {
+                continue;
+            }
+            any = true;
+            let nm = core::str::from_utf8(&s.name).unwrap_or("STAGE     ");
+            let avg_ms = (s.total_us as f64 / s.count as f64) / 1000.0;
+            let max_ms = s.max_us as f64 / 1000.0;
+            let tot_s = s.total_us as f64 / 1_000_000.0;
+            let _ = writeln!(
+                out,
+                "  {nm} | n={:<5} avg={:>6.2}ms max={:>6.2}ms tot={:>5.2}s",
+                s.count, avg_ms, max_ms, tot_s
+            );
+        }
+        if !any {
+            out.push_str("  (no media/proxy spans recorded yet)\n");
+        }
+    }
+    out
+}
+
 pub fn log(level: KLevel, subsys: &str, msg: &str) {
     let us = uptime_us();
     let cpu_id = current_cpu_id();
+    let (tid, comm) = current_thread_meta();
+
     let mut sub = [b' '; 8];
     let sb = subsys.as_bytes();
     let slen = sb.len().min(8);
@@ -130,6 +330,8 @@ pub fn log(level: KLevel, subsys: &str, msg: &str) {
             uptime_us: us,
             level,
             subsys: sub,
+            comm,
+            tid,
             cpu_id,
             msg_len: mlen as u8,
             msg: buf,
@@ -140,6 +342,7 @@ pub fn log(level: KLevel, subsys: &str, msg: &str) {
 pub fn clear() {
     if let Ok(mut g) = ring().lock() {
         g.clear_floor_seq = g.write_seq;
+        g.stages = [StageStat::default(); MAX_STAGES];
         LIVE_SEQ.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -174,13 +377,16 @@ pub fn format_console(min_level: KLevel, max_lines: usize) -> String {
             let secs = e.uptime_us / 1_000_000;
             let usecs = e.uptime_us % 1_000_000;
             let sub = core::str::from_utf8(&e.subsys).unwrap_or("CORE    ");
+            let comm = core::str::from_utf8(&e.comm).unwrap_or("magma     ").trim();
             let msg = core::str::from_utf8(&e.msg[..e.msg_len as usize]).unwrap_or("");
             let cpu = if e.cpu_id >= 0 { e.cpu_id } else { 0 };
-            out.push_str(&format!(
-                "[{secs:>5}.{usecs:06}] [{}] [{}] [C{cpu}] {msg}\n",
+            let _ = writeln!(
+                out,
+                "[{secs:>5}.{usecs:06}] [{}] [{}] [C{cpu} {comm}:{}] {msg}",
                 e.level.tag(),
-                sub
-            ));
+                sub,
+                e.tid
+            );
         }
     }
     out
@@ -196,12 +402,14 @@ pub fn snapshot_last_raw(max_entries: usize) -> Vec<String> {
             let secs = e.uptime_us / 1_000_000;
             let usecs = e.uptime_us % 1_000_000;
             let sub = core::str::from_utf8(&e.subsys).unwrap_or("CORE    ");
+            let comm = core::str::from_utf8(&e.comm).unwrap_or("magma").trim();
             let msg = core::str::from_utf8(&e.msg[..e.msg_len as usize]).unwrap_or("");
             res.push(format!(
-                "[{secs:>5}.{usecs:06}] [{}] [{}] [C{}] {msg}",
+                "[{secs:>5}.{usecs:06}] [{}] [{}] [C{} {comm}:{}] {msg}",
                 e.level.tag(),
                 sub,
-                e.cpu_id.max(0)
+                e.cpu_id.max(0),
+                e.tid
             ));
         }
     }

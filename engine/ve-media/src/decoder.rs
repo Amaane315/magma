@@ -492,8 +492,9 @@ impl ActivePipeline {
             }
         }
 
-        let seek_ms = ticks_to_ns(read_ticks().saturating_sub(t0)) as f32 / 1e6;
-        (frame_out, seek_ms)
+        let seek_us = ticks_to_ns(read_ticks().saturating_sub(t0)) / 1_000;
+        klog::record_stage_us("VPU_SEEK", seek_us);
+        (frame_out, seek_us as f32 / 1000.0)
     }
 
     fn step_forward(&mut self, target_us: i64) -> (Option<Arc<DecodedVideoFrame>>, f32, u64) {
@@ -538,8 +539,9 @@ impl ActivePipeline {
         }
 
         let frame = rendered_pts.and_then(|pts| self.acquire_latest_frame(pts));
-        let dec_ms = ticks_to_ns(read_ticks().saturating_sub(t0)) as f32 / 1e6;
-        (frame, dec_ms, dropped)
+        let dec_us = ticks_to_ns(read_ticks().saturating_sub(t0)) / 1_000;
+        klog::record_stage_us("VPU_DEC", dec_us);
+        (frame, dec_us as f32 / 1000.0, dropped)
     }
 }
 
@@ -583,6 +585,7 @@ impl VideoPlayer {
 
         let sh = Arc::clone(&shared);
         let worker = std::thread::spawn(move || {
+            klog::set_thread_name("magma-vpu");
             klog::log(KLevel::Info, "VPU", "Zero-Copy Video Worker ready (HW/Proxy/All-8)");
 
             let mut active: Option<ActivePipeline> = None;

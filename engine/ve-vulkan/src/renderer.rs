@@ -62,6 +62,7 @@ pub fn run_m2_loop(
     fps: Arc<FpsMonitor>,
     timeline: Arc<TimelineState>,
 ) -> Result<(), String> {
+    klog::set_thread_name("magma-vk");
     let pinned = ve_hal::cpu::pin_current_thread(big_core_id);
     let tid = current_tid();
     let adpf = match AdpfSession::start_diag(&[tid], 16_666_667) {
