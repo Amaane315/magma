@@ -57,6 +57,7 @@ pub struct PreparedVideoDraw {
     pub pipeline_layout: vk::PipelineLayout,
     pub desc_set: vk::DescriptorSet,
     pub image: vk::Image,
+    pub ext_format: u64,
     pub already_initialized: bool,
 }
 
@@ -371,9 +372,11 @@ impl VideoVulkanPass {
             KLevel::Info,
             "VK-VID",
             &format!(
-                "Zero-Copy Video Pipeline built | fmt={} extFmt=0x{:x} ycbcr={} linear={}",
+                "Zero-Copy Video Pipeline built | fmt={} extFmt=0x{:x} model={} range={} ycbcr={} lin={}",
                 fmt_props.format.as_raw(),
                 fmt_props.external_format,
+                fmt_props.suggested_ycbcr_model.as_raw(),
+                fmt_props.suggested_ycbcr_range.as_raw(),
                 need_ycbcr,
                 linear_ok
             ),
@@ -404,6 +407,7 @@ impl VideoVulkanPass {
                 pipeline_layout: self.pipeline_layout,
                 desc_set: entry.desc_set,
                 image: entry.image,
+                ext_format: self.current_ext_format,
                 already_initialized: was_init,
             });
         }
@@ -539,13 +543,16 @@ impl VideoVulkanPass {
             KLevel::Info,
             "VK-VID",
             &format!(
-                "Imported AHB slot #{}/{} ({}x{}, raw={}x{}) | hits={}",
+                "Imported AHB #{}/{} ({}x{}, raw={}x{}, ahbFmt=0x{:x}, extFmt=0x{:x}, sw={}) | hits={}",
                 self.cache.len() + 1,
                 MAX_CACHED_AHBS,
                 frame.width,
                 frame.height,
                 frame.ahb_width,
                 frame.ahb_height,
+                frame.ahb_format,
+                self.current_ext_format,
+                frame.is_sw_decoder,
                 self.cache_hits
             ),
         );
@@ -564,6 +571,7 @@ impl VideoVulkanPass {
             pipeline_layout: self.pipeline_layout,
             desc_set,
             image,
+            ext_format: self.current_ext_format,
             already_initialized: false,
         })
     }

@@ -262,7 +262,20 @@ impl TimelineState {
                 .selected_id
                 .map(|id| format!("#{id}"))
                 .unwrap_or_else(|| "EMPTY".to_string());
-            format!("{state} {mins:02}:{secs:05.2} C:{} {sel} {:.1}x", g.clips.len(), g.zoom)
+            let vid_tag = self
+                .video_player
+                .get()
+                .map(|p| {
+                    let s = p.stats();
+                    if s.active {
+                        let m = if s.is_sw_decoder { "SW" } else { "HW" };
+                        format!("VID:{:.1}fps({m})", s.video_fps)
+                    } else {
+                        "NO-MEDIA".to_string()
+                    }
+                })
+                .unwrap_or_else(|| "NO-MEDIA".to_string());
+            format!("{state} {mins:02}:{secs:05.2} {vid_tag} C:{} {sel} {:.1}x", g.clips.len(), g.zoom)
         } else {
             "MAGMA".to_string()
         }
@@ -325,19 +338,19 @@ impl TimelineState {
 
     pub fn sync_video_and_get_frame(&self) -> Option<Arc<DecodedVideoFrame>> {
         let player = self.video_player.get()?;
-        let (src_sec_opt, playing) = if let Ok(g) = self.doc.lock() {
+        let (src_sec_opt, playing, scrubbing) = if let Ok(g) = self.doc.lock() {
             if let Some(c) = g.active_clip_under_playhead() {
                 let local = (g.playhead_sec - c.start_sec).max(0.0) + c.trim_in_sec;
-                (Some(local), g.playing)
+                (Some(local), g.playing, g.drag == DragMode::Scrub)
             } else {
-                (None, false)
+                (None, false, false)
             }
         } else {
-            (None, false)
+            (None, false, false)
         };
 
         let src_sec = src_sec_opt?;
-        player.sync_source_time(src_sec, playing);
+        player.sync_source_time(src_sec, playing, scrubbing);
         player.latest_frame()
     }
 

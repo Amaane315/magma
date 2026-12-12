@@ -698,7 +698,20 @@ pub fn run_m2_loop(
                         ],
                         uv_crop: [u_scale, v_scale, fit_x, fit_y],
                         fx_color: pc.fx_color,
-                        fx_geom: [pc.fx_geom[0], pc.fx_geom[1], 7.0, 0.0],
+                        fx_geom: [
+                            pc.fx_geom[0],
+                            pc.fx_geom[1],
+                            7.0,
+                            if vf.is_sw_decoder
+                                && (prep.ext_format == 0x268
+                                    || vf.ahb_format == 0x23
+                                    || vf.ahb_format == 0x11)
+                            {
+                                1.0
+                            } else {
+                                0.0
+                            },
+                        ],
                     });
                     prepared_video = Some(prep);
                     in_flight_frames[slot] = Some(Arc::clone(vf));

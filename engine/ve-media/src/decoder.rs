@@ -23,7 +23,9 @@ pub struct DecodedVideoFrame {
     pub height: u32,
     pub ahb_width: u32,
     pub ahb_height: u32,
+    pub ahb_format: u32,
     pub rotation_deg: i32,
+    pub is_sw_decoder: bool,
 }
 
 unsafe impl Send for DecodedVideoFrame {}
@@ -54,14 +56,17 @@ impl Drop for DecodedVideoFrame {
 #[derive(Clone, Debug, Default)]
 pub struct VpuStats {
     pub active: bool,
+    pub is_sw_decoder: bool,
     pub video_gen: u64,
     pub width: u32,
     pub height: u32,
     pub rotation_deg: i32,
     pub duration_sec: f32,
     pub decoded_frames: u64,
+    pub dropped_frames: u64,
     pub seeks: u64,
-    pub last_decode_us: u64,
+    pub video_fps: f32,
+    pub last_decode_ms: f32,
     pub last_seek_ms: f32,
 }
 
@@ -79,6 +84,7 @@ struct SharedPlayer {
     stats: Mutex<VpuStats>,
     source_time_bits: AtomicU32,
     playing: AtomicBool,
+    scrubbing: AtomicBool,
     stop: AtomicBool,
     gen_counter: AtomicU64,
     dirty_wake: Arc<AtomicBool>,
@@ -188,8 +194,12 @@ fn try_open_codec_and_reader(
 }
 
 impl ActivePipeline {
-    fn open(load: PendingLoad) -> Result<Self, String> {
+    fn open(load: PendingLoad, little_core_id: usize) -> Result<Self, String> {
         let api = media_api().map_err(|e| format!("media_api: {e}"))?;
+        // CRITICAL: Always unpin to ALL 8 cores BEFORE opening AMediaCodec so internal
+        // Codec2/MediaCodec worker threads inherit full Big+LITTLE core access!
+        let _ = ve_hal::cpu::unpin_current_thread_all_cores();
+
         let extractor = unsafe { (api.extractor_new)() };
         if extractor.is_null() {
             unsafe { libc::close(load.dup_fd) };
@@ -270,15 +280,15 @@ impl ActivePipeline {
             ),
         );
 
-        // 4-Tier Automatic Hardware -> Codec2 NEON Fallback Ladder
         let mut opened: Option<(*mut c_void, *mut c_void, String, bool)> = None;
         let mut attempts: Vec<(Option<&str>, i32, &str, bool)> = vec![
             (None, AIMAGE_FORMAT_PRIVATE, "HW_VPU_PRIVATE", false),
             (None, AIMAGE_FORMAT_YUV_420_888, "HW_VPU_YUV420", false),
         ];
+        // Prefer PRIVATE first on SW Codec2 to let Gralloc pick native GPU format; fallback to YUV420
         for &sw_name in software_codec_candidates(&chosen_mime) {
-            attempts.push((Some(sw_name), AIMAGE_FORMAT_YUV_420_888, sw_name, true));
             attempts.push((Some(sw_name), AIMAGE_FORMAT_PRIVATE, sw_name, true));
+            attempts.push((Some(sw_name), AIMAGE_FORMAT_YUV_420_888, sw_name, true));
         }
 
         let mut last_err = String::new();
@@ -297,7 +307,7 @@ impl ActivePipeline {
                         "{} (fmt=0x{:x}, {})",
                         label,
                         img_fmt,
-                        if is_sw { "SW_NEON_GPU_YCBCR" } else { "HW_SILICON_ZERO_COPY" }
+                        if is_sw { "SW_ALL8_CORES_YCBCR" } else { "HW_SILICON_ZERO_COPY" }
                     );
                     opened = Some((codec, reader, mode_name, is_sw));
                     break;
@@ -323,10 +333,19 @@ impl ActivePipeline {
             return Err(format!("All HW & SW decoder tiers failed: {last_err}"));
         };
 
+        // Pin to LITTLE core ONLY when real HW VPU silicon does the heavy decoding;
+        // keep ALL 8 cores (Big+LITTLE) unlocked when SW Codec2 is decoding 4K!
+        if !is_sw_fallback {
+            let _ = ve_hal::cpu::pin_current_thread(little_core_id);
+        }
+
         klog::log(
             KLevel::Info,
             "VPU",
-            &format!("ACTIVE DECODER: {mode_desc} | AImageReader x{MAX_READER_IMAGES}"),
+            &format!(
+                "ACTIVE DECODER: {mode_desc} | Affinity={}",
+                if is_sw_fallback { "ALL-8-CORES" } else { "LITTLE-PIN" }
+            ),
         );
 
         Ok(Self {
@@ -346,51 +365,52 @@ impl ActivePipeline {
         })
     }
 
-    fn feed_one_input(&mut self) -> bool {
-        if self.eos_in {
-            return false;
-        }
-        let idx = unsafe { (self.api.codec_dequeue_input_buffer)(self.codec, 3_000) };
-        if idx < 0 {
-            return false;
-        }
-        let mut cap: usize = 0;
-        let ptr = unsafe { (self.api.codec_get_input_buffer)(self.codec, idx as usize, &mut cap) };
-        if ptr.is_null() || cap == 0 {
-            return false;
-        }
-        let sample_sz = unsafe { (self.api.extractor_read_sample_data)(self.extractor, ptr, cap) };
-        if sample_sz < 0 {
-            self.eos_in = true;
+    fn feed_inputs(&mut self, max_packets: usize) {
+        for _ in 0..max_packets {
+            if self.eos_in {
+                break;
+            }
+            let idx = unsafe { (self.api.codec_dequeue_input_buffer)(self.codec, 1_500) };
+            if idx < 0 {
+                break;
+            }
+            let mut cap: usize = 0;
+            let ptr = unsafe { (self.api.codec_get_input_buffer)(self.codec, idx as usize, &mut cap) };
+            if ptr.is_null() || cap == 0 {
+                break;
+            }
+            let sample_sz = unsafe { (self.api.extractor_read_sample_data)(self.extractor, ptr, cap) };
+            if sample_sz < 0 {
+                self.eos_in = true;
+                unsafe {
+                    let _ = (self.api.codec_queue_input_buffer)(
+                        self.codec,
+                        idx as usize,
+                        0,
+                        0,
+                        0,
+                        AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
+                    );
+                }
+                break;
+            }
+            let pts = unsafe { (self.api.extractor_get_sample_time)(self.extractor) }.max(0) as u64;
             unsafe {
                 let _ = (self.api.codec_queue_input_buffer)(
                     self.codec,
                     idx as usize,
                     0,
+                    sample_sz as usize,
+                    pts,
                     0,
-                    0,
-                    AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
                 );
+                let _ = (self.api.extractor_advance)(self.extractor);
             }
-            return false;
         }
-        let pts = unsafe { (self.api.extractor_get_sample_time)(self.extractor) }.max(0) as u64;
-        unsafe {
-            let _ = (self.api.codec_queue_input_buffer)(
-                self.codec,
-                idx as usize,
-                0,
-                sample_sz as usize,
-                pts,
-                0,
-            );
-            let _ = (self.api.extractor_advance)(self.extractor);
-        }
-        true
     }
 
     fn acquire_latest_frame(&self, pts_us: i64) -> Option<Arc<DecodedVideoFrame>> {
-        let spins = if self.is_sw_fallback { 24 } else { 14 };
+        let spins = if self.is_sw_fallback { 20 } else { 12 };
         for _ in 0..spins {
             let mut img: *mut c_void = core::ptr::null_mut();
             let st = unsafe { (self.api.image_reader_acquire_latest_image)(self.reader, &mut img) };
@@ -411,12 +431,14 @@ impl ActivePipeline {
                         height: self.height,
                         ahb_width: ahb_w,
                         ahb_height: ahb_h,
+                        ahb_format: desc.format,
                         rotation_deg: self.rotation_deg,
+                        is_sw_decoder: self.is_sw_fallback,
                     }));
                 }
                 unsafe { (self.api.image_delete)(img) };
             }
-            std::thread::sleep(std::time::Duration::from_micros(500));
+            std::thread::sleep(std::time::Duration::from_micros(300));
         }
         None
     }
@@ -436,10 +458,10 @@ impl ActivePipeline {
 
         let mut frame_out: Option<Arc<DecodedVideoFrame>> = None;
         let mut info = AMediaCodecBufferInfo::default();
-        let deq_timeout = if self.is_sw_fallback { 12_000 } else { 5_000 };
+        let deq_timeout = if self.is_sw_fallback { 10_000 } else { 4_000 };
 
         for _ in 0..120 {
-            let _ = self.feed_one_input();
+            self.feed_inputs(3);
             let out_idx =
                 unsafe { (self.api.codec_dequeue_output_buffer)(self.codec, &mut info, deq_timeout) };
             if out_idx >= 0 {
@@ -471,41 +493,49 @@ impl ActivePipeline {
         (frame_out, seek_ms)
     }
 
-    fn step_forward(&mut self, target_us: i64) -> (Option<Arc<DecodedVideoFrame>>, u64) {
+    fn step_forward(&mut self, target_us: i64) -> (Option<Arc<DecodedVideoFrame>>, f32, u64) {
         let t0 = read_ticks();
         let clamped = target_us.clamp(0, self.duration_us);
         let mut info = AMediaCodecBufferInfo::default();
         let mut rendered_pts: Option<i64> = None;
-        let deq_timeout = if self.is_sw_fallback { 8_000 } else { 2_500 };
+        let mut dropped: u64 = 0;
+        let deq_timeout = if self.is_sw_fallback { 6_000 } else { 2_000 };
 
-        for _ in 0..12 {
-            let _ = self.feed_one_input();
+        // Feed decoder pipeline deeply so all internal threads stay saturated
+        self.feed_inputs(4);
+
+        for _ in 0..8 {
             let out_idx =
                 unsafe { (self.api.codec_dequeue_output_buffer)(self.codec, &mut info, deq_timeout) };
             if out_idx >= 0 {
                 let pts = info.presentation_time_us;
-                let is_target = pts + 12_000 >= clamped
-                    || (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+                let eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+                // Skip rendering severely stale frames so playback catches up smoothly
+                let render = pts + 25_000 >= clamped || eos;
                 unsafe {
                     let _ = (self.api.codec_release_output_buffer)(
                         self.codec,
                         out_idx as usize,
-                        is_target,
+                        render,
                     );
                 }
                 self.last_pts_us = pts;
-                if is_target {
+                if render {
                     rendered_pts = Some(pts);
                     break;
+                } else {
+                    dropped += 1;
+                    self.feed_inputs(1);
                 }
             } else if out_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER {
+                self.feed_inputs(2);
                 break;
             }
         }
 
         let frame = rendered_pts.and_then(|pts| self.acquire_latest_frame(pts));
-        let dec_us = ticks_to_ns(read_ticks().saturating_sub(t0)) / 1_000;
-        (frame, dec_us)
+        let dec_ms = ticks_to_ns(read_ticks().saturating_sub(t0)) as f32 / 1e6;
+        (frame, dec_ms, dropped)
     }
 }
 
@@ -535,6 +565,7 @@ impl VideoPlayer {
             stats: Mutex::new(VpuStats::default()),
             source_time_bits: AtomicU32::new(0.0f32.to_bits()),
             playing: AtomicBool::new(false),
+            scrubbing: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             gen_counter: AtomicU64::new(1),
             dirty_wake,
@@ -542,14 +573,12 @@ impl VideoPlayer {
 
         let sh = Arc::clone(&shared);
         let worker = std::thread::spawn(move || {
-            let _ = ve_hal::cpu::pin_current_thread(little_core_id);
-            klog::log(
-                KLevel::Info,
-                "VPU",
-                &format!("Zero-Copy VPU worker pinned on LITTLE C{little_core_id}"),
-            );
+            klog::log(KLevel::Info, "VPU", "Zero-Copy Video Worker ready (dynamic HW/ALL-8 affinity)");
 
             let mut active: Option<ActivePipeline> = None;
+            let mut fps_win_t0 = read_ticks();
+            let mut fps_win_frames: u64 = 0;
+            let mut perf_log_t0 = fps_win_t0;
 
             while !sh.stop.load(Ordering::Relaxed) {
                 if sh.pending_unload.swap(false, Ordering::AcqRel) {
@@ -570,7 +599,7 @@ impl VideoPlayer {
                         *lf = None;
                     }
                     drop(active.take());
-                    match ActivePipeline::open(load) {
+                    match ActivePipeline::open(load, little_core_id) {
                         Ok(mut pipe) => {
                             let (first_frame, seek_ms) = pipe.seek_and_decode(0);
                             let got_first = first_frame.is_some();
@@ -588,17 +617,23 @@ impl VideoPlayer {
                             if let Ok(mut st) = sh.stats.lock() {
                                 *st = VpuStats {
                                     active: true,
+                                    is_sw_decoder: pipe.is_sw_fallback,
                                     video_gen: pipe.video_gen,
                                     width: pipe.width,
                                     height: pipe.height,
                                     rotation_deg: pipe.rotation_deg,
                                     duration_sec: pipe.duration_us as f32 / 1e6,
                                     decoded_frames: if got_first { 1 } else { 0 },
+                                    dropped_frames: 0,
                                     seeks: 1,
-                                    last_decode_us: (seek_ms * 1000.0) as u64,
+                                    video_fps: 0.0,
+                                    last_decode_ms: seek_ms,
                                     last_seek_ms: seek_ms,
                                 };
                             }
+                            fps_win_t0 = read_ticks();
+                            fps_win_frames = 0;
+                            perf_log_t0 = fps_win_t0;
                             active = Some(pipe);
                         }
                         Err(e) => {
@@ -614,38 +649,84 @@ impl VideoPlayer {
                 };
 
                 let src_sec = f32::from_bits(sh.source_time_bits.load(Ordering::Relaxed)).max(0.0);
+                let playing = sh.playing.load(Ordering::Relaxed);
+                let scrubbing = sh.scrubbing.load(Ordering::Relaxed);
                 let target_us = ((src_sec * 1_000_000.0) as i64).min(pipe.duration_us);
                 let delta_us = target_us - pipe.last_pts_us;
 
-                if delta_us < -45_000 || delta_us > 700_000 {
+                // NO SEEK-THRASH: only flush/re-seek on backward scrub, large manual jump (>2.5s),
+                // or scrub-while-paused. Never flush just because SW decode is 0.7s behind!
+                let need_seek = delta_us < -45_000
+                    || delta_us > 2_500_000
+                    || (scrubbing && delta_us.abs() > 180_000);
+
+                if need_seek {
                     let (frame, seek_ms) = pipe.seek_and_decode(target_us);
                     if let Some(f) = frame {
                         if let Ok(mut lf) = sh.latest_frame.lock() {
                             *lf = Some(f);
                         }
                         sh.dirty_wake.store(true, Ordering::Release);
+                        fps_win_frames += 1;
                         if let Ok(mut st) = sh.stats.lock() {
                             st.seeks += 1;
                             st.decoded_frames += 1;
                             st.last_seek_ms = seek_ms;
+                            st.last_decode_ms = seek_ms;
                         }
                     }
-                } else if delta_us >= 14_000 {
-                    let (frame, dec_us) = pipe.step_forward(target_us);
+                } else if delta_us >= 12_000 {
+                    let (frame, dec_ms, dropped) = pipe.step_forward(target_us);
                     if let Some(f) = frame {
                         if let Ok(mut lf) = sh.latest_frame.lock() {
                             *lf = Some(f);
                         }
                         sh.dirty_wake.store(true, Ordering::Release);
+                        fps_win_frames += 1;
                         if let Ok(mut st) = sh.stats.lock() {
                             st.decoded_frames += 1;
-                            st.last_decode_us = dec_us;
+                            st.dropped_frames += dropped;
+                            st.last_decode_ms = dec_ms;
                         }
                     } else {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                 } else {
-                    std::thread::sleep(std::time::Duration::from_millis(4));
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+
+                // Update True Real-Time Video Decode FPS every 500ms
+                let now = read_ticks();
+                let win_ns = ticks_to_ns(now.saturating_sub(fps_win_t0));
+                if win_ns >= 500_000_000 {
+                    let real_vid_fps = if playing || scrubbing {
+                        (fps_win_frames as f64 / (win_ns as f64 / 1e9)) as f32
+                    } else {
+                        0.0
+                    };
+                    if let Ok(mut st) = sh.stats.lock() {
+                        st.video_fps = real_vid_fps;
+                    }
+                    fps_win_t0 = now;
+                    fps_win_frames = 0;
+
+                    // Log real video bottleneck in Kernel Console every 2.5s while playing
+                    if playing && ticks_to_ns(now.saturating_sub(perf_log_t0)) >= 2_500_000_000 {
+                        perf_log_t0 = now;
+                        if let Ok(st) = sh.stats.lock() {
+                            let mode = if st.is_sw_decoder { "SW-ALL8" } else { "HW-VPU" };
+                            let lvl = if st.video_fps < 22.0 { KLevel::Warn } else { KLevel::Info };
+                            let tag = if st.video_fps < 22.0 { "VID-LAG" } else { "VID-FPS" };
+                            klog::log(
+                                lvl,
+                                tag,
+                                &format!(
+                                    "REAL_VID={:.1}fps ({} {}x{}) | dec={:.1}ms drops={} seeks={}",
+                                    st.video_fps, mode, st.width, st.height, st.last_decode_ms, st.dropped_frames, st.seeks
+                                ),
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -685,11 +766,12 @@ impl VideoPlayer {
     }
 
     #[inline]
-    pub fn sync_source_time(&self, source_sec: f32, playing: bool) {
+    pub fn sync_source_time(&self, source_sec: f32, playing: bool, scrubbing: bool) {
         self.shared
             .source_time_bits
             .store(source_sec.max(0.0).to_bits(), Ordering::Relaxed);
         self.shared.playing.store(playing, Ordering::Relaxed);
+        self.shared.scrubbing.store(scrubbing, Ordering::Relaxed);
     }
 
     #[inline]

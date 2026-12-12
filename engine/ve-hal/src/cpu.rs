@@ -86,6 +86,19 @@ pub fn pin_current_thread(core_id: usize) -> bool {
     }
 }
 
+pub fn unpin_current_thread_all_cores() -> bool {
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }
+        .clamp(1, libc::CPU_SETSIZE as libc::c_long) as usize;
+    unsafe {
+        let mut set: libc::cpu_set_t = core::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for id in 0..n {
+            libc::CPU_SET(id, &mut set);
+        }
+        libc::sched_setaffinity(0, core::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
 fn read_max_freq_khz(core_id: usize) -> u64 {
     let path = format!("/sys/devices/system/cpu/cpu{core_id}/cpufreq/cpuinfo_max_freq");
     fs::read_to_string(path)
