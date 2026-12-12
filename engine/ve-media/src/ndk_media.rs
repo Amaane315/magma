@@ -75,6 +75,7 @@ pub struct MediaNdkApi {
     pub image_get_hardware_buffer: unsafe extern "C" fn(*const c_void, *mut *mut c_void) -> i32,
 
     pub ahb_describe: unsafe extern "C" fn(*const c_void, *mut AHardwareBufferDesc),
+    pub ahb_get_id: Option<unsafe extern "C" fn(*const c_void, *mut u64) -> i32>,
 }
 
 unsafe impl Send for MediaNdkApi {}
@@ -153,6 +154,7 @@ pub fn media_api() -> Result<&'static MediaNdkApi, &'static str> {
                 image_get_hardware_buffer: load_sym(lib_media, c"AImage_getHardwareBuffer")?,
 
                 ahb_describe: load_sym(lib_android, c"AHardwareBuffer_describe")?,
+                ahb_get_id: load_opt_sym(lib_android, c"AHardwareBuffer_getId"),
             })
         })();
 

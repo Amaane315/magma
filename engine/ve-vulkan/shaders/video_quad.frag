@@ -22,15 +22,54 @@ float sdRoundedBox(vec2 p, vec2 b, float r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rr;
 }
 
-// Exact BT.709 Cb<->Cr un-swap in RGB space (fixes blue/purple skin when OEM Gralloc NV21 is sampled as NV12)
+// BT.709 Luma (mathematically invariant under Cb<->Cr swap)
+float luma709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Exact BT.709 Cb<->Cr un-swap in RGB space (applied ONCE after linear CAS sharpening)
 vec3 fix_bt709_uv_swap(vec3 c) {
-    float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    float u_true = (c.r - y) * 0.63500127; // 1 / 1.5748
-    float v_true = (c.b - y) * 0.53890925; // 1 / 1.8556
+    float y = luma709(c);
+    float u_true = (c.r - y) * 0.63500127;
+    float v_true = (c.b - y) * 0.53890925;
     float r = y + 1.5748 * v_true;
     float g = y - 0.187324 * u_true - 0.468124 * v_true;
     float b = y + 1.8556 * u_true;
     return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+
+// AMD FidelityFX CAS (5-tap contrast adaptive sharpening — Lou Kramer, GDC 2019)
+vec3 sample_cas(vec2 uv, vec2 max_uv, float sharpness) {
+    vec2 step_uv = clamp(max(abs(dFdx(uv)), abs(dFdy(uv))), vec2(0.00025), vec2(0.0035));
+    vec2 lo = vec2(0.001);
+    vec2 hi = max(max_uv - vec2(0.001), lo);
+
+    vec3 c = texture(u_video, clamp(uv, lo, hi)).rgb;
+    vec3 n = texture(u_video, clamp(uv + vec2(0.0, -step_uv.y), lo, hi)).rgb;
+    vec3 s = texture(u_video, clamp(uv + vec2(0.0,  step_uv.y), lo, hi)).rgb;
+    vec3 w = texture(u_video, clamp(uv + vec2(-step_uv.x, 0.0), lo, hi)).rgb;
+    vec3 e = texture(u_video, clamp(uv + vec2( step_uv.x, 0.0), lo, hi)).rgb;
+
+    float lc = luma709(c);
+    float ln = luma709(n);
+    float ls = luma709(s);
+    float lw = luma709(w);
+    float le = luma709(e);
+
+    float mn = min(lc, min(min(ln, ls), min(lw, le)));
+    float mx = max(lc, max(max(ln, ls), max(lw, le)));
+    float amp = clamp(min(mn, 1.0 - mx) / max(mx, 0.001), 0.0, 1.0);
+    amp = sqrt(amp);
+
+    float peak = -1.0 / mix(8.0, 5.0, sharpness);
+    float wt = amp * peak;
+    float inv = 1.0 / (1.0 + 4.0 * wt);
+    return clamp((c + (n + s + w + e) * wt) * inv, 0.0, 1.0);
+}
+
+// Narkowicz (2015) ACES Filmic highlight rolloff (blended subtly when exposure > 0)
+vec3 aces_filmic(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
 void main() {
@@ -50,7 +89,7 @@ void main() {
     suv += 0.5;
 
     if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
-        out_color = vec4(0.025, 0.025, 0.03, mask);
+        out_color = vec4(0.02, 0.02, 0.025, mask);
         return;
     }
 
@@ -65,16 +104,20 @@ void main() {
     }
 
     vec2 sample_uv = clamp(ruv, vec2(0.001), vec2(0.999)) * pc.uv_crop.xy;
-    vec3 col = texture(u_video, sample_uv).rgb;
+    vec3 col = sample_cas(sample_uv, pc.uv_crop.xy, 0.35);
 
     if (pc.fx_geom.w > 0.5) {
         col = fix_bt709_uv_swap(col);
     }
 
-    // Fused Single-Pass Color Grading
-    col *= exp2(pc.fx_color.x * 1.5);
+    // Fused Single-Pass ASC-CDL Color Grading + ACES Highlight Protection
+    float exp_gain = exp2(pc.fx_color.x * 1.5);
+    col *= exp_gain;
+    if (pc.fx_color.x > 0.05) {
+        col = mix(col, aces_filmic(col), clamp(pc.fx_color.x * 0.6, 0.0, 0.6));
+    }
     col = (col - 0.5) * pc.fx_color.y + 0.5;
-    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float luma = luma709(col);
     col = mix(vec3(luma), col, pc.fx_color.z);
     float dist = length(v_uv - 0.5) * 1.414;
     float vig = 1.0 - smoothstep(0.45, 1.15, dist) * pc.fx_color.w;

@@ -23,6 +23,8 @@ pub struct DecodedVideoFrame {
     pub height: u32,
     pub ahb_width: u32,
     pub ahb_height: u32,
+    pub ahb_id: u64,
+    pub ahb_id: u64,
     pub ahb_format: u32,
     pub rotation_deg: i32,
     pub is_sw_decoder: bool,
@@ -38,8 +40,8 @@ impl DecodedVideoFrame {
     }
 
     #[inline]
-    pub fn ahb_key(&self) -> usize {
-        self.ahb as usize
+    pub fn ahb_key(&self) -> u64 {
+        self.ahb_id
     }
 }
 
@@ -420,6 +422,13 @@ impl ActivePipeline {
                 if hst == 0 && !ahb.is_null() {
                     let mut desc = AHardwareBufferDesc::default();
                     unsafe { (self.api.ahb_describe)(ahb, &mut desc) };
+                    let mut hw_id: u64 = ahb as usize as u64;
+                    if let Some(get_id) = self.api.ahb_get_id {
+                        let mut id_out: u64 = 0;
+                        if unsafe { get_id(ahb, &mut id_out) } == 0 && id_out != 0 {
+                            hw_id = id_out;
+                        }
+                    }
                     let ahb_w = if desc.width > 0 { desc.width } else { self.width };
                     let ahb_h = if desc.height > 0 { desc.height } else { self.height };
                     return Some(Arc::new(DecodedVideoFrame {
@@ -431,6 +440,7 @@ impl ActivePipeline {
                         height: self.height,
                         ahb_width: ahb_w,
                         ahb_height: ahb_h,
+                        ahb_id: hw_id,
                         ahb_format: desc.format,
                         rotation_deg: self.rotation_deg,
                         is_sw_decoder: self.is_sw_fallback,
@@ -499,19 +509,20 @@ impl ActivePipeline {
         let mut info = AMediaCodecBufferInfo::default();
         let mut rendered_pts: Option<i64> = None;
         let mut dropped: u64 = 0;
-        let deq_timeout = if self.is_sw_fallback { 6_000 } else { 2_000 };
+        let deq_timeout = if self.is_sw_fallback { 22_000 } else { 2_500 };
+        let max_iters = if self.is_sw_fallback { 14 } else { 8 };
 
         // Feed decoder pipeline deeply so all internal threads stay saturated
-        self.feed_inputs(4);
+        self.feed_inputs(6);
 
-        for _ in 0..8 {
+        for _ in 0..max_iters {
             let out_idx =
                 unsafe { (self.api.codec_dequeue_output_buffer)(self.codec, &mut info, deq_timeout) };
             if out_idx >= 0 {
                 let pts = info.presentation_time_us;
                 let eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
-                // Skip rendering severely stale frames so playback catches up smoothly
-                let render = pts + 25_000 >= clamped || eos;
+                // Always render if SW 4K has already dropped 3 frames so screen NEVER freezes at 0.0fps
+                let render = pts + 28_000 >= clamped || eos || (self.is_sw_fallback && dropped >= 3);
                 unsafe {
                     let _ = (self.api.codec_release_output_buffer)(
                         self.codec,
@@ -525,11 +536,13 @@ impl ActivePipeline {
                     break;
                 } else {
                     dropped += 1;
-                    self.feed_inputs(1);
+                    self.feed_inputs(2);
                 }
             } else if out_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER {
                 self.feed_inputs(2);
-                break;
+                if !self.is_sw_fallback {
+                    break;
+                }
             }
         }
 
@@ -656,8 +669,9 @@ impl VideoPlayer {
 
                 // NO SEEK-THRASH: only flush/re-seek on backward scrub, large manual jump (>2.5s),
                 // or scrub-while-paused. Never flush just because SW decode is 0.7s behind!
+                let jump_thresh = if pipe.is_sw_fallback { 6_000_000 } else { 2_500_000 };
                 let need_seek = delta_us < -45_000
-                    || delta_us > 2_500_000
+                    || delta_us > jump_thresh
                     || (scrubbing && delta_us.abs() > 180_000);
 
                 if need_seek {
@@ -698,7 +712,7 @@ impl VideoPlayer {
                 // Update True Real-Time Video Decode FPS every 500ms
                 let now = read_ticks();
                 let win_ns = ticks_to_ns(now.saturating_sub(fps_win_t0));
-                if win_ns >= 500_000_000 {
+                if win_ns >= 1_000_000_000 {
                     let real_vid_fps = if playing || scrubbing {
                         (fps_win_frames as f64 / (win_ns as f64 / 1e9)) as f32
                     } else {

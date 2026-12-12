@@ -4,7 +4,7 @@ use ve_media::DecodedVideoFrame;
 
 const VIDEO_VERT_SPV: &[u8] = include_bytes!("../shaders/video_quad_vert.spv");
 const VIDEO_FRAG_SPV: &[u8] = include_bytes!("../shaders/video_quad_frag.spv");
-const MAX_CACHED_AHBS: usize = 10;
+const MAX_CACHED_AHBS: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -44,12 +44,13 @@ fn pick_ahb_memory_type(
 }
 
 struct CachedAhbImage {
-    key: usize,
+    key: u64,
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
     desc_set: vk::DescriptorSet,
     initialized: bool,
+    last_frame: u64,
 }
 
 pub struct PreparedVideoDraw {
@@ -80,8 +81,10 @@ pub struct VideoVulkanPass {
     desc_pool: vk::DescriptorPool,
 
     cache: Vec<CachedAhbImage>,
+    frame_seq: u64,
     cache_hits: u64,
     cache_misses: u64,
+    cache_evicts: u64,
 }
 
 impl VideoVulkanPass {
@@ -110,8 +113,10 @@ impl VideoVulkanPass {
             pipeline: vk::Pipeline::null(),
             desc_pool: vk::DescriptorPool::null(),
             cache: Vec::with_capacity(MAX_CACHED_AHBS),
+            frame_seq: 0,
             cache_hits: 0,
             cache_misses: 0,
+            cache_evicts: 0,
         }
     }
 
@@ -129,6 +134,31 @@ impl VideoVulkanPass {
                 );
             }
         }
+    }
+
+    fn evict_one_lru_zero_stall(&mut self, device: &ash::Device) -> bool {
+        // Only evict slots guaranteed finished by GPU (>= 3 frames ago; MAX_FRAMES_IN_FLIGHT = 2)
+        let oldest = self
+            .cache
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.last_frame.saturating_add(3) <= self.frame_seq)
+            .min_by_key(|(_, e)| e.last_frame)
+            .map(|(i, _)| i);
+
+        let Some(idx) = oldest else {
+            return false;
+        };
+
+        let old = self.cache.swap_remove(idx);
+        unsafe {
+            let _ = device.free_descriptor_sets(self.desc_pool, &[old.desc_set]);
+            device.destroy_image_view(old.view, None);
+            device.destroy_image(old.image, None);
+            device.free_memory(old.memory, None);
+        }
+        self.cache_evicts += 1;
+        true
     }
 
     fn destroy_pipeline_bundle(&mut self, device: &ash::Device) {
@@ -200,7 +230,7 @@ impl VideoVulkanPass {
                 .ycbcr_range(fmt_props.suggested_ycbcr_range)
                 .components(fmt_props.sampler_ycbcr_conversion_components)
                 .x_chroma_offset(fmt_props.suggested_x_chroma_offset)
-                .y_chroma_offset(fmt_props.suggested_ycbcr_chroma_offset_safe(fmt_props.suggested_y_chroma_offset))
+                .y_chroma_offset(fmt_props.suggested_y_chroma_offset)
                 .chroma_filter(filter)
                 .force_explicit_reconstruction(false);
             if use_ext_fmt {
@@ -347,10 +377,11 @@ impl VideoVulkanPass {
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: (MAX_CACHED_AHBS as u32) + 4,
+            descriptor_count: (MAX_CACHED_AHBS as u32) + 8,
         }];
         let dp_ci = vk::DescriptorPoolCreateInfo::default()
-            .max_sets((MAX_CACHED_AHBS as u32) + 4)
+            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+            .max_sets((MAX_CACHED_AHBS as u32) + 8)
             .pool_sizes(&pool_sizes);
         let desc_pool = unsafe {
             device
@@ -372,13 +403,12 @@ impl VideoVulkanPass {
             KLevel::Info,
             "VK-VID",
             &format!(
-                "Zero-Copy Video Pipeline built | fmt={} extFmt=0x{:x} model={} range={} ycbcr={} lin={}",
+                "Zero-Copy CAS+ACES Pipeline built | fmt={} extFmt=0x{:x} ycbcr={} lin={} LRU={}",
                 fmt_props.format.as_raw(),
                 fmt_props.external_format,
-                fmt_props.suggested_ycbcr_model.as_raw(),
-                fmt_props.suggested_ycbcr_range.as_raw(),
                 need_ycbcr,
-                linear_ok
+                linear_ok,
+                MAX_CACHED_AHBS
             ),
         );
         Ok(())
@@ -389,17 +419,23 @@ impl VideoVulkanPass {
         device: &ash::Device,
         frame: &DecodedVideoFrame,
     ) -> Result<PreparedVideoDraw, String> {
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+
         if frame.video_gen != self.current_video_gen {
             unsafe {
                 let _ = device.device_wait_idle();
             }
             self.clear_cache(device);
             self.current_video_gen = frame.video_gen;
+            self.cache_hits = 0;
+            self.cache_misses = 0;
+            self.cache_evicts = 0;
         }
 
         let key = frame.ahb_key();
         if let Some(entry) = self.cache.iter_mut().find(|e| e.key == key) {
             self.cache_hits += 1;
+            entry.last_frame = self.frame_seq;
             let was_init = entry.initialized;
             entry.initialized = true;
             return Ok(PreparedVideoDraw {
@@ -434,7 +470,7 @@ impl VideoVulkanPass {
             self.rebuild_pipeline_bundle(device, &fmt_props)?;
         }
 
-        if self.cache.len() >= MAX_CACHED_AHBS {
+        if self.cache.len() >= MAX_CACHED_AHBS && !self.evict_one_lru_zero_stall(device) {
             unsafe {
                 let _ = device.device_wait_idle();
             }
@@ -539,23 +575,25 @@ impl VideoVulkanPass {
         }
 
         self.cache_misses += 1;
-        klog::log(
-            KLevel::Info,
-            "VK-VID",
-            &format!(
-                "Imported AHB #{}/{} ({}x{}, raw={}x{}, ahbFmt=0x{:x}, extFmt=0x{:x}, sw={}) | hits={}",
-                self.cache.len() + 1,
-                MAX_CACHED_AHBS,
-                frame.width,
-                frame.height,
-                frame.ahb_width,
-                frame.ahb_height,
-                frame.ahb_format,
-                self.current_ext_format,
-                frame.is_sw_decoder,
-                self.cache_hits
-            ),
-        );
+        if self.cache_misses <= 16 || self.cache_misses % 32 == 0 {
+            let total = (self.cache_hits + self.cache_misses).max(1);
+            let hit_pct = (self.cache_hits as f64 * 100.0) / total as f64;
+            klog::log(
+                KLevel::Info,
+                "VK-VID",
+                &format!(
+                    "AHB Cache {}/{} id=0x{:x} ({}x{}, ext=0x{:x}) | hit={:.1}% evict={}",
+                    self.cache.len() + 1,
+                    MAX_CACHED_AHBS,
+                    key,
+                    frame.width,
+                    frame.height,
+                    self.current_ext_format,
+                    hit_pct,
+                    self.cache_evicts
+                ),
+            );
+        }
 
         self.cache.push(CachedAhbImage {
             key,
@@ -564,6 +602,7 @@ impl VideoVulkanPass {
             view,
             desc_set,
             initialized: true,
+            last_frame: self.frame_seq,
         });
 
         Ok(PreparedVideoDraw {
@@ -578,15 +617,5 @@ impl VideoVulkanPass {
 
     pub fn destroy(&mut self, device: &ash::Device) {
         self.destroy_pipeline_bundle(device);
-    }
-}
-
-trait ChromaHelper {
-    fn suggested_ycbcr_chroma_offset_safe(&self, y: vk::ChromaLocation) -> vk::ChromaLocation;
-}
-
-impl ChromaHelper for vk::AndroidHardwareBufferFormatPropertiesANDROID<'_> {
-    fn suggested_ycbcr_chroma_offset_safe(&self, y: vk::ChromaLocation) -> vk::ChromaLocation {
-        y
     }
 }
