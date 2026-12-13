@@ -17,8 +17,9 @@ const AAUDIO_PERFORMANCE_MODE_NONE: i32 = 10;
 const AAUDIO_CALLBACK_RESULT_CONTINUE: i32 = 0;
 
 // Power-of-two lock-free SPSC ring: 32768 stereo i16 samples = 16384 frames (~341ms @ 48kHz)
-const RING_CAP: usize = 32_768;
+const RING_CAP: usize = 65_536;
 const RING_MASK: usize = RING_CAP - 1;
+const PREROLL_SAMPLES: usize = 8_192; // ~92ms stereo @ 44.1kHz -> zero start/seek XRuns!
 
 type AAudioDataCb = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32) -> i32;
 
@@ -112,6 +113,7 @@ struct AudioRing {
     playing: AtomicBool,
     muted: AtomicBool,
     clear_req: AtomicBool,
+    preroll_wait: AtomicBool,
     target_gain_bits: AtomicU32,
     cur_gain_bits: AtomicU32,
     cb_underruns: AtomicU32,
@@ -131,6 +133,7 @@ impl AudioRing {
             playing: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             clear_req: AtomicBool::new(false),
+            preroll_wait: AtomicBool::new(true),
             target_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             cur_gain_bits: AtomicU32::new(0.0f32.to_bits()),
             cb_underruns: AtomicU32::new(0),
@@ -164,6 +167,7 @@ impl AudioRing {
     }
 
     fn request_clear(&self) {
+        self.preroll_wait.store(true, Ordering::Release);
         self.clear_req.store(true, Ordering::Release);
     }
 }
@@ -188,6 +192,7 @@ unsafe extern "C" fn aaudio_data_callback(
         let w = ring.write_pos.load(Ordering::Acquire);
         ring.read_pos.store(w, Ordering::Release);
         ring.cur_gain_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        ring.preroll_wait.store(true, Ordering::Release);
         out.fill(0);
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
@@ -209,6 +214,14 @@ unsafe extern "C" fn aaudio_data_callback(
     let r = ring.read_pos.load(Ordering::Relaxed);
     let w = ring.write_pos.load(Ordering::Acquire);
     let avail_samples = w.wrapping_sub(r);
+    if ring.preroll_wait.load(Ordering::Acquire) {
+        if avail_samples < PREROLL_SAMPLES {
+            out.fill(0);
+            ring.cur_gain_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            return AAUDIO_CALLBACK_RESULT_CONTINUE;
+        }
+        ring.preroll_wait.store(false, Ordering::Release);
+    }
     let avail_frames = avail_samples / ch;
     let pop_frames = avail_frames.min(nf);
 
@@ -813,7 +826,7 @@ impl AudioPlayer {
                 }
 
                 // Keep SPSC ring comfortably filled (~180ms headroom) -> zero underruns!
-                if aud.buffered_us() >= 180_000 {
+                if aud.buffered_us() >= 260_000 {
                     if let Ok(mut st) = sh.stats.lock() {
                         st.playing = true;
                         st.xruns = aud.xruns();

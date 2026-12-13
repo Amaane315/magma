@@ -439,7 +439,11 @@ impl TimelineState {
                         } else {
                             "HW"
                         };
-                        format!("VID:{:.0}fps({m})", s.video_fps)
+                        if g.playing {
+                            format!("VID:{:.0}fps({m})", s.video_fps)
+                        } else {
+                            format!("PAUSED({m})")
+                        }
                     } else {
                         "NO-MEDIA".to_string()
                     }
@@ -889,14 +893,15 @@ impl TimelineState {
                     let dec_line = if vs.proxy_pct <= 100 {
                         format!("PROXY:{}%\nTURBO 540p\nGPU IDLE", vs.proxy_pct)
                     } else if vs.is_proxy {
-                        format!("HW-PROXY\n{}x{}\n{:.0} fps", vs.width, vs.height, vs.video_fps)
+                        let fps_s = if g.playing { format!("{:.0} fps", vs.video_fps) } else { "PAUSED".to_string() };
+                        format!("HW-PROXY\n{}x{}\n{fps_s}", vs.width, vs.height)
                     } else if vs.active {
+                        let fps_s = if g.playing { format!("{:.0} fps", vs.video_fps) } else { "PAUSED".to_string() };
                         format!(
-                            "{}\n{}x{}\n{:.0} fps",
+                            "{}\n{}x{}\n{fps_s}",
                             if vs.is_sw_decoder { "SW-ALL8" } else { "HW-VPU" },
                             vs.width,
-                            vs.height,
-                            vs.video_fps
+                            vs.height
                         )
                     } else {
                         "VPU IDLE\n0% LOAD".to_string()

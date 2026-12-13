@@ -1,12 +1,15 @@
 use crate::decoder::DecodedVideoFrame;
 use crate::ndk_media::{
     AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-    AIMAGE_FORMAT_YUV_420_888, AImageCropRect,
+    AIMAGE_FORMAT_PRIVATE, AIMAGE_FORMAT_YUV_420_888, AImageCropRect,
     AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
     AMEDIACODEC_CONFIGURE_FLAG_ENCODE, AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED,
     AMEDIACODEC_INFO_TRY_AGAIN_LATER, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC, AMediaCodecBufferInfo,
-    COLOR_FORMAT_YUV420_PLANAR, COLOR_FORMAT_YUV420_SEMIPLANAR, MediaNdkApi, media_api,
+    COLOR_FORMAT_SURFACE, COLOR_FORMAT_YUV420_PLANAR, COLOR_FORMAT_YUV420_SEMIPLANAR, MediaNdkApi,
+    media_api,
 };
+use crate::vk_scaler::VulkanProxyScaler;
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -41,9 +44,6 @@ fn sw_decoder_names(mime: &str) -> &'static [&'static str] {
     }
 }
 
-/// ITU-T H.264 Annex-B Non-Reference Slice Detector (100% spec-legal B-frame / disposable drop).
-/// Returns true ONLY if the packet contains video slice NALU(s), NO SPS/PPS/IDR, and ALL slices
-/// have nal_ref_idc == 0 (never referenced by any other frame in the GOP).
 fn is_droppable_h264_non_ref(data: &[u8]) -> bool {
     let n = data.len();
     if n < 5 {
@@ -64,11 +64,11 @@ fn is_droppable_h264_non_ref(data: &[u8]) -> bool {
         let nal_ref_idc = (hdr >> 5) & 0x03;
         let nal_type = hdr & 0x1F;
         if nal_type == 5 || nal_type == 7 || nal_type == 8 {
-            return false; // IDR, SPS, PPS -> MUST decode
+            return false;
         }
         if (1..=4).contains(&nal_type) {
             if nal_ref_idc != 0 {
-                return false; // Reference frame -> MUST decode
+                return false;
             }
             saw_slice = true;
         }
@@ -117,7 +117,7 @@ impl Drop for ProxyFrame {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn downscale_aimage_to_encoder(
+fn downscale_aimage_cpu_fallback(
     api: &'static MediaNdkApi,
     img: *const c_void,
     dst: &mut [u8],
@@ -126,7 +126,6 @@ fn downscale_aimage_to_encoder(
     enc_stride: usize,
     enc_slice_h: usize,
     enc_is_nv12: bool,
-    log_once: &mut bool,
 ) -> bool {
     let t0 = read_ticks();
     let mut y_ptr: *mut u8 = core::ptr::null_mut();
@@ -158,7 +157,6 @@ fn downscale_aimage_to_encoder(
         let _ = (api.image_get_width)(img, &mut img_w);
         let _ = (api.image_get_height)(img, &mut img_h);
     }
-
     if y_ptr.is_null() || u_ptr.is_null() || v_ptr.is_null() || y_len <= 0 || u_len <= 0 || v_len <= 0 {
         return false;
     }
@@ -186,18 +184,6 @@ fn downscale_aimage_to_encoder(
     let up = u_pix.max(1) as usize;
     let vp = v_pix.max(1) as usize;
 
-    if !*log_once {
-        *log_once = true;
-        klog::log(
-            KLevel::Info,
-            "PROXY",
-            &format!(
-                "PlaneAudit {}x{} Y_r={} U_r={}/p={} V_r={}/p={} -> Enc {}x{} s={} nv12={}",
-                img_w, img_h, yr, ur, up, vr, vp, dst_w, dst_h, enc_stride, enc_is_nv12
-            ),
-        );
-    }
-
     let y_slice = unsafe { core::slice::from_raw_parts(y_ptr, y_len as usize) };
     let u_slice = unsafe { core::slice::from_raw_parts(u_ptr, u_len as usize) };
     let v_slice = unsafe { core::slice::from_raw_parts(v_ptr, v_len as usize) };
@@ -213,48 +199,23 @@ fn downscale_aimage_to_encoder(
     let sx_fp = ((src_w as u64) << 16) / (dst_w.max(1) as u64);
     let sy_fp = ((src_h as u64) << 16) / (dst_h.max(1) as u64);
     let max_sx = src_w.saturating_sub(2);
-    // Precompute X lookup table once per frame (eliminates per-pixel 64-bit shifts/clamps)
     let mut sx_lut = [0u16; 1280];
     let lut_len = dst_w.min(1280);
     for (dx, slot) in sx_lut[..lut_len].iter_mut().enumerate() {
         *slot = (((dx as u64 * sx_fp) >> 16) as usize).min(max_sx) as u16;
     }
 
-    // 1-Row Cache-Optimal Box Average for >=2.5x downscale (halves 4K DRAM traffic!)
-    if src_h * 2 >= dst_h * 5 {
-        for dy in 0..dst_h {
-            let sy0 = crop_t + (((dy as u64 * sy_fp) >> 16) as usize).min(src_h - 1);
-            let r0_base = sy0 * yr + crop_l;
-            if r0_base + src_w > y_slice.len() {
-                break;
-            }
-            let row0 = &y_slice[r0_base..];
-            let out_row = &mut dst_y_buf[dy * enc_stride..dy * enc_stride + lut_len];
-            for (out_px, &sx16) in out_row.iter_mut().zip(sx_lut[..lut_len].iter()) {
-                let sx0 = sx16 as usize;
-                *out_px = ((row0[sx0] as u32 + row0[sx0 + 1] as u32 + 1) >> 1) as u8;
-            }
+    for dy in 0..dst_h {
+        let sy0 = crop_t + (((dy as u64 * sy_fp) >> 16) as usize).min(src_h - 1);
+        let r0_base = sy0 * yr + crop_l;
+        if r0_base + src_w > y_slice.len() {
+            break;
         }
-    } else {
-        for dy in 0..dst_h {
-            let sy0 = crop_t + (((dy as u64 * sy_fp) >> 16) as usize).min(src_h - 1);
-            let sy1 = (sy0 + 1).min(crop_t + src_h - 1);
-            let r0_base = sy0 * yr + crop_l;
-            let r1_base = sy1 * yr + crop_l;
-            if r1_base + src_w > y_slice.len() {
-                break;
-            }
-            let row0 = &y_slice[r0_base..];
-            let row1 = &y_slice[r1_base..];
-            let out_row = &mut dst_y_buf[dy * enc_stride..dy * enc_stride + lut_len];
-            for (out_px, &sx16) in out_row.iter_mut().zip(sx_lut[..lut_len].iter()) {
-                let sx0 = sx16 as usize;
-                let sum = row0[sx0] as u32
-                    + row0[sx0 + 1] as u32
-                    + row1[sx0] as u32
-                    + row1[sx0 + 1] as u32;
-                *out_px = ((sum + 2) >> 2) as u8;
-            }
+        let row0 = &y_slice[r0_base..];
+        let out_row = &mut dst_y_buf[dy * enc_stride..dy * enc_stride + lut_len];
+        for (out_px, &sx16) in out_row.iter_mut().zip(sx_lut[..lut_len].iter()) {
+            let sx0 = sx16 as usize;
+            *out_px = ((row0[sx0] as u32 + row0[sx0 + 1] as u32 + 1) >> 1) as u8;
         }
     }
 
@@ -268,8 +229,8 @@ fn downscale_aimage_to_encoder(
     if enc_is_nv12 {
         for cy in 0..dst_ch {
             let sy = ct_c + (((cy as u64 * scy_fp) >> 16) as usize).min(src_ch - 1);
-            let u_row_off = sy * ur + cl_c * up;
-            let v_row_off = sy * vr + cl_c * vp;
+            let u_off = sy * ur + cl_c * up;
+            let v_off = sy * vr + cl_c * vp;
             let out_off = cy * enc_stride;
             if out_off + dst_w > dst_uv_buf.len() {
                 break;
@@ -278,8 +239,8 @@ fn downscale_aimage_to_encoder(
             let mut sx_acc: u64 = 0;
             for cx in 0..dst_cw {
                 let sx = ((sx_acc >> 16) as usize).min(src_cw - 1);
-                let ui = u_row_off + sx * up;
-                let vi = v_row_off + sx * vp;
+                let ui = u_off + sx * up;
+                let vi = v_off + sx * vp;
                 out_uv[cx * 2] = if ui < u_slice.len() { u_slice[ui] } else { 128 };
                 out_uv[cx * 2 + 1] = if vi < v_slice.len() { v_slice[vi] } else { 128 };
                 sx_acc += scx_fp;
@@ -295,13 +256,13 @@ fn downscale_aimage_to_encoder(
         let (du, dv) = dst_uv_buf.split_at_mut(dst_u_len);
         for cy in 0..dst_ch {
             let sy = ct_c + (((cy as u64 * scy_fp) >> 16) as usize).min(src_ch - 1);
-            let u_row_off = sy * ur + cl_c * up;
-            let v_row_off = sy * vr + cl_c * vp;
+            let u_off = sy * ur + cl_c * up;
+            let v_off = sy * vr + cl_c * vp;
             let mut sx_acc: u64 = 0;
             for cx in 0..dst_cw {
                 let sx = ((sx_acc >> 16) as usize).min(src_cw - 1);
-                let ui = u_row_off + sx * up;
-                let vi = v_row_off + sx * vp;
+                let ui = u_off + sx * up;
+                let vi = v_off + sx * vp;
                 let di = cy * enc_c_stride + cx;
                 if di < du.len() && di < dv.len() {
                     du[di] = if ui < u_slice.len() { u_slice[ui] } else { 128 };
@@ -321,8 +282,62 @@ struct SegmentResult {
     pkt_path: PathBuf,
     #[allow(dead_code)]
     enc_frames: u64,
-    nref_skipped: u64,
+    used_gpu: bool,
     csd0: Vec<u8>,
+}
+
+/// Try opening HW H.264 Venus Encoder with Native Surface Input (Zero-Copy Vulkan GPU target!)
+fn try_open_surface_encoder(
+    api: &'static MediaNdkApi,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<(*mut c_void, *mut c_void)> {
+    let create_surf = api.codec_create_input_surface?;
+    let _sig_eos = api.codec_signal_end_of_input_stream?;
+    let enc = unsafe { (api.codec_create_encoder_by_type)(c"video/avc".as_ptr()) };
+    if enc.is_null() {
+        return None;
+    }
+    let efmt = unsafe { (api.format_new)() };
+    unsafe {
+        (api.format_set_string)(efmt, c"mime".as_ptr(), c"video/avc".as_ptr());
+        (api.format_set_int32)(efmt, c"width".as_ptr(), dst_w as i32);
+        (api.format_set_int32)(efmt, c"height".as_ptr(), dst_h as i32);
+        (api.format_set_int32)(efmt, c"color-format".as_ptr(), COLOR_FORMAT_SURFACE);
+        (api.format_set_int32)(efmt, c"bitrate".as_ptr(), 4_200_000);
+        (api.format_set_int32)(efmt, c"frame-rate".as_ptr(), 30);
+        (api.format_set_int32)(efmt, c"i-frame-interval".as_ptr(), 1);
+        (api.format_set_int32)(efmt, c"max-bframes".as_ptr(), 0);
+        (api.format_set_int32)(efmt, c"operating-rate".as_ptr(), 1000);
+        (api.format_set_int32)(efmt, c"priority".as_ptr(), 0);
+    }
+    let c_ok = unsafe {
+        (api.codec_configure)(
+            enc,
+            efmt,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            AMEDIACODEC_CONFIGURE_FLAG_ENCODE,
+        )
+    } == 0;
+    unsafe { (api.format_delete)(efmt) };
+    if !c_ok {
+        unsafe { (api.codec_delete)(enc) };
+        return None;
+    }
+    let mut enc_win: *mut c_void = core::ptr::null_mut();
+    if unsafe { create_surf(enc, &mut enc_win) } != 0 || enc_win.is_null() {
+        unsafe { (api.codec_delete)(enc) };
+        return None;
+    }
+    if unsafe { (api.codec_start)(enc) } != 0 {
+        if let Some(rel) = api.native_window_release {
+            unsafe { rel(enc_win) };
+        }
+        unsafe { (api.codec_delete)(enc) };
+        return None;
+    }
+    Some((enc, enc_win))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -342,7 +357,7 @@ fn encode_segment_to_pkt_file(
     progress_pct: Arc<AtomicU8>,
     preview_opt: Option<(Arc<Mutex<Option<Arc<DecodedVideoFrame>>>>, Arc<AtomicBool>, u64)>,
 ) -> Result<SegmentResult, String> {
-    klog::set_thread_name(match seg_id { 0 => "magma-px0", 1 => "magma-px1", _ => "magma-px2" });
+    klog::set_thread_name(if seg_id == 0 { "magma-px0" } else { "magma-px1" });
     let _ = ve_hal::cpu::unpin_current_thread_all_cores();
     let api = media_api().map_err(|e| format!("media_api: {e}"))?;
     let is_cancelled = || proxy_gen.load(Ordering::Relaxed) != my_gen;
@@ -398,59 +413,177 @@ fn encode_segment_to_pkt_file(
         (api.format_set_int32)(track_fmt, c"priority".as_ptr(), 0);
     }
 
-    let mut reader: *mut c_void = core::ptr::null_mut();
-    let mut gpu_preview_enabled = false;
-    let mut r_st = -1;
-    if preview_opt.is_some() {
-        r_st = unsafe {
-            (api.image_reader_new_with_usage)(
-                src_w.max(64),
-                src_h.max(64),
-                AIMAGE_FORMAT_YUV_420_888,
-                AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-                PROXY_READER_SLOTS,
-                &mut reader,
-            )
-        };
-        if r_st == 0 && !reader.is_null() {
-            gpu_preview_enabled = true;
+    // 1. Prefer Native Vulkan GPU Surface Encoder (0 CPU pixel touch, exact 4x4 FP16 box filter!)
+    let mut enc: *mut c_void = core::ptr::null_mut();
+    let mut enc_win: *mut c_void = core::ptr::null_mut();
+    let mut vk_scaler: Option<VulkanProxyScaler> = None;
+    let mut enc_is_nv12 = true;
+    let mut enc_stride = dst_w as usize;
+    let mut enc_slice_h = dst_h as usize;
+
+    if let Some((se, sw)) = try_open_surface_encoder(api, dst_w, dst_h) {
+        match VulkanProxyScaler::new(sw, dst_w, dst_h) {
+            Ok(sc) => {
+                enc = se;
+                enc_win = sw;
+                vk_scaler = Some(sc);
+            }
+            Err(e) => {
+                klog::log(
+                    KLevel::Warn,
+                    "PROXY-GPU",
+                    &format!("seg{seg_id} Vulkan scaler fallback to CPU ({e})"),
+                );
+                unsafe {
+                    let _ = (api.codec_stop)(se);
+                    let _ = (api.codec_delete)(se);
+                    if let Some(rel) = api.native_window_release {
+                        rel(sw);
+                    }
+                }
+            }
         }
     }
-    if !gpu_preview_enabled {
-        r_st = unsafe {
+
+    let use_gpu_surface = vk_scaler.is_some();
+
+    // Fallback to CPU ByteBuffer HW Encoder if Surface path unavailable
+    if !use_gpu_surface {
+        for &(cf, is_nv12) in &[
+            (COLOR_FORMAT_YUV420_SEMIPLANAR, true),
+            (COLOR_FORMAT_YUV420_PLANAR, false),
+        ] {
+            let e = unsafe { (api.codec_create_encoder_by_type)(c"video/avc".as_ptr()) };
+            if e.is_null() {
+                continue;
+            }
+            let efmt = unsafe { (api.format_new)() };
+            unsafe {
+                (api.format_set_string)(efmt, c"mime".as_ptr(), c"video/avc".as_ptr());
+                (api.format_set_int32)(efmt, c"width".as_ptr(), dst_w as i32);
+                (api.format_set_int32)(efmt, c"height".as_ptr(), dst_h as i32);
+                (api.format_set_int32)(efmt, c"color-format".as_ptr(), cf);
+                (api.format_set_int32)(efmt, c"bitrate".as_ptr(), 3_800_000);
+                (api.format_set_int32)(efmt, c"frame-rate".as_ptr(), 30);
+                (api.format_set_int32)(efmt, c"i-frame-interval".as_ptr(), 1);
+                (api.format_set_int32)(efmt, c"operating-rate".as_ptr(), 1000);
+                (api.format_set_int32)(efmt, c"priority".as_ptr(), 0);
+            }
+            let ok = unsafe {
+                (api.codec_configure)(
+                    e,
+                    efmt,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    AMEDIACODEC_CONFIGURE_FLAG_ENCODE,
+                )
+            } == 0
+                && unsafe { (api.codec_start)(e) } == 0;
+            unsafe { (api.format_delete)(efmt) };
+            if ok {
+                enc = e;
+                enc_is_nv12 = is_nv12;
+                break;
+            }
+            unsafe { (api.codec_delete)(e) };
+        }
+        if enc.is_null() {
+            unsafe {
+                (api.format_delete)(track_fmt);
+                (api.extractor_delete)(extractor);
+            }
+            return Err("seg HW encoder open failed".to_string());
+        }
+        if let Some(get_in_fmt) = api.codec_get_input_format {
+            let inf = unsafe { get_in_fmt(enc) };
+            if !inf.is_null() {
+                let mut s = 0i32;
+                let mut sh = 0i32;
+                unsafe {
+                    if (api.format_get_int32)(inf, c"stride".as_ptr(), &mut s) && s >= dst_w as i32 {
+                        enc_stride = s as usize;
+                    }
+                    if (api.format_get_int32)(inf, c"slice-height".as_ptr(), &mut sh) && sh >= dst_h as i32 {
+                        enc_slice_h = sh as usize;
+                    }
+                    let _ = (api.format_delete)(inf);
+                }
+            }
+        }
+    }
+
+    // 2. Open AImageReader: pure GPU_SAMPLED_IMAGE PRIVATE when GPU scaler active (ZERO CPU memory copies!)
+    let mut reader: *mut c_void = core::ptr::null_mut();
+    let r_st = if use_gpu_surface {
+        unsafe {
+            (api.image_reader_new_with_usage)(
+                src_w.max(64),
+                src_h.max(64),
+                AIMAGE_FORMAT_PRIVATE,
+                AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+                PROXY_READER_SLOTS,
+                &mut reader,
+            )
+        }
+    } else {
+        let usage = if preview_opt.is_some() {
+            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
+        } else {
+            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
+        };
+        unsafe {
             (api.image_reader_new_with_usage)(
                 src_w.max(64),
                 src_h.max(64),
                 AIMAGE_FORMAT_YUV_420_888,
-                AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+                usage,
                 PROXY_READER_SLOTS,
                 &mut reader,
             )
-        };
-    }
+        }
+    };
     if r_st != 0 || reader.is_null() {
+        drop(vk_scaler);
         unsafe {
+            let _ = (api.codec_stop)(enc);
+            let _ = (api.codec_delete)(enc);
+            if !enc_win.is_null() {
+                if let Some(rel) = api.native_window_release {
+                    rel(enc_win);
+                }
+            }
             (api.format_delete)(track_fmt);
             (api.extractor_delete)(extractor);
         }
         return Err(format!("seg AImageReader err={r_st}"));
     }
+
     let mut reader_win: *mut c_void = core::ptr::null_mut();
     if unsafe { (api.image_reader_get_window)(reader, &mut reader_win) } != 0 || reader_win.is_null() {
+        drop(vk_scaler);
         unsafe {
             (api.image_reader_delete)(reader);
+            let _ = (api.codec_stop)(enc);
+            let _ = (api.codec_delete)(enc);
+            if !enc_win.is_null() {
+                if let Some(rel) = api.native_window_release {
+                    rel(enc_win);
+                }
+            }
             (api.format_delete)(track_fmt);
             (api.extractor_delete)(extractor);
         }
         return Err("seg AImageReader_getWindow failed".to_string());
     }
 
+    // 3. Open Decoder (tries HW VPU first, falls back to c2.android NEON for 4K)
     let mut dec: *mut c_void = core::ptr::null_mut();
-    let mut dec_candidates: Vec<Option<&str>> = vec![None];
+    let mut dec_is_sw = false;
+    let mut dec_candidates: Vec<(Option<&str>, bool)> = vec![(None, false)];
     for &n in sw_decoder_names(&mime) {
-        dec_candidates.push(Some(n));
+        dec_candidates.push((Some(n), true));
     }
-    for cand in dec_candidates {
+    for (cand, is_sw) in dec_candidates {
         let c = match cand {
             Some(name) => {
                 if let (Some(create_fn), Ok(cn)) = (api.codec_create_by_name, CString::new(name)) {
@@ -474,86 +607,26 @@ fn encode_segment_to_pkt_file(
             && unsafe { (api.codec_start)(c) } == 0
         {
             dec = c;
+            dec_is_sw = is_sw;
             break;
         }
         unsafe { (api.codec_delete)(c) };
     }
     unsafe { (api.format_delete)(track_fmt) };
     if dec.is_null() {
+        drop(vk_scaler);
         unsafe {
             (api.image_reader_delete)(reader);
+            let _ = (api.codec_stop)(enc);
+            let _ = (api.codec_delete)(enc);
+            if !enc_win.is_null() {
+                if let Some(rel) = api.native_window_release {
+                    rel(enc_win);
+                }
+            }
             (api.extractor_delete)(extractor);
         }
         return Err("seg decoder open failed".to_string());
-    }
-
-    let mut enc: *mut c_void = core::ptr::null_mut();
-    let mut enc_is_nv12 = true;
-    for &(cf, is_nv12) in &[
-        (COLOR_FORMAT_YUV420_SEMIPLANAR, true),
-        (COLOR_FORMAT_YUV420_PLANAR, false),
-    ] {
-        let e = unsafe { (api.codec_create_encoder_by_type)(c"video/avc".as_ptr()) };
-        if e.is_null() {
-            continue;
-        }
-        let efmt = unsafe { (api.format_new)() };
-        unsafe {
-            (api.format_set_string)(efmt, c"mime".as_ptr(), c"video/avc".as_ptr());
-            (api.format_set_int32)(efmt, c"width".as_ptr(), dst_w as i32);
-            (api.format_set_int32)(efmt, c"height".as_ptr(), dst_h as i32);
-            (api.format_set_int32)(efmt, c"color-format".as_ptr(), cf);
-            (api.format_set_int32)(efmt, c"bitrate".as_ptr(), 3_800_000);
-            (api.format_set_int32)(efmt, c"frame-rate".as_ptr(), 30);
-            (api.format_set_int32)(efmt, c"i-frame-interval".as_ptr(), 1);
-            (api.format_set_int32)(efmt, c"operating-rate".as_ptr(), 1000);
-            (api.format_set_int32)(efmt, c"priority".as_ptr(), 0);
-        }
-        let ok = unsafe {
-            (api.codec_configure)(
-                e,
-                efmt,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                AMEDIACODEC_CONFIGURE_FLAG_ENCODE,
-            )
-        } == 0
-            && unsafe { (api.codec_start)(e) } == 0;
-        unsafe { (api.format_delete)(efmt) };
-        if ok {
-            enc = e;
-            enc_is_nv12 = is_nv12;
-            break;
-        }
-        unsafe { (api.codec_delete)(e) };
-    }
-    if enc.is_null() {
-        unsafe {
-            let _ = (api.codec_stop)(dec);
-            let _ = (api.codec_delete)(dec);
-            (api.image_reader_delete)(reader);
-            (api.extractor_delete)(extractor);
-        }
-        return Err("seg HW encoder open failed".to_string());
-    }
-
-    let mut enc_stride = dst_w as usize;
-    let mut enc_slice_h = dst_h as usize;
-    if let Some(get_in_fmt) = api.codec_get_input_format {
-        let inf = unsafe { get_in_fmt(enc) };
-        if !inf.is_null() {
-            let mut s = 0i32;
-            let mut sh = 0i32;
-            unsafe {
-                if (api.format_get_int32)(inf, c"stride".as_ptr(), &mut s) && s >= dst_w as i32 {
-                    enc_stride = s as usize;
-                }
-                if (api.format_get_int32)(inf, c"slice-height".as_ptr(), &mut sh) && sh >= dst_h as i32 {
-                    enc_slice_h = sh as usize;
-                }
-                let _ = (api.format_delete)(inf);
-            }
-        }
     }
 
     let pkt_file = File::create(&pkt_path).map_err(|e| format!("create pkt file: {e}"))?;
@@ -566,18 +639,23 @@ fn encode_segment_to_pkt_file(
     let pct_enc = Arc::clone(&progress_pct);
 
     let enc_thread = std::thread::spawn(move || -> (u64, Vec<u8>) {
-        klog::set_thread_name(match seg_id { 0 => "magma-en0", 1 => "magma-en1", _ => "magma-en2" });
+        klog::set_thread_name(if seg_id == 0 { "magma-gk0" } else { "magma-gk1" });
         let _ = ve_hal::cpu::unpin_current_thread_all_cores();
         let enc_ptr = enc_addr as *mut c_void;
+        let mut scaler_opt = vk_scaler;
         let mut enc_frames: u64 = 0;
-        let mut log_once = seg_id != 0;
         let mut csd0: Vec<u8> = Vec::new();
+        let mut pts_fifo: VecDeque<i64> = VecDeque::with_capacity(32);
+        let mut last_out_pts: i64 = 0;
         let mut e_info = AMediaCodecBufferInfo::default();
         let frame_bytes = (enc_stride * enc_slice_h * 3) / 2;
 
         let drain_enc = |writer: &mut BufWriter<File>,
                          csd0: &mut Vec<u8>,
+                         pts_fifo: &mut VecDeque<i64>,
+                         last_out_pts: &mut i64,
                          e_info: &mut AMediaCodecBufferInfo,
+                         override_pts: bool,
                          timeout_us: i64|
          -> bool {
             loop {
@@ -600,7 +678,14 @@ fn encode_segment_to_pkt_file(
                                     csd0.extend_from_slice(bytes);
                                 }
                             } else {
-                                let _ = writer.write_all(&e_info.presentation_time_us.to_le_bytes());
+                                let pts_write = if override_pts {
+                                    let p = pts_fifo.pop_front().unwrap_or(*last_out_pts + 33_333);
+                                    *last_out_pts = p;
+                                    p
+                                } else {
+                                    e_info.presentation_time_us
+                                };
+                                let _ = writer.write_all(&pts_write.to_le_bytes());
                                 let _ = writer.write_all(&e_info.flags.to_le_bytes());
                                 let _ = writer.write_all(&(sz as u32).to_le_bytes());
                                 let _ = writer.write_all(bytes);
@@ -626,83 +711,117 @@ fn encode_segment_to_pkt_file(
             if pgen_enc.load(Ordering::Relaxed) != my_gen {
                 break;
             }
-            let tin0 = read_ticks();
-            let ein = unsafe { (api.codec_dequeue_input_buffer)(enc_ptr, 25_000) };
-            let tin_us = ticks_to_ns(read_ticks().saturating_sub(tin0)) / 1_000;
-            klog::record_stage_us("PXY_ENC_IN", tin_us);
-
-            if ein >= 0 {
-                let mut dst_cap = 0usize;
-                let dst_ptr = unsafe { (api.codec_get_input_buffer)(enc_ptr, ein as usize, &mut dst_cap) };
-                if !dst_ptr.is_null() && dst_cap >= frame_bytes {
-                    let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst_ptr, dst_cap) };
-                    if downscale_aimage_to_encoder(
-                        api,
-                        frame.img_ptr(),
-                        dst_slice,
-                        dst_w as usize,
-                        dst_h as usize,
-                        enc_stride,
-                        enc_slice_h,
-                        enc_is_nv12,
-                        &mut log_once,
-                    ) {
-                        unsafe {
-                            let _ = (api.codec_queue_input_buffer)(
-                                enc_ptr,
-                                ein as usize,
-                                0,
-                                frame_bytes,
-                                frame.pts_us().max(0) as u64,
-                                0,
-                            );
-                        }
-                        enc_frames += 1;
-                        let tot_done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-                        let pct = ((tot_done * 100) / est_total_frames.max(1)).clamp(1, 99) as u8;
-                        pct_enc.store(pct, Ordering::Relaxed);
-                    } else {
-                        unsafe {
-                            let _ = (api.codec_queue_input_buffer)(
-                                enc_ptr,
-                                ein as usize,
-                                0,
-                                0,
-                                frame.pts_us().max(0) as u64,
-                                0,
-                            );
+            if let Some(ref mut sc) = scaler_opt {
+                if let ProxyFrame::Shared(arc_df) = frame {
+                    let pts = arc_df.pts_us;
+                    if let Err(e) = sc.render_and_present(arc_df) {
+                        klog::log(KLevel::Err, "PROXY-GPU", &format!("render_and_present err: {e}"));
+                        break;
+                    }
+                    pts_fifo.push_back(pts);
+                    enc_frames += 1;
+                    let tot_done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                    let pct = ((tot_done * 100) / est_total_frames.max(1)).clamp(1, 99) as u8;
+                    pct_enc.store(pct, Ordering::Relaxed);
+                }
+                let _ = drain_enc(&mut pkt_writer, &mut csd0, &mut pts_fifo, &mut last_out_pts, &mut e_info, true, 0);
+            } else {
+                let ein = unsafe { (api.codec_dequeue_input_buffer)(enc_ptr, 25_000) };
+                if ein >= 0 {
+                    let mut dst_cap = 0usize;
+                    let dst_ptr = unsafe { (api.codec_get_input_buffer)(enc_ptr, ein as usize, &mut dst_cap) };
+                    if !dst_ptr.is_null() && dst_cap >= frame_bytes {
+                        let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst_ptr, dst_cap) };
+                        if downscale_aimage_cpu_fallback(
+                            api,
+                            frame.img_ptr(),
+                            dst_slice,
+                            dst_w as usize,
+                            dst_h as usize,
+                            enc_stride,
+                            enc_slice_h,
+                            enc_is_nv12,
+                        ) {
+                            unsafe {
+                                let _ = (api.codec_queue_input_buffer)(
+                                    enc_ptr,
+                                    ein as usize,
+                                    0,
+                                    frame_bytes,
+                                    frame.pts_us().max(0) as u64,
+                                    0,
+                                );
+                            }
+                            enc_frames += 1;
+                            let tot_done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                            let pct = ((tot_done * 100) / est_total_frames.max(1)).clamp(1, 99) as u8;
+                            pct_enc.store(pct, Ordering::Relaxed);
+                        } else {
+                            unsafe {
+                                let _ = (api.codec_queue_input_buffer)(
+                                    enc_ptr,
+                                    ein as usize,
+                                    0,
+                                    0,
+                                    frame.pts_us().max(0) as u64,
+                                    0,
+                                );
+                            }
                         }
                     }
                 }
+                drop(frame);
+                let _ = drain_enc(&mut pkt_writer, &mut csd0, &mut pts_fifo, &mut last_out_pts, &mut e_info, false, 0);
             }
-            drop(frame);
-            let _ = drain_enc(&mut pkt_writer, &mut csd0, &mut e_info, 0);
+        }
+
+        // Flush GPU work BEFORE signaling EOS so last frame is guaranteed in Venus queue
+        if let Some(ref mut sc) = scaler_opt {
+            sc.wait_idle_and_release_frames();
         }
 
         if pgen_enc.load(Ordering::Relaxed) == my_gen {
-            for _ in 0..20 {
-                let ein = unsafe { (api.codec_dequeue_input_buffer)(enc_ptr, 10_000) };
-                if ein >= 0 {
+            if scaler_opt.is_some() {
+                if let Some(sig_eos) = api.codec_signal_end_of_input_stream {
                     unsafe {
-                        let _ = (api.codec_queue_input_buffer)(
-                            enc_ptr,
-                            ein as usize,
-                            0,
-                            0,
-                            0,
-                            AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
-                        );
+                        let _ = sig_eos(enc_ptr);
                     }
-                    break;
                 }
-                let _ = drain_enc(&mut pkt_writer, &mut csd0, &mut e_info, 1_000);
+            } else {
+                for _ in 0..20 {
+                    let ein = unsafe { (api.codec_dequeue_input_buffer)(enc_ptr, 10_000) };
+                    if ein >= 0 {
+                        unsafe {
+                            let _ = (api.codec_queue_input_buffer)(
+                                enc_ptr,
+                                ein as usize,
+                                0,
+                                0,
+                                0,
+                                AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
+                            );
+                        }
+                        break;
+                    }
+                    let _ = drain_enc(&mut pkt_writer, &mut csd0, &mut pts_fifo, &mut last_out_pts, &mut e_info, false, 1_000);
+                }
             }
             for _ in 0..120 {
-                if drain_enc(&mut pkt_writer, &mut csd0, &mut e_info, 4_000) {
+                if drain_enc(
+                    &mut pkt_writer,
+                    &mut csd0,
+                    &mut pts_fifo,
+                    &mut last_out_pts,
+                    &mut e_info,
+                    scaler_opt.is_some(),
+                    4_000,
+                ) {
                     break;
                 }
             }
         }
+        // Destroy Vulkan scaler & release all AImages BEFORE enc_thread exits!
+        drop(scaler_opt);
         let _ = pkt_writer.flush();
         (enc_frames, csd0)
     });
@@ -712,7 +831,6 @@ fn encode_segment_to_pkt_file(
     let mut last_kept_pts: i64 = -100_000;
     let mut kept_count: u64 = 0;
     let mut fed_count: u64 = 0;
-    let mut nref_skipped: u64 = 0;
     let mut d_info = AMediaCodecBufferInfo::default();
     let mut last_preview_weak: Option<Weak<DecodedVideoFrame>> = None;
 
@@ -733,8 +851,6 @@ fn encode_segment_to_pkt_file(
             if ptr.is_null() || cap == 0 {
                 break;
             }
-
-            // Skip droppable H.264 non-reference B-frames BEFORE feeding the SW decoder!
             loop {
                 let sample_pts = unsafe { (api.extractor_get_sample_time)(extractor) };
                 let sz = if end_us > 0 && sample_pts >= end_us {
@@ -758,7 +874,6 @@ fn encode_segment_to_pkt_file(
                 }
                 let pkt_bytes = unsafe { core::slice::from_raw_parts(ptr, sz as usize) };
                 if is_avc && fed_count > 0 && is_droppable_h264_non_ref(pkt_bytes) {
-                    nref_skipped += 1;
                     unsafe {
                         let _ = (api.extractor_advance)(extractor);
                     }
@@ -789,7 +904,6 @@ fn encode_segment_to_pkt_file(
         let td_us = ticks_to_ns(read_ticks().saturating_sub(td0)) / 1_000;
         if out_idx >= 0 {
             klog::record_stage_us("PXY_DEC_OK", td_us);
-
             let is_eos = (d_info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
             let pts = d_info.presentation_time_us;
             let in_window = pts >= start_us && (end_us <= 0 || pts < end_us);
@@ -817,36 +931,46 @@ fn encode_segment_to_pkt_file(
                 klog::record_stage_us("PXY_ACQ", ta_us);
 
                 if !acquired.is_null() {
-                    let ttx0 = read_ticks();
-                    let want_preview = gpu_preview_enabled && (kept_count == 1 || kept_count % 15 == 0);
-                    let msg = if want_preview {
-                        if let Some((ref sink, ref wake, pgen)) = preview_opt {
-                            if let Some(df) = DecodedVideoFrame::from_aimage(
-                                api,
-                                acquired,
-                                pgen,
-                                pts,
-                                src_w.max(64) as u32,
-                                src_h.max(64) as u32,
-                                rot_deg,
-                                true,
-                            ) {
-                                let arc_f = Arc::new(df);
-                                last_preview_weak = Some(Arc::downgrade(&arc_f));
-                                if let Ok(mut g) = sink.lock() {
-                                    *g = Some(Arc::clone(&arc_f));
+                    let want_preview = kept_count == 1 || kept_count % 15 == 0;
+                    let pgen = preview_opt.as_ref().map(|x| x.2).unwrap_or(my_gen);
+                    let msg = if use_gpu_surface || (want_preview && preview_opt.is_some()) {
+                        if let Some(df) = DecodedVideoFrame::from_aimage(
+                            api,
+                            acquired,
+                            pgen,
+                            pts,
+                            src_w.max(64) as u32,
+                            src_h.max(64) as u32,
+                            rot_deg,
+                            dec_is_sw,
+                        ) {
+                            let arc_f = Arc::new(df);
+                            if want_preview {
+                                if let Some((ref sink, ref wake, _)) = preview_opt {
+                                    last_preview_weak = Some(Arc::downgrade(&arc_f));
+                                    if let Ok(mut g) = sink.lock() {
+                                        *g = Some(Arc::clone(&arc_f));
+                                    }
+                                    wake.store(true, Ordering::Release);
                                 }
-                                wake.store(true, Ordering::Release);
-                                ProxyFrame::Shared(arc_f)
-                            } else {
-                                ProxyFrame::Owned { api, img: acquired, pts_us: pts }
                             }
+                            ProxyFrame::Shared(arc_f)
                         } else {
-                            ProxyFrame::Owned { api, img: acquired, pts_us: pts }
+                            ProxyFrame::Owned {
+                                api,
+                                img: acquired,
+                                pts_us: pts,
+                            }
                         }
                     } else {
-                        ProxyFrame::Owned { api, img: acquired, pts_us: pts }
+                        ProxyFrame::Owned {
+                            api,
+                            img: acquired,
+                            pts_us: pts,
+                        }
                     };
+
+                    let ttx0 = read_ticks();
                     let sent = tx.send(msg);
                     let ttx_us = ticks_to_ns(read_ticks().saturating_sub(ttx0)) / 1_000;
                     klog::record_stage_us("PXY_TX_BLK", ttx_us);
@@ -855,12 +979,10 @@ fn encode_segment_to_pkt_file(
                     }
                 }
             }
-
             if is_eos {
                 dec_out_eos = true;
             }
         } else {
-            // Track ALL hidden decoder wait time so KTrace accounts for 100% of wall time!
             klog::record_stage_us("PXY_DEC_WT", td_us);
             if out_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER && dec_in_eos {
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -871,7 +993,7 @@ fn encode_segment_to_pkt_file(
     drop(tx);
     let (enc_frames, csd0) = enc_thread.join().unwrap_or((0, Vec::new()));
 
-    // CRITICAL SAFETY GATE: release any preview AImage held by Vulkan BEFORE deleting AImageReader!
+    // Safe fence: ensure UI Vulkan thread releases any preview AImage BEFORE deleting AImageReader
     if let Some((ref sink, ref wake, pgen)) = preview_opt {
         if let Ok(mut g) = sink.lock() {
             if g.as_ref().is_some_and(|f| f.video_gen == pgen) {
@@ -890,6 +1012,11 @@ fn encode_segment_to_pkt_file(
     unsafe {
         let _ = (api.codec_stop)(enc);
         let _ = (api.codec_delete)(enc);
+        if !enc_win.is_null() {
+            if let Some(rel) = api.native_window_release {
+                rel(enc_win);
+            }
+        }
         let _ = (api.codec_stop)(dec);
         let _ = (api.codec_delete)(dec);
         (api.image_reader_delete)(reader);
@@ -904,23 +1031,23 @@ fn encode_segment_to_pkt_file(
     Ok(SegmentResult {
         pkt_path,
         enc_frames,
-        nref_skipped,
+        used_gpu: use_gpu_surface,
         csd0,
     })
 }
 
-fn find_split_keyframes_us(
+fn find_split_keyframe_us(
     api: &'static MediaNdkApi,
     src_fd: i32,
     file_size: i64,
-) -> (i32, i32, i32, i64, i64, i64) {
+) -> (i32, i32, i32, i64, i64) {
     let ext = unsafe { (api.extractor_new)() };
     if ext.is_null() {
-        return (1920, 1080, 0, 10_000_000, 0, 0);
+        return (1920, 1080, 0, 10_000_000, 0);
     }
     if unsafe { (api.extractor_set_data_source_fd)(ext, src_fd, 0, file_size) } != 0 {
         unsafe { (api.extractor_delete)(ext) };
-        return (1920, 1080, 0, 10_000_000, 0, 0);
+        return (1920, 1080, 0, 10_000_000, 0);
     }
 
     let n = unsafe { (api.extractor_get_track_count)(ext) };
@@ -955,20 +1082,7 @@ fn find_split_keyframes_us(
     }
 
     let mut split1 = 0i64;
-    let mut split2 = 0i64;
-    if found && dur >= 6_000_000 {
-        unsafe {
-            let _ = (api.extractor_seek_to)(ext, (dur * 38) / 100, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
-            let k1 = (api.extractor_get_sample_time)(ext);
-            let _ = (api.extractor_seek_to)(ext, (dur * 74) / 100, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
-            let k2 = (api.extractor_get_sample_time)(ext);
-            if k1 > 1_000_000 && k2 > k1 + 1_000_000 && k2 < dur - 1_000_000 {
-                split1 = k1;
-                split2 = k2;
-            }
-        }
-    }
-    if split1 == 0 && found && dur >= 4_000_000 {
+    if found && dur >= 4_000_000 {
         unsafe {
             let _ = (api.extractor_seek_to)(ext, dur / 2, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
             let k1 = (api.extractor_get_sample_time)(ext);
@@ -979,7 +1093,7 @@ fn find_split_keyframes_us(
     }
 
     unsafe { (api.extractor_delete)(ext) };
-    (w.max(64), h.max(64), rot, dur.max(100_000), split1, split2)
+    (w.max(64), h.max(64), rot, dur.max(100_000), split1)
 }
 
 fn mux_segments_to_mp4(
@@ -1118,7 +1232,7 @@ fn mux_segments_to_mp4(
 pub fn build_720p_hw_proxy(
     src_fd0: i32,
     src_fd1: i32,
-    src_fd2: i32,
+    _src_fd2: i32,
     file_size: i64,
     out_path: PathBuf,
     proxy_gen: Arc<AtomicU64>,
@@ -1134,8 +1248,7 @@ pub fn build_720p_hw_proxy(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let (src_w, src_h, rot_deg, dur_us, split1, split2) =
-        find_split_keyframes_us(api, src_fd0, file_size);
+    let (src_w, src_h, rot_deg, dur_us, split1) = find_split_keyframe_us(api, src_fd0, file_size);
     let (dst_w, dst_h) = compute_turbo_proxy_dims(src_w as u32, src_h as u32);
     let est_frames = ((dur_us as f64 / 1e6) * 30.0).max(10.0) as u64;
     let shared_done = Arc::new(AtomicU64::new(0));
@@ -1143,70 +1256,20 @@ pub fn build_720p_hw_proxy(
 
     let seg0_path = out_path.with_extension("seg0.pkt");
     let seg1_path = out_path.with_extension("seg1.pkt");
-    let seg2_path = out_path.with_extension("seg2.pkt");
     let p_opt = Some((preview_sink, dirty_wake, preview_gen));
 
-    // 3-Way Weighted Parallel GOP Split (saturates Big0 + Big1 + 6x LITTLE simultaneously!)
-    let segs: Vec<SegmentResult> = if split1 > 0 && split2 > split1 && src_fd1 >= 0 && src_fd2 >= 0 {
+    // Optimal 2x-GOP Heterogeneous Split (1 Big + 3 LITTLE per decoder + Native Vulkan GPU 4x4 Surface Downscale)
+    let segs: Vec<SegmentResult> = if split1 > 0 && src_fd1 >= 0 {
         klog::log(
             KLevel::Info,
             "PROXY",
             &format!(
-                "3x-GOP Turbo Proxy START: {}x{} -> {}x{} | splits@{:.2}s/{:.2}s + 1-row scale",
+                "2x-GOP CPU+Vulkan-GPU Proxy START: {}x{} -> {}x{} | split@{:.2}s",
                 src_w,
                 src_h,
                 dst_w,
                 dst_h,
-                split1 as f64 / 1e6,
-                split2 as f64 / 1e6
-            ),
-        );
-        let (pgen1, done1, pct1, s1p) = (
-            Arc::clone(&proxy_gen),
-            Arc::clone(&shared_done),
-            Arc::clone(&progress_pct),
-            seg1_path.clone(),
-        );
-        let (pgen2, done2, pct2, s2p) = (
-            Arc::clone(&proxy_gen),
-            Arc::clone(&shared_done),
-            Arc::clone(&progress_pct),
-            seg2_path.clone(),
-        );
-
-        let h1 = std::thread::spawn(move || {
-            encode_segment_to_pkt_file(
-                1, src_fd1, file_size, split1, split2, dst_w, dst_h, s1p, pgen1, my_gen, done1, est_frames, pct1, None,
-            )
-        });
-        let h2 = std::thread::spawn(move || {
-            encode_segment_to_pkt_file(
-                2, src_fd2, file_size, split2, 0, dst_w, dst_h, s2p, pgen2, my_gen, done2, est_frames, pct2, None,
-            )
-        });
-        let r0 = encode_segment_to_pkt_file(
-            0, src_fd0, file_size, 0, split1, dst_w, dst_h, seg0_path.clone(),
-            Arc::clone(&proxy_gen), my_gen, Arc::clone(&shared_done), est_frames, Arc::clone(&progress_pct), p_opt,
-        );
-        let r1 = h1.join().unwrap_or_else(|_| Err("seg1 panicked".to_string()));
-        let r2 = h2.join().unwrap_or_else(|_| Err("seg2 panicked".to_string()));
-        match (r0, r1, r2) {
-            (Ok(s0), Ok(s1), Ok(s2)) => vec![s0, s1, s2],
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                let _ = std::fs::remove_file(&seg0_path);
-                let _ = std::fs::remove_file(&seg1_path);
-                let _ = std::fs::remove_file(&seg2_path);
-                progress_pct.store(255, Ordering::Relaxed);
-                return Err(e);
-            }
-        }
-    } else if split1 > 0 && src_fd1 >= 0 {
-        klog::log(
-            KLevel::Info,
-            "PROXY",
-            &format!(
-                "2x-GOP Independent-FD Proxy START: {}x{} -> {}x{} | split@{:.2}s + live preview",
-                src_w, src_h, dst_w, dst_h, split1 as f64 / 1e6
+                split1 as f64 / 1e6
             ),
         );
         let (pgen1, done1, pct1, s1p) = (
@@ -1238,28 +1301,16 @@ pub fn build_720p_hw_proxy(
         klog::log(
             KLevel::Info,
             "PROXY",
-            &format!("1x Safe-FD Proxy START: {}x{} -> {}x{} + live preview", src_w, src_h, dst_w, dst_h),
+            &format!("1x CPU+Vulkan-GPU Proxy START: {}x{} -> {}x{}", src_w, src_h, dst_w, dst_h),
         );
         let s0 = encode_segment_to_pkt_file(
-            0,
-            src_fd0,
-            file_size,
-            0,
-            0,
-            dst_w,
-            dst_h,
-            seg0_path.clone(),
-            Arc::clone(&proxy_gen),
-            my_gen,
-            Arc::clone(&shared_done),
-            est_frames,
-            Arc::clone(&progress_pct),
-            p_opt,
+            0, src_fd0, file_size, 0, 0, dst_w, dst_h, seg0_path.clone(),
+            Arc::clone(&proxy_gen), my_gen, Arc::clone(&shared_done), est_frames, Arc::clone(&progress_pct), p_opt,
         )?;
         vec![s0]
     };
 
-    let total_nref_skipped: u64 = segs.iter().map(|s| s.nref_skipped).sum();
+    let all_gpu = segs.iter().all(|s| s.used_gpu);
     let mux_res = mux_segments_to_mp4(api, &out_path, dst_w, dst_h, rot_deg, &segs);
     for s in &segs {
         let _ = std::fs::remove_file(&s.pkt_path);
@@ -1288,8 +1339,9 @@ pub fn build_720p_hw_proxy(
         KLevel::Info,
         "PROXY",
         &format!(
-            "DONE {}x-GOP 540p HW Proxy: {written}f ({sz_mb:.1}MB, nref_skip={total_nref_skipped}) in {sec:.2}s ({:.1} fps)",
+            "DONE {}x-GOP {} Proxy: {written}f ({sz_mb:.1}MB) in {sec:.2}s ({:.1} fps)",
             segs.len(),
+            if all_gpu { "VULKAN-GPU+VPU" } else { "CPU+VPU" },
             written as f64 / sec.max(0.01)
         ),
     );

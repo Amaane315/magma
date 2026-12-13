@@ -16,6 +16,7 @@ pub const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
 
 pub const COLOR_FORMAT_YUV420_PLANAR: i32 = 19;
 pub const COLOR_FORMAT_YUV420_SEMIPLANAR: i32 = 21;
+pub const COLOR_FORMAT_SURFACE: i32 = 0x7F00_0789; // 2130708361 (MediaCodec Surface input)
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -75,6 +76,8 @@ pub struct MediaNdkApi {
     pub codec_create_encoder_by_type: unsafe extern "C" fn(*const c_char) -> *mut c_void,
     pub codec_create_by_name: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
     pub codec_configure: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, u32) -> i32,
+    pub codec_create_input_surface: Option<unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>,
+    pub codec_signal_end_of_input_stream: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     pub codec_start: unsafe extern "C" fn(*mut c_void) -> i32,
     pub codec_stop: unsafe extern "C" fn(*mut c_void) -> i32,
     pub codec_flush: unsafe extern "C" fn(*mut c_void) -> i32,
@@ -112,6 +115,7 @@ pub struct MediaNdkApi {
 
     pub ahb_describe: unsafe extern "C" fn(*const c_void, *mut AHardwareBufferDesc),
     pub ahb_get_id: Option<unsafe extern "C" fn(*const c_void, *mut u64) -> i32>,
+    pub native_window_release: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
 unsafe impl Send for MediaNdkApi {}
@@ -175,6 +179,8 @@ pub fn media_api() -> Result<&'static MediaNdkApi, &'static str> {
                 codec_create_encoder_by_type: load_sym(lib_media, c"AMediaCodec_createEncoderByType")?,
                 codec_create_by_name: load_opt_sym(lib_media, c"AMediaCodec_createCodecByName"),
                 codec_configure: load_sym(lib_media, c"AMediaCodec_configure")?,
+                codec_create_input_surface: load_opt_sym(lib_media, c"AMediaCodec_createInputSurface"),
+                codec_signal_end_of_input_stream: load_opt_sym(lib_media, c"AMediaCodec_signalEndOfInputStream"),
                 codec_start: load_sym(lib_media, c"AMediaCodec_start")?,
                 codec_stop: load_sym(lib_media, c"AMediaCodec_stop")?,
                 codec_flush: load_sym(lib_media, c"AMediaCodec_flush")?,
@@ -212,6 +218,7 @@ pub fn media_api() -> Result<&'static MediaNdkApi, &'static str> {
 
                 ahb_describe: load_sym(lib_android, c"AHardwareBuffer_describe")?,
                 ahb_get_id: load_opt_sym(lib_android, c"AHardwareBuffer_getId"),
+                native_window_release: load_opt_sym(lib_android, c"ANativeWindow_release"),
             })
         })();
 

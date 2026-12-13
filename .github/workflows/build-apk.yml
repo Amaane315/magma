@@ -102,7 +102,10 @@ jobs:
           glslangValidator -V "$SH/sdf_ui.frag" -o "$SH/sdf_ui_frag.spv"
           glslangValidator -V "$SH/video_quad.vert" -o "$SH/video_quad_vert.spv"
           glslangValidator -V "$SH/video_quad.frag" -o "$SH/video_quad_frag.spv"
-          ls -lh "$SH"/*.spv
+          MSH="engine/ve-media/shaders"
+          glslangValidator -V "$MSH/proxy_scale.vert" -o "$MSH/proxy_scale_vert.spv"
+          glslangValidator -V "$MSH/proxy_scale.frag" -o "$MSH/proxy_scale_frag.spv"
+          ls -lh "$SH"/*.spv "$MSH"/*.spv
 
       - name: Compile Magma Native Engine (Android 9–17+ arm64-v8a, 16KB Aligned)
         working-directory: engine

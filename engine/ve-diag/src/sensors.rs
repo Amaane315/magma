@@ -1,7 +1,7 @@
 use crate::klog::{self, KLevel};
 use std::fs;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use ve_hal::timer::{read_ticks, ticks_to_ns};
 
 #[derive(Clone, Copy, Default)]
@@ -10,9 +10,9 @@ pub struct HardwareSensors {
     pub big_mhz: u32,
     pub temp_c: f32,
     pub gpu_busy_pct: i32,
-    pub priv_dirty_mb: f32, // iOS phys_footprint equivalent (real private app RAM)
-    pub pss_mb: f32,        // Proportional set size
-    pub rss_mb: f32,        // Total resident (includes shared Android/driver .so)
+    pub priv_dirty_mb: f32,
+    pub pss_mb: f32,
+    pub rss_mb: f32,
     pub swap_mb: f32,
     pub proc_cpu_pct: f32,
     pub threads: u32,
@@ -24,6 +24,9 @@ static TEMP_PATH: OnceLock<Option<String>> = OnceLock::new();
 static LAST_MAJFLT: AtomicU64 = AtomicU64::new(0);
 static LAST_PROC_JIFFIES: AtomicU64 = AtomicU64::new(0);
 static LAST_SAMPLE_TICKS: AtomicU64 = AtomicU64::new(0);
+static CORE_LIT: AtomicUsize = AtomicUsize::new(0);
+static CORE_BIG: AtomicUsize = AtomicUsize::new(6);
+static CACHED: OnceLock<Mutex<HardwareSensors>> = OnceLock::new();
 
 fn discover_temp_path() -> Option<String> {
     let mut fallback: Option<String> = None;
@@ -97,7 +100,6 @@ fn read_gpu_busy() -> i32 {
     -1
 }
 
-/// Parses /proc/self/smaps_rollup for iOS-style phys_footprint (Private_Dirty + SwapPss)
 fn read_smaps_footprint() -> (f32, f32, f32) {
     let Ok(s) = fs::read_to_string("/proc/self/smaps_rollup") else {
         return (0.0, 0.0, 0.0);
@@ -150,7 +152,7 @@ fn read_rss_mb() -> f32 {
     0.0
 }
 
-pub fn sample_sensors(little_core: usize, big_core: usize) -> HardwareSensors {
+fn sample_sensors_blocking(little_core: usize, big_core: usize) -> HardwareSensors {
     let (threads, maj_faults, min_faults, cur_jiffies) = read_proc_stat();
     let prev_maj = LAST_MAJFLT.swap(maj_faults, Ordering::Relaxed);
     if prev_maj > 0 && maj_faults > prev_maj {
@@ -167,7 +169,7 @@ pub fn sample_sensors(little_core: usize, big_core: usize) -> HardwareSensors {
     let proc_cpu_pct = if prev_ticks > 0 && cur_jiffies >= prev_jiffies {
         let dt_sec = ticks_to_ns(now_ticks.saturating_sub(prev_ticks)) as f64 / 1e9;
         let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
-        if dt_sec > 0.05 {
+        if dt_sec > 0.1 {
             (((cur_jiffies - prev_jiffies) as f64 / clk_tck) / dt_sec * 100.0).clamp(0.0, 800.0) as f32
         } else {
             0.0
@@ -193,4 +195,30 @@ pub fn sample_sensors(little_core: usize, big_core: usize) -> HardwareSensors {
         maj_faults,
         min_faults,
     }
+}
+
+/// Non-blocking O(1) cached hardware sensor read!
+/// All /proc/self/smaps_rollup & /sys reads run off the Main UI thread at 1Hz -> 0 VSync stalls & accurate ProcCPU%.
+pub fn sample_sensors(little_core: usize, big_core: usize) -> HardwareSensors {
+    CORE_LIT.store(little_core, Ordering::Relaxed);
+    CORE_BIG.store(big_core, Ordering::Relaxed);
+    let cache = CACHED.get_or_init(|| {
+        let m = Mutex::new(HardwareSensors::default());
+        std::thread::spawn(|| {
+            klog::set_thread_name("magma-sns");
+            loop {
+                let lit = CORE_LIT.load(Ordering::Relaxed);
+                let big = CORE_BIG.load(Ordering::Relaxed);
+                let fresh = sample_sensors_blocking(lit, big);
+                if let Some(cm) = CACHED.get() {
+                    if let Ok(mut g) = cm.lock() {
+                        *g = fresh;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+            }
+        });
+        m
+    });
+    cache.lock().map(|g| *g).unwrap_or_default()
 }

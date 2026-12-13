@@ -110,15 +110,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 statusBarView.setText(st);
             }
 
-            if (!hudOpen) {
-                String sideInfo = nativeEditorAction(29, 0f);
-                if (!sideInfo.equals(lastSideText)) {
-                    lastSideText = sideInfo;
-                    int sep = sideInfo.indexOf("|||");
-                    if (sep > 0) {
+            String sideInfo = nativeEditorAction(29, 0f);
+            if (!sideInfo.equals(lastSideText)) {
+                lastSideText = sideInfo;
+                int sep = sideInfo.indexOf("|||");
+                if (sep > 0) {
+                    if (!hudOpen) {
                         leftCardView.setText(sideInfo.substring(0, sep));
-                        rightCardView.setText(sideInfo.substring(sep + 3));
                     }
+                    rightCardView.setText(sideInfo.substring(sep + 3));
                 }
             }
 
@@ -603,12 +603,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hudView.setTextColor(Color.parseColor("#7CFFB2"));
         hudView.setBackground(makePillBg("#E608090C", "#2A4A38", 12f));
         hudView.setTypeface(Typeface.MONOSPACE);
-        hudView.setTextSize(8.0f);
-        hudView.setPadding(12, 8, 12, 8);
+        hudView.setTextSize(6.6f);
+        hudView.setPadding(8, 6, 8, 6);
         hudView.setVisibility(View.GONE);
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
-        hudLp.setMargins(10, topSafe + 4, 10, 0);
+                Math.round(screenW * 0.275f), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+        hudLp.setMargins(8, topSafe + 4, 0, 0);
         root.addView(hudView, hudLp);
 
         // === 6. Toggleable Kernel v6 KTrace Console ===
