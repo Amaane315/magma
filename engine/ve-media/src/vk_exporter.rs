@@ -103,7 +103,6 @@ pub struct VulkanExportRenderer {
     cmds: [vk::CommandBuffer; SLOTS],
     fences: [vk::Fence; SLOTS],
     slot_busy: [bool; SLOTS],
-    slot_submit_ticks: [u64; SLOTS],
     slot_frames: [[Option<Arc<DecodedVideoFrame>>; 2]; SLOTS],
 
     lin_sampler: vk::Sampler,
@@ -789,7 +788,6 @@ impl VulkanExportRenderer {
             cmds,
             fences,
             slot_busy: [false; SLOTS],
-            slot_submit_ticks: [0; SLOTS],
             slot_frames: [[None, None], [None, None]],
             lin_sampler,
             rp_rgba8,
@@ -1232,7 +1230,6 @@ impl VulkanExportRenderer {
             self.slot_frames[slot] = [None, None];
         }
 
-        self.slot_submit_ticks[slot] = read_ticks();
         self.frame_seq = self.frame_seq.wrapping_add(1);
 
         let (prev_img, prev_view, prev_init, prev_changed) = self.prepare_ahb(prev_frame)?;
@@ -1317,7 +1314,7 @@ impl VulkanExportRenderer {
             (curr_frame.width as f32, curr_frame.height as f32)
         };
         let src_ar = disp_w / disp_h.max(1.0);
-        let dst_ar = self.dst_w as f32 / self.dst_h.max(1.0);
+        let dst_ar = self.dst_w as f32 / self.dst_h.max(1) as f32;
         let (fit_x, fit_y) = if src_ar > dst_ar { (1.0, dst_ar / src_ar) } else { (src_ar / dst_ar, 1.0) };
 
         let auto_uv = curr_frame.is_sw_decoder

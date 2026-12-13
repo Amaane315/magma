@@ -308,11 +308,11 @@ fn open_best_bytebuffer_encoder(
             // then scale to cfg_fps timestamps so muxed output hits exact target playback Mbps!
             let is_sw = explicit_name.is_some();
             let max_play_mbps = if is_sw {
-                if target_fps > 60 { 24 } else { 32 }
+                if target_fps > 60 { 18 } else { 28 }
             } else if target_fps > 60 {
-                if codec_hevc { 38 } else { 44 }
+                if codec_hevc { 26 } else { 32 }
             } else {
-                55
+                50
             };
             let eff_play_mbps = bitrate_mbps.clamp(4, max_play_mbps);
             let enc_mbps = ((eff_play_mbps as f64) * (cfg_fps as f64 / target_fps.max(1) as f64))
@@ -899,7 +899,7 @@ fn run_export_job(
             if let Some((ref prev, prev_tl_pts)) = prev_item {
                 let span = (curr_tl_pts - prev_tl_pts).max(1);
                 let mut emitted = 0u32;
-                while next_out_pts_us <= curr_tl_pts + (frame_step_us / 3) && emitted < 6 {
+                while next_out_pts_us <= curr_tl_pts + (frame_step_us / 3) && emitted < 8 {
                     let t = ((next_out_pts_us - prev_tl_pts) as f32 / span as f32).clamp(0.0, 1.0);
                     let res = submit_pipelined(
                         &mut vk,
