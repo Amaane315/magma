@@ -952,7 +952,7 @@ impl TimelineState {
                             g.playing = false;
                             should_unload = true;
                         } else if was_empty && !g.clips.is_empty() {
-                            if let Some(ref rm) = g.retained_media {
+                            if let Some(rm) = g.retained_media.as_ref() {
                                 reattach_args = Some((rm.vid_fd, rm.aud_fd, rm.name.clone(), rm.width, rm.height));
                             }
                         }
@@ -976,7 +976,7 @@ impl TimelineState {
                             g.playing = false;
                             should_unload = true;
                         } else if was_empty && !g.clips.is_empty() {
-                            if let Some(ref rm) = g.retained_media {
+                            if let Some(rm) = g.retained_media.as_ref() {
                                 reattach_args = Some((rm.vid_fd, rm.aud_fd, rm.name.clone(), rm.width, rm.height));
                             }
                         }

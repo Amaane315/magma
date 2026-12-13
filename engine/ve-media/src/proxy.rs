@@ -258,6 +258,7 @@ fn downscale_aimage_cpu_fallback(
 struct ChunkResult {
     gop_idx: usize,
     pkt_path: PathBuf,
+    #[allow(dead_code)]
     enc_frames: u64,
     used_gpu: bool,
     csd0: Vec<u8>,
@@ -608,7 +609,7 @@ where
                                         if g.is_empty() { *g = csd0.clone(); }
                                     }
                                 }
-                            } else if let Some(ref mut writer) = writer_opt {
+                            } else if let Some(writer) = writer_opt {
                                 let pts_write = if override_pts {
                                     let p = pts_fifo.pop_front().unwrap_or(*last_out_pts + 16_666);
                                     *last_out_pts = p;
@@ -636,7 +637,7 @@ where
 
         while let Ok(frame) = rx.recv() {
             if pgen_enc.load(Ordering::Relaxed) != my_gen { break; }
-            if let ProxyFrame::SwitchChunk { next_pkt_path, request_idr, ack } = frame {
+            if let ProxyFrame::SwitchChunk { ref next_pkt_path, request_idr, ref ack } = frame {
                 if let Some(ref mut sc) = scaler_opt {
                     sc.wait_idle_and_release_frames();
                 }
