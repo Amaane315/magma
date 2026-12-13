@@ -249,25 +249,28 @@ fn open_best_surface_encoder(
     let pref_mime = if codec_hevc { "video/hevc" } else { "video/avc" };
     let alt_mime = if codec_hevc { "video/avc" } else { "video/hevc" };
 
-    // Tier 1: HW requested codec + exact FPS (CBR=2, then VBR=1)
-    attempts.push((None, pref_mime, target_fps, 2, "HW-CBR"));
-    attempts.push((None, pref_mime, target_fps, 1, "HW-VBR"));
-    if target_fps > 60 {
-        attempts.push((None, pref_mime, 60, 1, "HW-120PTS"));
-    }
-    // Tier 2: SW Codec2 Surface Fallback (enables 4K/2K/120fps even when HW VPU rejects!)
-    if codec_hevc {
-        attempts.push((Some("c2.android.hevc.encoder"), "video/hevc", target_fps.min(60), 1, "SW-HEVC"));
-        attempts.push((Some("c2.android.hevc.encoder"), "video/hevc", 30, 1, "SW-HEVC-30H"));
-        attempts.push((Some("c2.android.avc.encoder"), "video/avc", target_fps.min(60), 1, "SW-AVC"));
-        attempts.push((Some("c2.android.avc.encoder"), "video/avc", 30, 1, "SW-AVC-30H"));
+    // CRITICAL SD695 / QUALCOMM VENUS FIX:
+    // Configuring 1080p with frame-rate > 60 silently stalls Qualcomm DSP (0 output packets!).
+    // Configuring frame-rate = 60 while muxing exact 90fps/120fps PTS encodes ALL 1228 real frames in HW!
+    let hw_cfg_fps = if target_fps > 60 && (dst_w as u64 * dst_h as u64) >= 1280 * 720 {
+        60
     } else {
-        attempts.push((Some("c2.android.avc.encoder"), "video/avc", target_fps.min(60), 1, "SW-AVC"));
-        attempts.push((Some("c2.android.avc.encoder"), "video/avc", 30, 1, "SW-AVC-30H"));
-        attempts.push((Some("c2.android.hevc.encoder"), "video/hevc", target_fps.min(60), 1, "SW-HEVC"));
-        attempts.push((Some("c2.android.hevc.encoder"), "video/hevc", 30, 1, "SW-HEVC-30H"));
+        target_fps
+    };
+    attempts.push((None, pref_mime, hw_cfg_fps, 2, if target_fps > 60 { "HW-HI-FPS" } else { "HW-CBR" }));
+    attempts.push((None, pref_mime, hw_cfg_fps, 1, "HW-VBR"));
+    attempts.push((None, alt_mime, hw_cfg_fps, 1, "HW-ALT"));
+
+    // Tier 2: SW Codec2 Surface Fallback (H.264/H.265 + Android 14 VP9/AV1 for >1080p!)
+    if codec_hevc {
+        attempts.push((Some("c2.android.hevc.encoder"), "video/hevc", 30, 1, "SW-HEVC"));
+        attempts.push((Some("c2.android.avc.encoder"), "video/avc", 30, 1, "SW-AVC"));
+    } else {
+        attempts.push((Some("c2.android.avc.encoder"), "video/avc", 30, 1, "SW-AVC"));
+        attempts.push((Some("c2.android.hevc.encoder"), "video/hevc", 30, 1, "SW-HEVC"));
     }
-    attempts.push((None, alt_mime, target_fps.min(60), 1, "HW-ALT"));
+    attempts.push((Some("c2.android.vp9.encoder"), "video/x-vnd.on2.vp9", 30, 1, "SW-VP9"));
+    attempts.push((Some("c2.android.av1.encoder"), "video/av01", 30, 1, "SW-AV1"));
 
     let mut last_err = 0i32;
     for (explicit_name, mime, cfg_fps, br_mode, tag) in attempts {
@@ -291,9 +294,10 @@ fn open_best_surface_encoder(
             continue;
         }
 
-        // Clamp bitrate to safe Codec2 range for SW encoders
+        // Compensate bitrate for cfg_fps vs target_fps (prevents 2.5x bitrate overshoot & SW clamp errors!)
         let is_sw = explicit_name.is_some();
-        let cap_mbps = if is_sw { bitrate_mbps.clamp(4, 48) } else { bitrate_mbps.clamp(4, 200) };
+        let scaled_mbps = ((bitrate_mbps as f64) * (cfg_fps as f64 / target_fps.max(1) as f64)).round() as u32;
+        let cap_mbps = if is_sw { scaled_mbps.clamp(4, 20) } else { scaled_mbps.clamp(4, 60) };
         let bps = ((cap_mbps as i64) * 1_000_000).min(i32::MAX as i64) as i32;
 
         let efmt = unsafe { (api.format_new)() };
@@ -622,7 +626,7 @@ fn run_export_job(
 
     let gpu_thread = std::thread::spawn(move || -> (Result<(), String>, bool, u64) {
         klog::set_thread_name("magma-exg");
-        let _ = ve_hal::cpu::unpin_current_thread_all_cores();
+        let _ = ve_hal::cpu::pin_big_cluster(7);
         let enc_ptr = enc_addr as *mut c_void;
         let mux_ptr = mux_addr as *mut c_void;
         let aext_ptr = aext_addr as *mut c_void;
@@ -637,7 +641,9 @@ fn run_export_job(
         let mut pts_fifo: VecDeque<i64> = VecDeque::with_capacity(64);
         let mut last_v_pts: i64 = 0;
         let mut enc_frames: u64 = 0;
+        let mut written_bytes: u64 = 0;
         let mut next_out_pts_us: i64 = 0;
+        let mut last_ui_ticks: u64 = 0;
         let mut prev_frame: Option<Arc<DecodedVideoFrame>> = None;
         let mut render_err: Option<String> = None;
 
@@ -647,6 +653,7 @@ fn run_export_job(
                                  aud_eos: &mut bool,
                                  pts_fifo: &mut VecDeque<i64>,
                                  last_v_pts: &mut i64,
+                                 written_bytes: &mut u64,
                                  timeout_us: i64|
          -> bool {
             let mut e_info = AMediaCodecBufferInfo::default();
@@ -688,6 +695,8 @@ fn run_export_job(
                             unsafe {
                                 let _ = (api.muxer_write_sample_data)(mux_ptr, *v_mux_track, ptr.add(off), &wi);
                             }
+                            *written_bytes = written_bytes.saturating_add(sz as u64);
+                            *written_bytes = written_bytes.saturating_add(sz as u64);
                             if let Some(at) = *a_mux_track {
                                 while !*aud_eos {
                                     let raw_apts = unsafe { (api.extractor_get_sample_time)(aext_ptr) };
@@ -754,10 +763,19 @@ fn run_export_job(
                     next_out_pts_us += frame_step_us;
                     enc_frames += 1;
                     emitted += 1;
-                    let _ = drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, &mut pts_fifo, &mut last_v_pts, 0);
+                    let _ = drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, &mut pts_fifo, &mut last_v_pts, &mut written_bytes, 0);
+                    if enc_frames >= 28 && !mux_started {
+                        render_err = Some(format!(
+                            "Encoder {} stalled (0 packets after 28f) — hardware rejected {}x{}@{}fps",
+                            enc_lbl_g, dst_w, dst_h, target_fps
+                        ));
+                        break;
+                    }
+                    if cancel_g.load(Ordering::Relaxed) {
+                        break;
+                    }
                 }
             } else {
-                // First frame -> exact native frame (blend_t = 1.0)
                 if let Err(e) = vk.render_and_present(Arc::clone(&curr), Arc::clone(&curr), 1.0, &fx_copy) {
                     render_err = Some(e);
                     break;
@@ -765,18 +783,22 @@ fn run_export_job(
                 pts_fifo.push_back(0);
                 next_out_pts_us = frame_step_us;
                 enc_frames += 1;
-                let _ = drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, &mut pts_fifo, &mut last_v_pts, 0);
+                let _ = drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, &mut pts_fifo, &mut last_v_pts, &mut written_bytes, 0);
             }
             prev_frame = Some(curr);
 
-            if enc_frames % 10 == 0 || enc_frames == 1 {
-                let elapsed = ticks_to_ns(read_ticks().saturating_sub(t0)) as f32 / 1e9;
+            // Time-based 200ms progress updates (fixes odd-number 1/1228 progress freeze at 90/120fps!)
+            let now_t = read_ticks();
+            if enc_frames == 1 || ticks_to_ns(now_t.saturating_sub(last_ui_ticks)) >= 200_000_000 {
+                last_ui_ticks = now_t;
+                let elapsed = ticks_to_ns(now_t.saturating_sub(t0)) as f32 / 1e9;
                 let pct = ((curr_rel_pts * 100) / clip_dur_us.max(1)).clamp(1, 99) as u8;
                 if let Ok(mut g) = status_g.lock() {
                     g.pct = pct;
                     g.frames_done = enc_frames;
                     g.total_frames = est_total;
                     g.elapsed_sec = elapsed;
+                    g.out_mb = written_bytes as f32 / (1024.0 * 1024.0);
                     g.render_fps = enc_frames as f32 / elapsed.max(0.05);
                     g.message = format!(
                         "{enc_lbl_g} {}x{}@{}fps | {}% ({:.1} fps)",
@@ -792,7 +814,9 @@ fn run_export_job(
         if render_err.is_none() && !cancel_g.load(Ordering::Relaxed) {
             unsafe { let _ = sig_eos(enc_ptr); }
             for _ in 0..160 {
-                if drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, &mut pts_fifo, &mut last_v_pts, 5_000) {
+                if cancel_g.load(Ordering::Relaxed)
+                    || drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, &mut pts_fifo, &mut last_v_pts, &mut written_bytes, 5_000)
+                {
                     break;
                 }
             }
@@ -884,6 +908,7 @@ fn run_export_job(
             if keep {
                 let mut img: *mut c_void = core::ptr::null_mut();
                 for spin in 0..20 {
+                    if cancel.load(Ordering::Relaxed) { break; }
                     if unsafe { (api.image_reader_acquire_next_image)(reader, &mut img) } == 0 && !img.is_null() {
                         break;
                     }

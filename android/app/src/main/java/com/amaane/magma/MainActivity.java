@@ -103,8 +103,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private TextView mediaBinText, mediaMetaText;
     private TextView fx3dInspectorText;
     private TextView audioBusText, audioInfoView;
-    private TextView deliverConfigText, deliverQueueText, deliverProbeText;
+    private TextView deliverConfigText, deliverQueueText, deliverProbeText, deliverSpecCard;
     private ProgressBar exportProgressBar;
+    private final java.util.ArrayList<Button> delivCodecBtns = new java.util.ArrayList<>();
+    private final java.util.ArrayList<Button> delivResBtns = new java.util.ArrayList<>();
+    private final java.util.ArrayList<Button> delivFpsBtns = new java.util.ArrayList<>();
+    private final java.util.ArrayList<Button> delivBitBtns = new java.util.ArrayList<>();
 
     private final TextView[] rulerTicks = new TextView[7];
     private ScrollView consoleScroll;
@@ -315,6 +319,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
     }
 
+    private void highlightGroup(java.util.ArrayList<Button> list, int activeIdx) {
+        for (int i = 0; i < list.size(); i++) {
+            boolean on = (i == activeIdx);
+            list.get(i).setBackground(makePanelBg(
+                    on ? "#E6D9581A" : "#CC222632",
+                    on ? "#FFAA66" : "#383A46",
+                    7f));
+        }
+    }
+
     private void refreshDeliverConfigLabel() {
         String resLbl = expShortSide == 4320 ? "8K (4320p)"
                 : (expShortSide == 2160 ? "4K (2160p)"
@@ -324,12 +338,33 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 expHevc ? "H.265 (HEVC)" : "H.264 (AVC)",
                 resLbl, expFps, expBitrateMbps, expIncludeAudio ? "ON (Passthrough)" : "MUTE"
         ));
+        highlightGroup(delivCodecBtns, expHevc ? 1 : 0);
+        int rIdx = expShortSide == 720 ? 0 : (expShortSide == 1080 ? 1 : (expShortSide == 1440 ? 2 : (expShortSide == 2160 ? 3 : 4)));
+        highlightGroup(delivResBtns, rIdx);
+        int fIdx = expFps == 24 ? 0 : (expFps == 30 ? 1 : (expFps == 60 ? 2 : (expFps == 90 ? 3 : 4)));
+        highlightGroup(delivFpsBtns, fIdx);
+        int bIdx = expBitrateMbps <= 24 ? 0 : (expBitrateMbps <= 50 ? 1 : (expBitrateMbps <= 100 ? 2 : 3));
+        highlightGroup(delivBitBtns, bIdx);
+
+        if (deliverSpecCard != null) {
+            String optFlow = expFps > 60 ? "GPU Bidirectional Optical Flow ACTIVE (" + expFps + "fps synthesis)" : "Native Frame Cadence + GPU CAS/ACES/LUT/Wheels";
+            String dstNote = "Gallery -> Movies/Magma/ (Auto-Publish, 0-Byte Protected)";
+            deliverSpecCard.setText(
+                    "PIPELINE : CPU All-8 Decode -> Adreno Vulkan 1.1 Grade -> HW/SW Surface Encode -> MP4
+"
+                  + "MOTION   : " + optFlow + "
+"
+                  + "SOURCE   : Original Master File (Proxy NEVER used for Export!) | Clip: " + lastImportedName + "
+"
+                  + "OUTPUT   : " + dstNote
+            );
+        }
     }
 
     private String probeDeviceEncoders() {
         StringBuilder sb = new StringBuilder("HW + SW ENCODER CAPS:\n");
-        String[] mimes = {"video/avc", "video/hevc"};
-        String[] tags = {"H.264", "H.265"};
+        String[] mimes = {"video/avc", "video/hevc", "video/x-vnd.on2.vp9", "video/av01"};
+        String[] tags = {"H.264", "H.265", "VP9", "AV1"};
         try {
             MediaCodecList mcl = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
             MediaCodecInfo[] infos = mcl.getCodecInfos();
@@ -1086,33 +1121,44 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         dLeft.addView(makeHdr("RENDER SETTINGS", "#F09B28"));
 
         LinearLayout codRow = new LinearLayout(this); codRow.setOrientation(LinearLayout.HORIZONTAL);
-        codRow.addView(makeFlexBtn("H.264", "#CC263848", v -> { expHevc = false; refreshDeliverConfigLabel(); }));
-        codRow.addView(makeFlexBtn("H.265/HEVC", "#CC36264A", v -> { expHevc = true; refreshDeliverConfigLabel(); }));
+        Button cb0 = makeFlexBtn("H.264", "#CC263848", v -> { expHevc = false; refreshDeliverConfigLabel(); });
+        Button cb1 = makeFlexBtn("H.265/HEVC", "#CC36264A", v -> { expHevc = true; refreshDeliverConfigLabel(); });
+        delivCodecBtns.add(cb0); delivCodecBtns.add(cb1);
+        codRow.addView(cb0); codRow.addView(cb1);
         dLeft.addView(codRow);
 
         LinearLayout resRow1 = new LinearLayout(this); resRow1.setOrientation(LinearLayout.HORIZONTAL);
-        resRow1.addView(makeFlexBtn("720p", "#CC222632", v -> { expShortSide = 720; refreshDeliverConfigLabel(); }));
-        resRow1.addView(makeFlexBtn("1080p", "#CC222632", v -> { expShortSide = 1080; refreshDeliverConfigLabel(); }));
-        resRow1.addView(makeFlexBtn("2K", "#CC222632", v -> { expShortSide = 1440; refreshDeliverConfigLabel(); }));
+        Button rb0 = makeFlexBtn("720p", "#CC222632", v -> { expShortSide = 720; refreshDeliverConfigLabel(); });
+        Button rb1 = makeFlexBtn("1080p", "#CC222632", v -> { expShortSide = 1080; refreshDeliverConfigLabel(); });
+        Button rb2 = makeFlexBtn("2K", "#CC222632", v -> { expShortSide = 1440; refreshDeliverConfigLabel(); });
+        resRow1.addView(rb0); resRow1.addView(rb1); resRow1.addView(rb2);
         dLeft.addView(resRow1);
 
         LinearLayout resRow2 = new LinearLayout(this); resRow2.setOrientation(LinearLayout.HORIZONTAL);
-        resRow2.addView(makeFlexBtn("4K", "#CC3A281A", v -> { expShortSide = 2160; refreshDeliverConfigLabel(); }));
-        resRow2.addView(makeFlexBtn("8K", "#CC4A2018", v -> { expShortSide = 4320; expHevc = true; refreshDeliverConfigLabel(); }));
+        Button rb3 = makeFlexBtn("4K", "#CC3A281A", v -> { expShortSide = 2160; refreshDeliverConfigLabel(); });
+        Button rb4 = makeFlexBtn("8K", "#CC4A2018", v -> { expShortSide = 4320; expHevc = true; refreshDeliverConfigLabel(); });
+        delivResBtns.add(rb0); delivResBtns.add(rb1); delivResBtns.add(rb2); delivResBtns.add(rb3); delivResBtns.add(rb4);
+        resRow2.addView(rb3); resRow2.addView(rb4);
         dLeft.addView(resRow2);
 
         LinearLayout fpsRow = new LinearLayout(this); fpsRow.setOrientation(LinearLayout.HORIZONTAL);
-        fpsRow.addView(makeFlexBtn("24", "#CC222632", v -> { expFps = 24; refreshDeliverConfigLabel(); }));
-        fpsRow.addView(makeFlexBtn("30", "#CC222632", v -> { expFps = 30; refreshDeliverConfigLabel(); }));
-        fpsRow.addView(makeFlexBtn("60", "#CC222632", v -> { expFps = 60; refreshDeliverConfigLabel(); }));
-        fpsRow.addView(makeFlexBtn("120", "#CC3A281A", v -> { expFps = 120; refreshDeliverConfigLabel(); }));
+        int[] fpsChoices = {24, 30, 60, 90, 120};
+        for (int fval : fpsChoices) {
+            final int fv = fval;
+            Button fb = makeFlexBtn(String.valueOf(fv), "#CC222632", v -> { expFps = fv; refreshDeliverConfigLabel(); });
+            delivFpsBtns.add(fb);
+            fpsRow.addView(fb);
+        }
         dLeft.addView(fpsRow);
 
         LinearLayout bitRow = new LinearLayout(this); bitRow.setOrientation(LinearLayout.HORIZONTAL);
-        bitRow.addView(makeFlexBtn("16M", "#CC222632", v -> { expBitrateMbps = 16; refreshDeliverConfigLabel(); }));
-        bitRow.addView(makeFlexBtn("50M", "#CC222632", v -> { expBitrateMbps = 50; refreshDeliverConfigLabel(); }));
-        bitRow.addView(makeFlexBtn("100M", "#CC3A281A", v -> { expBitrateMbps = 100; refreshDeliverConfigLabel(); }));
-        bitRow.addView(makeFlexBtn("200M", "#CC4A2018", v -> { expBitrateMbps = 200; refreshDeliverConfigLabel(); }));
+        int[] bitChoices = {24, 50, 100, 200};
+        for (int bval : bitChoices) {
+            final int bv = bval;
+            Button bb = makeFlexBtn(bv + "M", "#CC222632", v -> { expBitrateMbps = bv; refreshDeliverConfigLabel(); });
+            delivBitBtns.add(bb);
+            bitRow.addView(bb);
+        }
         dLeft.addView(bitRow);
 
         final Button audIncBtn = makeBtn("AUDIO: ON", "#CC185640", null);
@@ -1166,19 +1212,24 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         LinearLayout presetRow = new LinearLayout(this);
         presetRow.setOrientation(LinearLayout.HORIZONTAL);
         presetRow.setPadding(0, 6, 0, 6);
-        presetRow.addView(makeFlexBtn("YT 1080p60", "#CC243044", v -> { expHevc = false; expShortSide = 1080; expFps = 60; expBitrateMbps = 24; refreshDeliverConfigLabel(); }));
-        presetRow.addView(makeFlexBtn("1080p 120 OPTFLOW", "#CC243844", v -> { expHevc = false; expShortSide = 1080; expFps = 120; expBitrateMbps = 40; refreshDeliverConfigLabel(); }));
-        presetRow.addView(makeFlexBtn("4K 60 HEVC", "#CC3A281A", v -> { expHevc = true; expShortSide = 2160; expFps = 60; expBitrateMbps = 48; refreshDeliverConfigLabel(); }));
-        presetRow.addView(makeFlexBtn("4K 120 OPTFLOW", "#CC44241A", v -> { expHevc = true; expShortSide = 2160; expFps = 120; expBitrateMbps = 60; refreshDeliverConfigLabel(); }));
-        presetRow.addView(makeFlexBtn("8K MASTER", "#CC521E18", v -> { expHevc = true; expShortSide = 4320; expFps = 30; expBitrateMbps = 120; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("1080p 60 HW", "#CC243044", v -> { expHevc = false; expShortSide = 1080; expFps = 60; expBitrateMbps = 24; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("1080p 90 OPTFLOW", "#CC243844", v -> { expHevc = false; expShortSide = 1080; expFps = 90; expBitrateMbps = 36; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("1080p 120 OPTFLOW", "#CC204248", v -> { expHevc = false; expShortSide = 1080; expFps = 120; expBitrateMbps = 48; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("2K 60 HEVC", "#CC34283C", v -> { expHevc = true; expShortSide = 1440; expFps = 60; expBitrateMbps = 40; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("4K 60 MASTER", "#CC3E241A", v -> { expHevc = true; expShortSide = 2160; expFps = 60; expBitrateMbps = 50; refreshDeliverConfigLabel(); }));
         dBot.addView(presetRow);
 
         LinearLayout actionRow = new LinearLayout(this);
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
         actionRow.addView(makeFlexBtn("EXPORT TO GALLERY", "#E6D94816", v -> launchDirectExport()));
-        actionRow.addView(makeFlexBtn("CANCEL EXPORT", "#CC5A1C1C", v -> {
+        actionRow.addView(makeFlexBtn("STOP RENDER", "#DD8E1E1E", v -> {
             nativeCancelExport();
-            Toast.makeText(this, "Cancelling export...", Toast.LENGTH_SHORT).show();
+            if (activeExportTmp != null) {
+                activeExportTmp.delete();
+                activeExportTmp = null;
+            }
+            deliverQueueText.setText("QUEUE [STOPPING] Cancelling render & cleaning temp file...");
+            Toast.makeText(this, "Render stopped & cleaned", Toast.LENGTH_SHORT).show();
         }));
         actionRow.addView(makeFlexBtn("8-CORE STRESS", "#CC3B1D10", v -> nativeRunStressTest()));
         actionRow.addView(makeFlexBtn("SAVE DUMP", "#CC18442C", v -> Toast.makeText(this, nativeDumpDiagnostics(getCacheDir().getAbsolutePath()), Toast.LENGTH_LONG).show()));
@@ -1189,6 +1240,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             Toast.makeText(this, "Copied KTrace TOP Summary", Toast.LENGTH_SHORT).show();
         }));
         dBot.addView(actionRow);
+
+        deliverSpecCard = new TextView(this);
+        deliverSpecCard.setTextColor(Color.parseColor("#C8D0DC"));
+        deliverSpecCard.setBackground(makePanelBg("#DD151720", "#2A2E3C", 8f));
+        deliverSpecCard.setTypeface(Typeface.MONOSPACE);
+        deliverSpecCard.setTextSize(8.0f);
+        deliverSpecCard.setPadding(12, 10, 12, 10);
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        scLp.setMargins(0, 8, 0, 0);
+        dBot.addView(deliverSpecCard, scLp);
 
         FrameLayout.LayoutParams dbLp = new FrameLayout.LayoutParams(
                 Math.round(W * 0.990f), botDockH, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
@@ -1339,6 +1400,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                             pPx2 != null ? pPx2.getFd() : -1,
                             lastImportedName);
                     Toast.makeText(this, res, Toast.LENGTH_LONG).show();
+                    refreshDeliverConfigLabel();
                 }
             } catch (Throwable e) {
                 Toast.makeText(this, "Import error: " + e.getMessage(), Toast.LENGTH_SHORT).show();

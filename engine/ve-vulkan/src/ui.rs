@@ -631,7 +631,9 @@ impl TimelineState {
         bitrate_mbps: u32,
         include_audio: bool,
     ) -> String {
-        let (fx, trim_in_sec, clip_dur_sec) = if let Ok(g) = self.doc.lock() {
+        let (fx, trim_in_sec, clip_dur_sec) = if let Ok(mut g) = self.doc.lock() {
+            // Pause live timeline preview during export so VPU & GPU have 0% preview contention
+            g.playing = false;
             let sel = g
                 .selected_id
                 .and_then(|sid| g.clips.iter().find(|c| c.id == sid))
