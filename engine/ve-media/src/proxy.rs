@@ -712,9 +712,9 @@ fn encode_segment_to_pkt_file(
                 break;
             }
             if let Some(ref mut sc) = scaler_opt {
-                if let ProxyFrame::Shared(arc_df) = frame {
+                if let ProxyFrame::Shared(ref arc_df) = frame {
                     let pts = arc_df.pts_us;
-                    if let Err(e) = sc.render_and_present(arc_df) {
+                    if let Err(e) = sc.render_and_present(Arc::clone(arc_df)) {
                         klog::log(KLevel::Err, "PROXY-GPU", &format!("render_and_present err: {e}"));
                         break;
                     }
@@ -724,6 +724,7 @@ fn encode_segment_to_pkt_file(
                     let pct = ((tot_done * 100) / est_total_frames.max(1)).clamp(1, 99) as u8;
                     pct_enc.store(pct, Ordering::Relaxed);
                 }
+                drop(frame);
                 let _ = drain_enc(&mut pkt_writer, &mut csd0, &mut pts_fifo, &mut last_out_pts, &mut e_info, true, 0);
             } else {
                 let ein = unsafe { (api.codec_dequeue_input_buffer)(enc_ptr, 25_000) };
