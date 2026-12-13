@@ -37,12 +37,19 @@ pub struct ExportFxParams {
 pub struct ExportSegment {
     pub src_in_us: i64,
     pub src_out_us: i64,
+    pub gap_before_us: i64,
 }
 
-struct ExportFrameItem {
-    frame: Arc<DecodedVideoFrame>,
-    tl_pts_us: i64,
-    is_cut: bool,
+enum ExportFrameItem {
+    Video {
+        frame: Arc<DecodedVideoFrame>,
+        tl_pts_us: i64,
+        is_cut: bool,
+    },
+    BlackGap {
+        tl_start_us: i64,
+        dur_us: i64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -303,24 +310,24 @@ fn open_best_bytebuffer_encoder(
                 continue;
             }
 
-            // Playback-Safe Bitrate Math:
-            // Cap ACTUAL playback bitrate first so mobile Gallery HW/SW decoders NEVER choke at 120fps,
-            // then scale to cfg_fps timestamps so muxed output hits exact target playback Mbps!
+            // True User-Requested Bitrate Math (scales cleanly across 24M/50M/100M/200M & 60/90/120fps):
+            // Encoder runs at uniform cfg_fps timestamps while muxer writes target_fps PTS ->
+            // enc_mbps = eff_play_mbps * (cfg_fps / target_fps) yields exact target playback Mbps!
             let is_sw = explicit_name.is_some();
             let max_play_mbps = if is_sw {
-                if target_fps > 60 { 16 } else { 24 }
+                if target_fps > 60 { 120 } else { 64 }
             } else if target_fps > 60 {
-                if codec_hevc { 18 } else { 22 }
+                if codec_hevc { 95 } else { 110 }
             } else {
-                42
+                55
             };
             let eff_play_mbps = bitrate_mbps.clamp(4, max_play_mbps);
             let enc_mbps = ((eff_play_mbps as f64) * (cfg_fps as f64 / target_fps.max(1) as f64))
                 .round()
-                .clamp(3.0, if is_sw { 24.0 } else { 50.0 }) as u32;
+                .clamp(4.0, if is_sw { 32.0 } else { 55.0 }) as u32;
             let bps = ((enc_mbps as i64) * 1_000_000).min(i32::MAX as i64) as i32;
-            // Keep i-frame-interval = 1 (0.5s GOP at 120fps) -> instant Gallery seek & zero 1s buffer stalls!
-            let i_frame_int: i32 = 1;
+            // Scale keyframe interval by (target_fps / cfg_fps) so real playback gets clean 1.0s GOP (no IDR starvation!)
+            let i_frame_int = ((target_fps + cfg_fps - 1) / cfg_fps.max(1)).clamp(1, 4) as i32;
 
             let efmt = unsafe { (api.format_new)() };
             if let Ok(cm) = CString::new(mime) {
@@ -467,19 +474,24 @@ fn run_export_job(
         (api.format_set_int32)(v_fmt, c"priority".as_ptr(), 0);
     }
 
-    // Build clamped full-sequence segment list (exports ENTIRE edited timeline, NEVER just last split clip!)
+    // Build clamped full-sequence segment list (preserves timeline black gaps & cuts!)
     let mut segments: Vec<ExportSegment> = Vec::new();
     for s in &req.segments {
         let s_in = s.src_in_us.clamp(0, file_dur_us.saturating_sub(50_000));
         let s_out = s.src_out_us.clamp(s_in + 50_000, file_dur_us);
+        let gap = s.gap_before_us.clamp(0, 600_000_000);
         if s_out > s_in + 30_000 {
-            segments.push(ExportSegment { src_in_us: s_in, src_out_us: s_out });
+            segments.push(ExportSegment { src_in_us: s_in, src_out_us: s_out, gap_before_us: gap });
         }
     }
     if segments.is_empty() {
-        segments.push(ExportSegment { src_in_us: 0, src_out_us: file_dur_us.max(100_000) });
+        segments.push(ExportSegment { src_in_us: 0, src_out_us: file_dur_us.max(100_000), gap_before_us: 0 });
     }
-    let total_tl_dur_us: i64 = segments.iter().map(|s| (s.src_out_us - s.src_in_us).max(0)).sum::<i64>().max(100_000);
+    let total_tl_dur_us: i64 = segments
+        .iter()
+        .map(|s| s.gap_before_us.max(0) + (s.src_out_us - s.src_in_us).max(0))
+        .sum::<i64>()
+        .max(100_000);
 
     let (dst_w, dst_h) = compute_export_dims(src_w as u32, src_h as u32, rot_deg, req.short_side);
     let target_fps = req.target_fps.clamp(24, 120);
@@ -544,7 +556,7 @@ fn run_export_job(
         }
     };
 
-    // 4. Open Original Source Decoder -> 8-slot AImageReader
+    // 4. Open Original Source Decoder -> 12-slot AImageReader (headroom for 2-slot async GPU + prev + channel)
     let mut reader: *mut c_void = core::ptr::null_mut();
     if unsafe {
         (api.image_reader_new_with_usage)(
@@ -552,7 +564,7 @@ fn run_export_job(
             src_h.max(64),
             AIMAGE_FORMAT_PRIVATE,
             AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-            8,
+            12,
             &mut reader,
         )
     } != 0
@@ -723,8 +735,10 @@ fn run_export_job(
         let mut a_mux_track: Option<usize> = None;
         let mut aud_eos = aext_ptr.is_null();
         let mut aud_seg_idx: usize = 0;
-        let mut aud_tl_off: i64 = 0;
+        let mut aud_tl_off: i64 = aud_segs.first().map(|s| s.gap_before_us.max(0)).unwrap_or(0);
         let mut aud_pkts: u64 = 0;
+        let mut mux_v_pkts: u64 = 0;
+        let mut max_v_gap_us: i64 = 0;
         let mut last_a_pts: i64 = -1;
         let mut aud_buf = vec![0u8; 256 * 1024];
         let mut pts_fifo: VecDeque<i64> = VecDeque::with_capacity(64);
@@ -782,6 +796,12 @@ fn run_export_job(
                         let sz = (e_info.size as usize).min(cap.saturating_sub(off));
                         if !ptr.is_null() && sz > 0 {
                             let pts = pts_fifo.pop_front().unwrap_or(*last_v_pts + frame_step_us);
+                            if mux_v_pkts > 0 {
+                                let gap = pts.saturating_sub(*last_v_pts);
+                                if gap > max_v_gap_us {
+                                    max_v_gap_us = gap;
+                                }
+                            }
                             *last_v_pts = pts;
                             let wi = AMediaCodecBufferInfo {
                                 offset: 0,
@@ -792,6 +812,7 @@ fn run_export_job(
                             unsafe {
                                 let _ = (api.muxer_write_sample_data)(mux_ptr, *v_mux_track, ptr.add(off), &wi);
                             }
+                            mux_v_pkts += 1;
                             *written_bytes = written_bytes.saturating_add(sz as u64);
                             if let Some(at) = *a_mux_track {
                                 while !*aud_eos && aud_seg_idx < aud_segs.len() {
@@ -807,6 +828,7 @@ fn run_export_job(
                                             *aud_eos = true;
                                             break;
                                         }
+                                        aud_tl_off += aud_segs[aud_seg_idx].gap_before_us.max(0);
                                         unsafe {
                                             let _ = (api.extractor_seek_to)(aext_ptr, aud_segs[aud_seg_idx].src_in_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
                                         }
@@ -820,6 +842,7 @@ fn run_export_job(
                                             *aud_eos = true;
                                             break;
                                         }
+                                        aud_tl_off += aud_segs[aud_seg_idx].gap_before_us.max(0);
                                         unsafe {
                                             let _ = (api.extractor_seek_to)(aext_ptr, aud_segs[aud_seg_idx].src_in_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
                                         }
@@ -933,74 +956,181 @@ fn run_export_job(
             Ok(())
         };
 
+        let encode_black_frame = |mux_pts_us: i64,
+                                  enc_idx: u64,
+                                  pts_fifo: &mut VecDeque<i64>,
+                                  drain: &mut dyn FnMut(&mut VecDeque<i64>, i64) -> bool|
+         -> Result<(), String> {
+            let _ = drain(pts_fifo, 0);
+            let mut ein: isize = -1;
+            for _ in 0..60 {
+                ein = unsafe { (api.codec_dequeue_input_buffer)(enc_ptr, 4_000) };
+                if ein >= 0 { break; }
+                let _ = drain(pts_fifo, 2_000);
+                if cancel_g.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+            }
+            if ein < 0 {
+                return Err("Encoder input buffer starved (black gap)".to_string());
+            }
+            let mut dst_cap = 0usize;
+            let dst_ptr = unsafe { (api.codec_get_input_buffer)(enc_ptr, ein as usize, &mut dst_cap) };
+            if dst_ptr.is_null() || dst_cap < frame_bytes {
+                unsafe {
+                    let _ = (api.codec_queue_input_buffer)(enc_ptr, ein as usize, 0, 0, enc_idx * enc_pts_step_us, 0);
+                }
+                return Err(format!("Encoder input buffer too small ({dst_cap} < {frame_bytes})"));
+            }
+            let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst_ptr, frame_bytes) };
+            let y_len = (enc_stride * enc_slice_h).min(frame_bytes);
+            dst_slice[..y_len].fill(16u8);  // BT.709 Limited Black Y=16
+            dst_slice[y_len..].fill(128u8); // Neutral Chroma Cb/Cr=128 (NV12 & I420)
+            unsafe {
+                let _ = (api.codec_queue_input_buffer)(
+                    enc_ptr,
+                    ein as usize,
+                    0,
+                    frame_bytes,
+                    enc_idx * enc_pts_step_us,
+                    0,
+                );
+            }
+            pts_fifo.push_back(mux_pts_us);
+            let _ = drain(pts_fifo, 0);
+            Ok(())
+        };
+
         while let Ok(item) = rx.recv() {
             if cancel_g.load(Ordering::Relaxed) || render_err.is_some() {
                 break;
             }
-            let curr = item.frame;
-            let curr_tl_pts = item.tl_pts_us;
-            if item.is_cut {
-                prev_item = None;
-            }
-            if let Some((ref prev, prev_tl_pts)) = prev_item {
-                let span = (curr_tl_pts - prev_tl_pts).max(1);
-                let mut emitted = 0u32;
-                while next_out_pts_us <= curr_tl_pts + (frame_step_us / 3) && emitted < 8 {
-                    let t = ((next_out_pts_us - prev_tl_pts) as f32 / span as f32).clamp(0.0, 1.0);
-                    let res = submit_pipelined(
-                        &mut vk,
-                        &mut pending_slot,
-                        &mut next_slot,
-                        prev,
-                        &curr,
-                        t,
-                        next_out_pts_us,
-                        enc_frames,
-                        &mut pts_fifo,
-                        &mut |pf, to| {
-                            drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to)
-                        },
-                    );
-                    if let Err(e) = res {
-                        render_err = Some(e);
-                        break;
+            let ui_tl_pts: i64;
+            match item {
+                ExportFrameItem::BlackGap { tl_start_us, dur_us } => {
+                    // Flush last video frame before emitting black frames, and break optical flow across gap!
+                    if let Some((ps, pmux, pidx)) = pending_slot.take() {
+                        if let Err(e) = encode_completed_slot(
+                            &mut vk,
+                            ps,
+                            pmux,
+                            pidx,
+                            &mut pts_fifo,
+                            &mut |pf, to| {
+                                drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to)
+                            },
+                        ) {
+                            render_err = Some(e);
+                            break;
+                        }
                     }
-                    next_out_pts_us += frame_step_us;
-                    enc_frames += 1;
-                    emitted += 1;
-                    if cancel_g.load(Ordering::Relaxed) { break; }
+                    prev_item = None;
+                    if enc_frames == 0 {
+                        next_out_pts_us = tl_start_us;
+                    }
+                    let gap_end = tl_start_us + dur_us;
+                    while next_out_pts_us + (frame_step_us / 3) < gap_end {
+                        if cancel_g.load(Ordering::Relaxed) { break; }
+                        if let Err(e) = encode_black_frame(
+                            next_out_pts_us,
+                            enc_frames,
+                            &mut pts_fifo,
+                            &mut |pf, to| {
+                                drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to)
+                            },
+                        ) {
+                            render_err = Some(e);
+                            break;
+                        }
+                        next_out_pts_us += frame_step_us;
+                        enc_frames += 1;
+                        let now_t = read_ticks();
+                        if ticks_to_ns(now_t.saturating_sub(last_ui_ticks)) >= 200_000_000 {
+                            last_ui_ticks = now_t;
+                            let elapsed = ticks_to_ns(now_t.saturating_sub(t0)) as f32 / 1e9;
+                            let pct = ((next_out_pts_us * 100) / total_tl_dur_us.max(1)).clamp(1, 99) as u8;
+                            if let Ok(mut g) = status_g.lock() {
+                                g.pct = pct;
+                                g.frames_done = enc_frames;
+                                g.total_frames = est_total;
+                                g.elapsed_sec = elapsed;
+                                g.out_mb = written_bytes as f32 / (1024.0 * 1024.0);
+                                g.render_fps = enc_frames as f32 / elapsed.max(0.05);
+                                g.message = format!(
+                                    "{enc_lbl_g} {}x{}@{}fps | {}% ({:.1} fps)",
+                                    dst_w, dst_h, target_fps, pct, g.render_fps
+                                );
+                            }
+                        }
+                    }
+                    ui_tl_pts = gap_end;
                 }
-            } else {
-                // Exact monotonic grid across cuts (zero dropped post-cut frame!)
-                let out_pts = if enc_frames == 0 { curr_tl_pts } else { next_out_pts_us };
-                let res = submit_pipelined(
-                    &mut vk,
-                    &mut pending_slot,
-                    &mut next_slot,
-                    &curr,
-                    &curr,
-                    1.0,
-                    out_pts,
-                    enc_frames,
-                    &mut pts_fifo,
-                    &mut |pf, to| {
-                        drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to)
-                    },
-                );
-                if let Err(e) = res {
-                    render_err = Some(e);
-                    break;
+                ExportFrameItem::Video { frame: curr, tl_pts_us: curr_tl_pts, is_cut } => {
+                    if is_cut {
+                        prev_item = None;
+                    }
+                    if let Some((ref prev, prev_tl_pts)) = prev_item {
+                        let span = (curr_tl_pts - prev_tl_pts).max(1);
+                        let mut emitted = 0u32;
+                        while next_out_pts_us <= curr_tl_pts + (frame_step_us / 3) && emitted < 8 {
+                            let t = ((next_out_pts_us - prev_tl_pts) as f32 / span as f32).clamp(0.0, 1.0);
+                            let res = submit_pipelined(
+                                &mut vk,
+                                &mut pending_slot,
+                                &mut next_slot,
+                                prev,
+                                &curr,
+                                t,
+                                next_out_pts_us,
+                                enc_frames,
+                                &mut pts_fifo,
+                                &mut |pf, to| {
+                                    drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to)
+                                },
+                            );
+                            if let Err(e) = res {
+                                render_err = Some(e);
+                                break;
+                            }
+                            next_out_pts_us += frame_step_us;
+                            enc_frames += 1;
+                            emitted += 1;
+                            if cancel_g.load(Ordering::Relaxed) { break; }
+                        }
+                    } else {
+                        // Exact monotonic grid across cuts & post-black-gap clips
+                        let out_pts = if enc_frames == 0 { curr_tl_pts } else { next_out_pts_us.max(curr_tl_pts) };
+                        let res = submit_pipelined(
+                            &mut vk,
+                            &mut pending_slot,
+                            &mut next_slot,
+                            &curr,
+                            &curr,
+                            1.0,
+                            out_pts,
+                            enc_frames,
+                            &mut pts_fifo,
+                            &mut |pf, to| {
+                                drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to)
+                            },
+                        );
+                        if let Err(e) = res {
+                            render_err = Some(e);
+                            break;
+                        }
+                        next_out_pts_us = out_pts + frame_step_us;
+                        enc_frames += 1;
+                    }
+                    prev_item = Some((curr, curr_tl_pts));
+                    ui_tl_pts = curr_tl_pts;
                 }
-                next_out_pts_us = out_pts + frame_step_us;
-                enc_frames += 1;
             }
-            prev_item = Some((curr, curr_tl_pts));
 
             let now_t = read_ticks();
             if enc_frames == 1 || ticks_to_ns(now_t.saturating_sub(last_ui_ticks)) >= 200_000_000 {
                 last_ui_ticks = now_t;
                 let elapsed = ticks_to_ns(now_t.saturating_sub(t0)) as f32 / 1e9;
-                let pct = ((curr_tl_pts * 100) / total_tl_dur_us.max(1)).clamp(1, 99) as u8;
+                let pct = ((ui_tl_pts * 100) / total_tl_dur_us.max(1)).clamp(1, 99) as u8;
                 if let Ok(mut g) = status_g.lock() {
                     g.pct = pct;
                     g.frames_done = enc_frames;
@@ -1068,6 +1198,7 @@ fn run_export_job(
                             aud_tl_off += (aseg.src_out_us - aseg.src_in_us).max(0);
                             aud_seg_idx += 1;
                             if aud_seg_idx >= aud_segs.len() { break; }
+                            aud_tl_off += aud_segs[aud_seg_idx].gap_before_us.max(0);
                             unsafe {
                                 let _ = (api.extractor_seek_to)(aext_ptr, aud_segs[aud_seg_idx].src_in_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
                             }
@@ -1078,6 +1209,7 @@ fn run_export_job(
                             aud_tl_off += (aseg.src_out_us - aseg.src_in_us).max(0);
                             aud_seg_idx += 1;
                             if aud_seg_idx >= aud_segs.len() { break; }
+                            aud_tl_off += aud_segs[aud_seg_idx].gap_before_us.max(0);
                             unsafe {
                                 let _ = (api.extractor_seek_to)(aext_ptr, aud_segs[aud_seg_idx].src_in_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
                             }
@@ -1106,7 +1238,11 @@ fn run_export_job(
             }
         }
         drop(vk);
-        klog::log(KLevel::Info, "EXPORT", &format!("Mux summary: video={enc_frames}f audio={aud_pkts}pkts"));
+        klog::log(
+            KLevel::Info,
+            "EXPORT",
+            &format!("Mux summary: sub={enc_frames}f mux={mux_v_pkts}f max_gap={max_v_gap_us}us audio={aud_pkts}pkts"),
+        );
         match render_err {
             Some(e) => (Err(e), mux_started, enc_frames),
             None => (Ok(()), mux_started, enc_frames),
@@ -1120,6 +1256,14 @@ fn run_export_job(
 
     'seg_loop: for (seg_idx, seg) in segments.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) { break; }
+        if seg.gap_before_us >= frame_step_us {
+            let gap_item = ExportFrameItem::BlackGap {
+                tl_start_us: tl_offset_us,
+                dur_us: seg.gap_before_us,
+            };
+            if tx.send(gap_item).is_err() { break 'seg_loop; }
+            tl_offset_us += seg.gap_before_us;
+        }
         if seg_idx > 0 || seg.src_in_us > 0 {
             unsafe {
                 let _ = (api.codec_flush)(dec);
@@ -1177,12 +1321,12 @@ fn run_export_job(
                 unsafe { let _ = (api.codec_release_output_buffer)(dec, out_idx as usize, keep); }
                 if keep {
                     let mut img: *mut c_void = core::ptr::null_mut();
-                    for spin in 0..20 {
+                    for spin in 0..80 {
                         if cancel.load(Ordering::Relaxed) { break; }
                         if unsafe { (api.image_reader_acquire_next_image)(reader, &mut img) } == 0 && !img.is_null() {
                             break;
                         }
-                        if spin < 3 { std::hint::spin_loop(); }
+                        if spin < 4 { std::hint::spin_loop(); }
                         else { std::thread::sleep(std::time::Duration::from_micros(250)); }
                     }
                     if !img.is_null() {
@@ -1191,16 +1335,18 @@ fn run_export_job(
                         ) {
                             last_sent_pts = pts;
                             let tl_pts = tl_offset_us + (pts - seg.src_in_us).max(0);
-                            let item = ExportFrameItem {
+                            let item = ExportFrameItem::Video {
                                 frame: Arc::new(df),
                                 tl_pts_us: tl_pts,
-                                is_cut: first_in_seg && seg_idx > 0,
+                                is_cut: first_in_seg && (seg_idx > 0 || seg.gap_before_us >= frame_step_us),
                             };
                             first_in_seg = false;
                             if tx.send(item).is_err() { break 'seg_loop; }
                         } else {
                             unsafe { (api.image_delete)(img) };
                         }
+                    } else if !cancel.load(Ordering::Relaxed) {
+                        klog::log(KLevel::Warn, "EXPORT-DEC", &format!("AImage acquire timed out at pts={pts}us"));
                     }
                 }
                 if is_eos || pts > seg.src_out_us + 40_000 { dec_out_eos = true; }

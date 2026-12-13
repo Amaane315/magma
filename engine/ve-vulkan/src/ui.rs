@@ -699,27 +699,50 @@ impl TimelineState {
             vclips.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
 
             let mut segs: Vec<ExportSegment> = Vec::new();
-            let mut last_tl_end = -1.0f32;
+            let mut prev_tl_end = 0.0f32;
+            let mut total_gap_sec = 0.0f32;
             for c in &vclips {
+                let c_end = c.start_sec + c.duration_sec;
                 // Skip fully occluded overlapping lower-track clips so timeline duration never doubles
-                if c.start_sec + c.duration_sec <= last_tl_end + 0.02 {
+                if c_end <= prev_tl_end + 0.02 {
                     continue;
                 }
-                let s_in = (c.trim_in_sec.max(0.0) * 1_000_000.0).round() as i64;
-                let s_out = ((c.trim_in_sec + c.duration_sec).max(0.05) * 1_000_000.0).round() as i64;
-                last_tl_end = last_tl_end.max(c.start_sec + c.duration_sec);
-                if let Some(last) = segs.last_mut() {
-                    if (s_in - last.src_out_us).abs() <= 50_000 && s_out > last.src_out_us {
-                        last.src_out_us = s_out;
-                        continue;
+                let overlap_sec = (prev_tl_end - c.start_sec).max(0.0);
+                let gap_sec = (c.start_sec - prev_tl_end).max(0.0);
+                let eff_trim_in = (c.trim_in_sec + overlap_sec).max(0.0);
+                let eff_dur = (c.duration_sec - overlap_sec).max(0.05);
+                let s_in = (eff_trim_in * 1_000_000.0).round() as i64;
+                let s_out = ((eff_trim_in + eff_dur).max(0.05) * 1_000_000.0).round() as i64;
+                prev_tl_end = prev_tl_end.max(c_end);
+
+                // ONLY coalesce contiguous source splits when there is NO timeline gap!
+                if gap_sec <= 0.04 {
+                    if let Some(last) = segs.last_mut() {
+                        if (s_in - last.src_out_us).abs() <= 50_000 && s_out > last.src_out_us {
+                            last.src_out_us = s_out;
+                            continue;
+                        }
                     }
                 }
-                segs.push(ExportSegment { src_in_us: s_in, src_out_us: s_out });
+                let gap_before_us = if gap_sec > 0.04 {
+                    total_gap_sec += gap_sec;
+                    (gap_sec * 1_000_000.0).round() as i64
+                } else {
+                    0
+                };
+                segs.push(ExportSegment {
+                    src_in_us: s_in,
+                    src_out_us: s_out,
+                    gap_before_us,
+                });
             }
             klog::log(
                 KLevel::Info,
                 "EXPORT",
-                &format!("Sequence Export Plan: {} timeline clips -> {} merged segments (audio={})", vclips.len(), segs.len(), eff_aud),
+                &format!(
+                    "Sequence Export Plan: {} timeline clips -> {} segments (black_gaps={:.2}s audio={})",
+                    vclips.len(), segs.len(), total_gap_sec, eff_aud
+                ),
             );
             (g.fx, segs, eff_aud)
         } else {
@@ -1153,7 +1176,7 @@ impl TimelineState {
                     let ph = g.playhead_sec;
                     let m = (ph / 60.0) as u32;
                     let s = (ph % 60.0) as u32;
-                    let fr = ((ph.fract()) * 30.0) as u32;
+                    let fr = ((ph.fract()) * 60.0) as u32;
                     let tm = (g.timeline_len_sec / 60.0) as u32;
                     let ts = (g.timeline_len_sec % 60.0) as u32;
                     let vs = self.vpu_stats();
@@ -1441,10 +1464,33 @@ impl TimelineState {
                                 .get(target_row)
                                 .filter(|t| t.kind == TrackKind::Video)
                                 .map(|t| t.id);
-                            if let Some(c) = g.clips.iter_mut().find(|c| c.id == id) {
-                                c.start_sec = (orig_start + dx_sec).clamp(0.0, (tl_len + 10.0).max(0.0));
-                                if let Some(tid) = target_video_trk {
-                                    c.track_id = tid;
+                            let clip_meta = g.clips.iter().find(|c| c.id == id).map(|c| (c.track_id, c.duration_sec));
+                            if let Some((cur_trk, dur)) = clip_meta {
+                                let eff_trk = target_video_trk.unwrap_or(cur_trk);
+                                let mut cand = (orig_start + dx_sec).clamp(0.0, (tl_len + 30.0).max(0.0));
+                                let mut others: Vec<(f32, f32)> = g
+                                    .clips
+                                    .iter()
+                                    .filter(|o| o.id != id && o.track_id == eff_trk)
+                                    .map(|o| (o.start_sec, o.start_sec + o.duration_sec))
+                                    .collect();
+                                others.sort_by(|a, b| a.0.total_cmp(&b.0));
+                                for &(os, oe) in &others {
+                                    if cand < oe - 0.005 && cand + dur > os + 0.005 {
+                                        let left_snap = (os - dur).max(0.0);
+                                        let right_snap = oe;
+                                        let left_ok = left_snap + dur <= os + 0.005
+                                            && !others.iter().any(|&(a, b)| left_snap < b - 0.005 && left_snap + dur > a + 0.005);
+                                        if left_ok && (cand - left_snap).abs() < (right_snap - cand).abs() {
+                                            cand = left_snap;
+                                        } else {
+                                            cand = right_snap;
+                                        }
+                                    }
+                                }
+                                if let Some(c) = g.clips.iter_mut().find(|c| c.id == id) {
+                                    c.start_sec = cand;
+                                    c.track_id = eff_trk;
                                 }
                             }
                         }

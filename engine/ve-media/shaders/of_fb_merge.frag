@@ -14,8 +14,7 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_mv; // (mv_x, mv_y, conf_p, conf_c)
 
 void main() {
-    // 1. Multi-Cue 16-tap Global Scene-Cut Detector (Luma + Chroma + Changed-Area Fraction)
-    //    Catches hard cuts even when 45% of the frame is identical bright sky!
+    // 1. Calibrated 16-tap Global Scene-Cut Detector (triggers on true cuts, NEVER on normal fast pans!)
     float global_sad = 0.0;
     float cut_hits = 0.0;
     for (int gy = 0; gy < 4; gy++) {
@@ -25,13 +24,13 @@ void main() {
             vec2 guv = vec2(x, y);
             vec3 a = texture(u_prev_l2, guv).rgb;
             vec3 b = texture(u_curr_l2, guv).rgb;
-            float d = abs(a.r - b.r) + 1.8 * (abs(a.g - b.g) + abs(a.b - b.b));
+            float d = abs(a.r - b.r) + 1.0 * (abs(a.g - b.g) + abs(a.b - b.b));
             global_sad += d;
-            if (d > 0.14) cut_hits += 1.0;
+            if (d > 0.24) cut_hits += 1.0;
         }
     }
     global_sad *= 0.0625;
-    if (global_sad > 0.14 || cut_hits >= 7.0) {
+    if (global_sad > 0.30 || cut_hits >= 11.0) {
         out_mv = vec4(0.0, 0.0, 0.0, 0.0);
         return;
     }
@@ -51,15 +50,15 @@ void main() {
     float err_fb = length((F + B_at_dst) / px);
     float err_bf = length((B + F_at_src) / px);
 
-    float c_fwd = 1.0 - smoothstep(1.0, 3.0, err_fb);
-    float c_bwd = 1.0 - smoothstep(1.0, 3.0, err_bf);
+    float c_fwd = 1.0 - smoothstep(1.4, 4.4, err_fb);
+    float c_bwd = 1.0 - smoothstep(1.4, 4.4, err_bf);
 
     float w_f = c_fwd + 0.05;
     float w_b = c_bwd + 0.05;
     vec2 mv = (F * w_f + (-B) * w_b) / (w_f + w_b);
 
-    // Zero out incoherent garbage vectors (occluded edges / popping text overlays)
-    if (max(c_fwd, c_bwd) < 0.18) {
+    // Zero out completely incoherent vectors (popping overlays / unmatchable edges)
+    if (max(c_fwd, c_bwd) < 0.12) {
         mv = vec2(0.0);
     }
 

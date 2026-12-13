@@ -734,10 +734,11 @@ pub fn run_m2_loop(
             }
         }
 
-        // Check active video frame BEFORE acquire; immediately release ALL old AImages & VRAM cache on unload/gen-change!
+        // Check active video frame BEFORE acquire; release AHB VRAM cache ONLY on real media unload/gen-change (NOT black gaps!)
         let active_vframe = timeline.sync_video_and_get_frame();
         let cur_vgen = active_vframe.as_ref().map(|f| f.video_gen).unwrap_or(0);
-        if cur_vgen != last_seen_vgen {
+        let vpu_active = timeline.vpu_stats().active;
+        if cur_vgen != last_seen_vgen && (cur_vgen != 0 || !vpu_active) {
             if in_flight_frames.iter().any(|f| f.is_some()) {
                 unsafe {
                     let _ = device.wait_for_fences(&in_flight_fences, true, u64::MAX);
@@ -746,7 +747,7 @@ pub fn run_m2_loop(
                     *f = None;
                 }
             }
-            if cur_vgen == 0 {
+            if cur_vgen == 0 && !vpu_active {
                 if let Some(vp) = video_pass.as_mut() {
                     vp.release_cache_if_nonempty(&device);
                 }

@@ -168,27 +168,41 @@ void main() {
             vec2 uv_p = clamp((ruv - mv * bt) * pc.uv_crop.xy, lo, hi);
             vec2 uv_c = clamp((ruv + mv * (1.0 - bt)) * pc.uv_crop.xy, lo, hi);
 
-            mediump float interp_sharp = max(pc.fx_extra.x, 0.25);
-            mediump vec3 wp = sample_prev_sharp(uv_p, pc.uv_crop.xy, step_uv, interp_sharp);
-            mediump vec3 wc = sample_curr_sharp(uv_c, pc.uv_crop.xy, step_uv, interp_sharp);
+            // Measure photometric error on UNSHARPENED taps so CAS never false-rejects genuine 120fps motion!
+            mediump vec3 wp0 = texture(u_prev, uv_p).rgb;
+            mediump vec3 wc0 = texture(u_curr, uv_c).rgb;
+            mediump float warp_err = dot(abs(wp0 - wc0), vec3(0.3333));
 
-            // Photometric + Disocclusion Integrity Gate:
-            // ONLY accept warped pixels when u_prev(uv_p) and u_curr(uv_c) genuinely agree!
-            // On popping text ("100"/"10K"), fast arms crossing text, or missed cuts -> clean UNWARPED fallback!
-            mediump float warp_err = length(wp - wc);
+            mediump float interp_sharp = max(pc.fx_extra.x, 0.12);
+            mediump vec3 wp = (interp_sharp > 0.02)
+                ? sample_prev_sharp(uv_p, pc.uv_crop.xy, step_uv, interp_sharp)
+                : wp0;
+            mediump vec3 wc = (interp_sharp > 0.02)
+                ? sample_curr_sharp(uv_c, pc.uv_crop.xy, step_uv, interp_sharp)
+                : wc0;
+
             mediump float w0 = (1.0 - bt) * conf_p;
             mediump float w1 = bt * conf_c;
             mediump vec3 warped = (wp * w0 + wc * w1) / max(w0 + w1, 0.0001);
 
+            // Disocclusion synthesis: when one side is occluded, bias cleanly to the unoccluded warped frame!
             mediump float mv_conf = max(conf_p, conf_c);
-            mediump float good_warp = (1.0 - smoothstep(0.11, 0.24, warp_err)) * smoothstep(0.15, 0.50, mv_conf);
+            mediump float one_sided = smoothstep(0.18, 0.36, warp_err) * smoothstep(0.12, 0.35, abs(conf_p - conf_c));
+            if (one_sided > 0.01) {
+                mediump vec3 best_warped = (conf_p >= conf_c) ? wp : wc;
+                warped = mix(warped, best_warped, one_sided);
+            }
 
-            if (good_warp < 0.99) {
+            // Only reject warp when BOTH sides disagree & confidence is genuinely low (popping text / missed cut)
+            mediump float err_ok = 1.0 - smoothstep(0.22, 0.38, warp_err);
+            mediump float conf_ok = smoothstep(0.14, 0.42, mv_conf);
+            mediump float good_warp = max(err_ok * conf_ok, smoothstep(0.45, 0.75, mv_conf) * (1.0 - smoothstep(0.32, 0.52, warp_err)));
+
+            if (good_warp < 0.98) {
                 mediump vec3 p_raw = sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
                 mediump vec3 c_raw = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
-                mediump float raw_diff = length(p_raw - c_raw);
-                // Hard edge / overlay pop / scene cut -> crisp nearest true frame (ZERO ghosting, ZERO torn text!)
-                mediump float snap = smoothstep(0.18, 0.34, raw_diff);
+                mediump float raw_diff = dot(abs(p_raw - c_raw), vec3(0.3333));
+                mediump float snap = smoothstep(0.24, 0.42, raw_diff);
                 mediump vec3 unwarped = mix(mix(p_raw, c_raw, bt), (bt < 0.5) ? p_raw : c_raw, snap);
                 col = mix(unwarped, warped, good_warp);
             } else {

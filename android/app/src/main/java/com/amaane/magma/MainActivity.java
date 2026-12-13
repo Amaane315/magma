@@ -451,14 +451,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         highlightGroup(delivBitBtns, bIdx);
 
         if (deliverSpecCard != null) {
+            boolean isSwPath = expShortSide > 1080;
+            int maxPlayMbps = isSwPath
+                    ? (expFps > 60 ? 120 : 64)
+                    : (expFps > 60 ? (expHevc ? 95 : 110) : 55);
+            int effMbps = Math.max(4, Math.min(expBitrateMbps, maxPlayMbps));
             String optFlow = expFps > 60
-                    ? "3-Level Hierarchical Vulkan Optical Flow (40x22->80x45->160x90, " + expFps + "fps)"
+                    ? "3-Level Chroma Optical Flow (40x22->80x45->160x90, " + expFps + "fps | Disocclusion Warp)"
                     : "Native Cadence (Optical Flow bypassed for max speed) + GPU CAS/ACES/LUT";
-            String capNote = expShortSide > 1080
-                    ? "NOTE: >1080p uses SW encoder + SW Gallery decode (use 1080p for smooth HW 120fps playback)"
-                    : "HW Venus VPU path + Playback-Safe Bitrate + BT.709 VUI (smooth Gallery playback)";
+            String capNote = isSwPath
+                    ? "SW Codec2 (>1080p) | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP"
+                    : "HW Venus VPU | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP | BT.709";
             deliverSpecCard.setText(
-                    "PIPELINE : 2-Slot Async GPU MRT + Ping-Pong Pyramid -> Exact-PTS Encode -> MP4\n"
+                    "PIPELINE : 2-Slot Async GPU MRT + Timeline Black-Gap Engine -> Exact-PTS MP4\n"
                   + "MOTION   : " + optFlow + "\n"
                   + "SILICON  : " + capNote + "\n"
                   + "OUTPUT   : Gallery -> Movies/Magma/ | Master: " + lastImportedName
@@ -785,9 +790,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         topBar.addView(statusBarView);
 
         topBar.addView(makeBtn("|<", "#CC1B1D26", v -> nativeEditorAction(14, -9999f)));
-        topBar.addView(makeBtn("-1F", "#CC1B1D26", v -> nativeEditorAction(14, -0.033f)));
+        topBar.addView(makeBtn("-1F", "#CC1B1D26", v -> nativeEditorAction(14, -0.0167f)));
         topBar.addView(makeBtn("PLAY", "#CC1D4E34", v -> nativeEditorAction(1, 0f)));
-        topBar.addView(makeBtn("+1F", "#CC1B1D26", v -> nativeEditorAction(14, 0.033f)));
+        topBar.addView(makeBtn("+1F", "#CC1B1D26", v -> nativeEditorAction(14, 0.0167f)));
         topBar.addView(makeBtn("HUD", "#CC173640", v -> {
             hudOpen = !hudOpen;
             hudView.setVisibility(hudOpen ? View.VISIBLE : View.GONE);
@@ -919,9 +924,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         editTimecodeView.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         progBar.addView(editTimecodeView);
         progBar.addView(makeBtn("|<", "#CC22242E", v -> nativeEditorAction(14, -9999f)));
-        progBar.addView(makeBtn("-1F", "#CC22242E", v -> nativeEditorAction(14, -0.033f)));
+        progBar.addView(makeBtn("-1F", "#CC22242E", v -> nativeEditorAction(14, -0.0167f)));
         progBar.addView(makeBtn("PLAY", "#CC1F5036", v -> nativeEditorAction(1, 0f)));
-        progBar.addView(makeBtn("+1F", "#CC22242E", v -> nativeEditorAction(14, 0.033f)));
+        progBar.addView(makeBtn("+1F", "#CC22242E", v -> nativeEditorAction(14, 0.0167f)));
         progBar.addView(makeBtn("CUT", "#CC4C2A22", v -> {
             String m = nativeEditorAction(2, 0f);
             if (!m.isEmpty()) Toast.makeText(this, m, Toast.LENGTH_SHORT).show();
@@ -1326,9 +1331,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         presetRow.setOrientation(LinearLayout.HORIZONTAL);
         presetRow.setPadding(0, 6, 0, 6);
         presetRow.addView(makeFlexBtn("1080p 60 HW", "#CC243044", v -> { expHevc = false; expShortSide = 1080; expFps = 60; expBitrateMbps = 24; refreshDeliverConfigLabel(); }));
-        presetRow.addView(makeFlexBtn("1080p 90 OPTFLOW", "#CC243844", v -> { expHevc = false; expShortSide = 1080; expFps = 90; expBitrateMbps = 36; refreshDeliverConfigLabel(); }));
-        presetRow.addView(makeFlexBtn("1080p 120 OPTFLOW", "#CC204248", v -> { expHevc = false; expShortSide = 1080; expFps = 120; expBitrateMbps = 48; refreshDeliverConfigLabel(); }));
-        presetRow.addView(makeFlexBtn("2K 60 HEVC", "#CC34283C", v -> { expHevc = true; expShortSide = 1440; expFps = 60; expBitrateMbps = 40; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("1080p 90 OPTFLOW", "#CC243844", v -> { expHevc = false; expShortSide = 1080; expFps = 90; expBitrateMbps = 50; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("1080p 120 OPTFLOW", "#CC204248", v -> { expHevc = false; expShortSide = 1080; expFps = 120; expBitrateMbps = 50; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("2K 60 HEVC", "#CC34283C", v -> { expHevc = true; expShortSide = 1440; expFps = 60; expBitrateMbps = 50; refreshDeliverConfigLabel(); }));
         presetRow.addView(makeFlexBtn("4K 60 MASTER", "#CC3E241A", v -> { expHevc = true; expShortSide = 2160; expFps = 60; expBitrateMbps = 50; refreshDeliverConfigLabel(); }));
         dBot.addView(presetRow);
 
