@@ -761,13 +761,13 @@ fn run_export_job(
                           mux_pts_us: i64,
                           enc_idx: u64,
                           pts_fifo: &mut VecDeque<i64>,
-                          drain: &mut dyn FnMut(i64) -> bool|
+                          drain: &mut dyn FnMut(&mut VecDeque<i64>, i64) -> bool|
          -> Result<(), String> {
             let mut ein: isize = -1;
             for _ in 0..40 {
                 ein = unsafe { (api.codec_dequeue_input_buffer)(enc_ptr, 10_000) };
                 if ein >= 0 { break; }
-                let _ = drain(1_000);
+                let _ = drain(pts_fifo, 1_000);
                 if cancel_g.load(Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -797,7 +797,7 @@ fn run_export_job(
                 );
             }
             pts_fifo.push_back(mux_pts_us);
-            let _ = drain(0);
+            let _ = drain(pts_fifo, 0);
             Ok(())
         };
 
@@ -820,8 +820,8 @@ fn run_export_job(
                         next_out_pts_us,
                         enc_frames,
                         &mut pts_fifo,
-                        &mut |to| {
-                            drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, &mut pts_fifo, &mut last_v_pts, &mut written_bytes, to)
+                        &mut |pf, to| {
+                            drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to)
                         },
                     );
                     if let Err(e) = res {
@@ -842,8 +842,8 @@ fn run_export_job(
                     0,
                     enc_frames,
                     &mut pts_fifo,
-                    &mut |to| {
-                        drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, &mut pts_fifo, &mut last_v_pts, &mut written_bytes, to)
+                    &mut |pf, to| {
+                        drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to)
                     },
                 );
                 if let Err(e) = res {

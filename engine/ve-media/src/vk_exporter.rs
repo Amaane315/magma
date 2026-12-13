@@ -1,7 +1,7 @@
 use crate::decoder::DecodedVideoFrame;
 use crate::exporter::ExportFxParams;
 use ash::vk;
-use std::ffi::{CStr, c_void};
+use std::ffi::CStr;
 use std::sync::Arc;
 use ve_diag::{KLevel, klog};
 use ve_hal::timer::{read_ticks, ticks_to_ns};
