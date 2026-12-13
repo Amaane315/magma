@@ -9,12 +9,14 @@ use ve_hal::timer::{read_ticks, ticks_to_ns};
 const EXP_VERT_SPV: &[u8] = include_bytes!("../shaders/export_grade_vert.spv");
 const EXP_FRAG_SPV: &[u8] = include_bytes!("../shaders/export_grade_frag.spv");
 const OF_LUMA_SPV: &[u8] = include_bytes!("../shaders/of_luma_frag.spv");
+const OF_PYR_DOWN_SPV: &[u8] = include_bytes!("../shaders/of_pyr_down_frag.spv");
 const OF_FLOW_SPV: &[u8] = include_bytes!("../shaders/of_flow_frag.spv");
+const OF_FB_MERGE_SPV: &[u8] = include_bytes!("../shaders/of_fb_merge_frag.spv");
 const OF_SMOOTH_SPV: &[u8] = include_bytes!("../shaders/of_smooth_frag.spv");
-const NV12_Y_SPV: &[u8] = include_bytes!("../shaders/rgb_to_nv12_y_frag.spv");
 const NV12_UV_SPV: &[u8] = include_bytes!("../shaders/rgb_to_nv12_uv_frag.spv");
 
 const MAX_AHB_CACHE: usize = 16;
+const SLOTS: usize = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -61,12 +63,20 @@ struct OffscreenTarget {
     extent: vk::Extent2D,
 }
 
+struct LumaPyramid {
+    l0: OffscreenTarget, // 160x90 RGBA8 (Y, Gx, Gy)
+    l1: OffscreenTarget, //  80x45 RGBA8
+    l2: OffscreenTarget, //  40x22 RGBA8
+    frame_key: (u64, i64),
+}
+
 struct CachedAhb {
     key: u64,
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
     initialized: bool,
+    last_pts_us: i64,
     last_frame: u64,
 }
 
@@ -75,56 +85,81 @@ pub struct VulkanExportRenderer {
     instance: ash::Instance,
     device: ash::Device,
     queue: vk::Queue,
+    q_family: u32,
+    foreign_supported: bool,
     ahb_loader: ash::android::external_memory_android_hardware_buffer::Device,
     mem_props: vk::PhysicalDeviceMemoryProperties,
 
     dst_w: u32,
     dst_h: u32,
-    mv_w: u32,
-    mv_h: u32,
+    l0_w: u32,
+    l0_h: u32,
+    l1_w: u32,
+    l1_h: u32,
+    l2_w: u32,
+    l2_h: u32,
+
     cmd_pool: vk::CommandPool,
-    cmd: vk::CommandBuffer,
-    fence: vk::Fence,
+    cmds: [vk::CommandBuffer; SLOTS],
+    fences: [vk::Fence; SLOTS],
+    slot_busy: [bool; SLOTS],
+    slot_submit_ticks: [u64; SLOTS],
+    slot_frames: [[Option<Arc<DecodedVideoFrame>>; 2]; SLOTS],
 
     lin_sampler: vk::Sampler,
-    rp_r8: vk::RenderPass,
-    rp_r8_xfer: vk::RenderPass,
-    rp_rg8_xfer: vk::RenderPass,
-    rp_rgba16f: vk::RenderPass,
     rp_rgba8: vk::RenderPass,
+    rp_rgba16f: vk::RenderPass,
+    rp_grade_mrt: vk::RenderPass,
+    rp_rg8_xfer: vk::RenderPass,
 
-    luma_prev: OffscreenTarget,
-    luma_curr: OffscreenTarget,
-    mv_raw: OffscreenTarget,
+    // 2 ping-pong luma+gradient pyramids (50% GPU work saved on consecutive frames!)
+    pyr: [LumaPyramid; 2],
+    mv_l2: OffscreenTarget,
+    mv_l1: OffscreenTarget,
+    mv_l0: OffscreenTarget,
+    mv_fb: OffscreenTarget,
     mv_smooth: OffscreenTarget,
     graded_rgb: OffscreenTarget,
     nv12_y: OffscreenTarget,
+    fb_grade_mrt: vk::Framebuffer,
     nv12_uv: OffscreenTarget,
 
-    // Fixed pipelines (independent of source AHB YCbCr format)
+    // Fixed descriptor layouts & pipelines
     dsl_1tex: vk::DescriptorSetLayout,
     dsl_2tex: vk::DescriptorSetLayout,
+    dsl_3tex: vk::DescriptorSetLayout,
+    pl_pyr_down: vk::PipelineLayout,
+    pipe_pyr_l1: vk::Pipeline,
+    pipe_pyr_l2: vk::Pipeline,
     pl_flow: vk::PipelineLayout,
-    pipe_flow: vk::Pipeline,
+    pipe_flow_l2: vk::Pipeline,
+    pipe_flow_l1: vk::Pipeline,
+    pipe_flow_l0: vk::Pipeline,
+    pl_fb_merge: vk::PipelineLayout,
+    pipe_fb_merge: vk::Pipeline,
     pl_smooth: vk::PipelineLayout,
     pipe_smooth: vk::Pipeline,
-    pl_nv12: vk::PipelineLayout,
-    pipe_nv12_y: vk::Pipeline,
+    pl_nv12_uv: vk::PipelineLayout,
     pipe_nv12_uv: vk::Pipeline,
 
     fixed_dp: vk::DescriptorPool,
-    ds_flow: vk::DescriptorSet,
-    ds_smooth: vk::DescriptorSet,
-    ds_nv12: vk::DescriptorSet,
+    ds_pyr_l1: [vk::DescriptorSet; 2],
+    ds_pyr_l2: [vk::DescriptorSet; 2],
+    ds_flow_l2: [vk::DescriptorSet; SLOTS],
+    ds_flow_l1: [vk::DescriptorSet; SLOTS],
+    ds_flow_l0: [vk::DescriptorSet; SLOTS],
+    ds_fb_merge: [vk::DescriptorSet; SLOTS],
+    ds_smooth: [vk::DescriptorSet; SLOTS],
+    ds_nv12_uv: vk::DescriptorSet,
 
-    // Host-visible staging buffer for NV12 readback (Y + UV)
-    staging_buf: vk::Buffer,
-    staging_mem: vk::DeviceMemory,
-    staging_ptr: *mut u8,
+    // Double-buffered Host-Visible + Cached Staging Buffers for async NV12 readback!
+    staging_bufs: [vk::Buffer; SLOTS],
+    staging_mems: [vk::DeviceMemory; SLOTS],
+    staging_ptrs: [*mut u8; SLOTS],
     staging_size: usize,
     staging_coherent: bool,
 
-    // Lazy AHB-format-dependent pipelines (luma downsample + full-res grade/warp)
+    // Lazy AHB-format-dependent pipelines (per-slot descriptor sets for zero UB!)
     cur_format: vk::Format,
     cur_ext_format: u64,
     use_ycbcr: bool,
@@ -137,13 +172,14 @@ pub struct VulkanExportRenderer {
     pl_grade: vk::PipelineLayout,
     pipe_grade: vk::Pipeline,
     ahb_dp: vk::DescriptorPool,
-    ds_luma_prev: vk::DescriptorSet,
-    ds_luma_curr: vk::DescriptorSet,
-    ds_grade: vk::DescriptorSet,
+    ds_luma_prev: [vk::DescriptorSet; SLOTS],
+    ds_luma_curr: [vk::DescriptorSet; SLOTS],
+    ds_grade: [vk::DescriptorSet; SLOTS],
 
     cache: Vec<CachedAhb>,
     frame_seq: u64,
-    last_mv_pair: (u64, u64),
+    last_mv_pair: ((u64, i64), (u64, i64)),
+    mv_targets_initialized: bool,
 }
 
 unsafe impl Send for VulkanExportRenderer {}
@@ -188,6 +224,58 @@ fn create_rp(
     }
 }
 
+fn create_rp_grade_mrt(device: &ash::Device) -> Result<vk::RenderPass, String> {
+    let atts = [
+        vk::AttachmentDescription::default()
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        vk::AttachmentDescription::default()
+            .format(vk::Format::R8_UNORM)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+    ];
+    let crefs = [
+        vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+        vk::AttachmentReference::default()
+            .attachment(1)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+    ];
+    let sub = [vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(&crefs)];
+    let deps = [vk::SubpassDependency::default()
+        .src_subpass(0)
+        .dst_subpass(vk::SUBPASS_EXTERNAL)
+        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER)
+        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)];
+    unsafe {
+        device
+            .create_render_pass(
+                &vk::RenderPassCreateInfo::default()
+                    .attachments(&atts)
+                    .subpasses(&sub)
+                    .dependencies(&deps),
+                None,
+            )
+            .map_err(|e| format!("create_rp_mrt err={}", e.as_raw()))
+    }
+}
+
 fn create_target(
     device: &ash::Device,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
@@ -195,7 +283,7 @@ fn create_target(
     h: u32,
     fmt: vk::Format,
     usage: vk::ImageUsageFlags,
-    rp: vk::RenderPass,
+    rp: Option<vk::RenderPass>,
 ) -> Result<OffscreenTarget, String> {
     let image = unsafe {
         device
@@ -256,19 +344,23 @@ fn create_target(
             )
             .map_err(|e| format!("target view err={}", e.as_raw()))?
     };
-    let atts = [view];
-    let fb = unsafe {
-        device
-            .create_framebuffer(
-                &vk::FramebufferCreateInfo::default()
-                    .render_pass(rp)
-                    .attachments(&atts)
-                    .width(w)
-                    .height(h)
-                    .layers(1),
-                None,
-            )
-            .map_err(|e| format!("target fb err={}", e.as_raw()))?
+    let fb = if let Some(pass) = rp {
+        let atts = [view];
+        unsafe {
+            device
+                .create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(pass)
+                        .attachments(&atts)
+                        .width(w)
+                        .height(h)
+                        .layers(1),
+                    None,
+                )
+                .map_err(|e| format!("target fb err={}", e.as_raw()))?
+        }
+    } else {
+        vk::Framebuffer::null()
     };
     Ok(OffscreenTarget {
         image,
@@ -286,6 +378,7 @@ fn create_quad_pipeline(
     layout: vk::PipelineLayout,
     rp: vk::RenderPass,
     extent: vk::Extent2D,
+    att_count: usize,
 ) -> Result<vk::Pipeline, String> {
     let vw = spv_words(vert_spv);
     let fw = spv_words(frag_spv);
@@ -334,10 +427,13 @@ fn create_quad_pipeline(
         .line_width(1.0);
     let ms = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
-        .blend_enable(false)
-        .color_write_mask(vk::ColorComponentFlags::RGBA)];
-    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+    let blend_atts = vec![
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA);
+        att_count
+    ];
+    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts);
     let ci = [vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(&vi)
@@ -359,7 +455,12 @@ fn create_quad_pipeline(
 
 impl VulkanExportRenderer {
     pub fn new_headless(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Result<Self, String> {
-        let (mv_w, mv_h) = if src_w >= src_h { (160u32, 90u32) } else { (90u32, 160u32) };
+        let (l0_w, l0_h, l1_w, l1_h, l2_w, l2_h) = if src_w >= src_h {
+            (160u32, 90u32, 80u32, 45u32, 40u32, 22u32)
+        } else {
+            (90u32, 160u32, 45u32, 80u32, 22u32, 40u32)
+        };
+
         let entry = unsafe { ash::Entry::load().map_err(|e| format!("vk Entry: {e}"))? };
         let app_info = vk::ApplicationInfo::default()
             .application_name(c"MagmaExportHeadless")
@@ -394,6 +495,7 @@ impl VulkanExportRenderer {
             unsafe { instance.destroy_instance(None) };
             return Err("AHB ext unavailable".to_string());
         }
+        let foreign_supported = has_ext("VK_EXT_queue_family_foreign");
 
         let q_props = unsafe { instance.get_physical_device_queue_family_properties(pdevice) };
         let q_family = q_props
@@ -407,7 +509,7 @@ impl VulkanExportRenderer {
             })?;
 
         let mut dev_exts = vec![ash::android::external_memory_android_hardware_buffer::NAME.as_ptr()];
-        if has_ext("VK_EXT_queue_family_foreign") {
+        if foreign_supported {
             dev_exts.push(c"VK_EXT_queue_family_foreign".as_ptr());
         }
         let mut ycbcr_feat = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
@@ -444,21 +546,21 @@ impl VulkanExportRenderer {
                 )
                 .map_err(|e| format!("cmd_pool err={}", e.as_raw()))?
         };
-        let cmd = unsafe {
+        let cmd_vec = unsafe {
             device
                 .allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
                         .command_pool(cmd_pool)
                         .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
+                        .command_buffer_count(SLOTS as u32),
                 )
-                .map_err(|e| format!("cmd err={}", e.as_raw()))?[0]
+                .map_err(|e| format!("cmds err={}", e.as_raw()))?
         };
-        let fence = unsafe {
-            device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| format!("fence err={}", e.as_raw()))?
-        };
+        let cmds = [cmd_vec[0], cmd_vec[1]];
+        let fences = [
+            unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("f0 err={}", e.as_raw()))? },
+            unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("f1 err={}", e.as_raw()))? },
+        ];
 
         let lin_sampler = unsafe {
             device
@@ -475,225 +577,263 @@ impl VulkanExportRenderer {
                 .map_err(|e| format!("lin_sampler err={}", e.as_raw()))?
         };
 
-        let rp_r8 = create_rp(&device, vk::Format::R8_UNORM, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
-        let rp_r8_xfer = create_rp(&device, vk::Format::R8_UNORM, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
-        let rp_rg8_xfer = create_rp(&device, vk::Format::R8G8_UNORM, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
-        let rp_rgba16f = create_rp(&device, vk::Format::R16G16B16A16_SFLOAT, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
         let rp_rgba8 = create_rp(&device, vk::Format::R8G8B8A8_UNORM, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        let rp_rgba16f = create_rp(&device, vk::Format::R16G16B16A16_SFLOAT, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        let rp_grade_mrt = create_rp_grade_mrt(&device)?;
+        let rp_rg8_xfer = create_rp(&device, vk::Format::R8G8_UNORM, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
 
         let cs = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
         let cx = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
-        let luma_prev = create_target(&device, &mem_props, mv_w, mv_h, vk::Format::R8_UNORM, cs, rp_r8)?;
-        let luma_curr = create_target(&device, &mem_props, mv_w, mv_h, vk::Format::R8_UNORM, cs, rp_r8)?;
-        let mv_raw = create_target(&device, &mem_props, mv_w, mv_h, vk::Format::R16G16B16A16_SFLOAT, cs, rp_rgba16f)?;
-        let mv_smooth = create_target(&device, &mem_props, mv_w, mv_h, vk::Format::R16G16B16A16_SFLOAT, cs, rp_rgba16f)?;
-        let graded_rgb = create_target(&device, &mem_props, dst_w, dst_h, vk::Format::R8G8B8A8_UNORM, cs, rp_rgba8)?;
-        let nv12_y = create_target(&device, &mem_props, dst_w, dst_h, vk::Format::R8_UNORM, cx, rp_r8_xfer)?;
-        let nv12_uv = create_target(&device, &mem_props, dst_w / 2, dst_h / 2, vk::Format::R8G8_UNORM, cx, rp_rg8_xfer)?;
 
-        // Fixed Descriptor Layouts & Pipelines (Flow, Smooth, NV12 Y & UV)
+        let mk_pyr = || -> Result<LumaPyramid, String> {
+            Ok(LumaPyramid {
+                l0: create_target(&device, &mem_props, l0_w, l0_h, vk::Format::R8G8B8A8_UNORM, cs, Some(rp_rgba8))?,
+                l1: create_target(&device, &mem_props, l1_w, l1_h, vk::Format::R8G8B8A8_UNORM, cs, Some(rp_rgba8))?,
+                l2: create_target(&device, &mem_props, l2_w, l2_h, vk::Format::R8G8B8A8_UNORM, cs, Some(rp_rgba8))?,
+                frame_key: (0, i64::MIN),
+            })
+        };
+        let pyr = [mk_pyr()?, mk_pyr()?];
+
+        let mv_l2 = create_target(&device, &mem_props, l2_w, l2_h, vk::Format::R16G16B16A16_SFLOAT, cs, Some(rp_rgba16f))?;
+        let mv_l1 = create_target(&device, &mem_props, l1_w, l1_h, vk::Format::R16G16B16A16_SFLOAT, cs, Some(rp_rgba16f))?;
+        let mv_l0 = create_target(&device, &mem_props, l0_w, l0_h, vk::Format::R16G16B16A16_SFLOAT, cs, Some(rp_rgba16f))?;
+        let mv_fb = create_target(&device, &mem_props, l0_w, l0_h, vk::Format::R16G16B16A16_SFLOAT, cs, Some(rp_rgba16f))?;
+        let mv_smooth = create_target(&device, &mem_props, l0_w, l0_h, vk::Format::R16G16B16A16_SFLOAT, cs, Some(rp_rgba16f))?;
+
+        let graded_rgb = create_target(&device, &mem_props, dst_w, dst_h, vk::Format::R8G8B8A8_UNORM, cs, None)?;
+        let nv12_y = create_target(&device, &mem_props, dst_w, dst_h, vk::Format::R8_UNORM, cx, None)?;
+        let mrt_atts = [graded_rgb.view, nv12_y.view];
+        let fb_grade_mrt = unsafe {
+            device
+                .create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(rp_grade_mrt)
+                        .attachments(&mrt_atts)
+                        .width(dst_w)
+                        .height(dst_h)
+                        .layers(1),
+                    None,
+                )
+                .map_err(|e| format!("fb_mrt err={}", e.as_raw()))?
+        };
+        let nv12_uv = create_target(&device, &mem_props, dst_w / 2, dst_h / 2, vk::Format::R8G8_UNORM, cx, Some(rp_rg8_xfer))?;
+
         let imm = [lin_sampler];
-        let b1 = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-            .immutable_samplers(&imm)];
-        let dsl_1tex = unsafe {
-            device
-                .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b1), None)
-                .map_err(|e| format!("dsl1 err={}", e.as_raw()))?
-        };
-        let b2 = [
+        let mk_b = |binding: u32| {
             vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
+                .binding(binding)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                .immutable_samplers(&imm),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                .immutable_samplers(&imm),
-        ];
-        let dsl_2tex = unsafe {
-            device
-                .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b2), None)
-                .map_err(|e| format!("dsl2 err={}", e.as_raw()))?
+                .immutable_samplers(&imm)
         };
+        let b1 = [mk_b(0)];
+        let b2 = [mk_b(0), mk_b(1)];
+        let b3 = [mk_b(0), mk_b(1), mk_b(2)];
+        let dsl_1tex = unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b1), None).map_err(|e| format!("dsl1 err={}", e.as_raw()))? };
+        let dsl_2tex = unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b2), None).map_err(|e| format!("dsl2 err={}", e.as_raw()))? };
+        let dsl_3tex = unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b3), None).map_err(|e| format!("dsl3 err={}", e.as_raw()))? };
 
-        let pc16 = [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::FRAGMENT,
-            offset: 0,
-            size: 16,
-        }];
-        let pl_flow = unsafe {
-            device
-                .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default()
-                        .set_layouts(&[dsl_2tex])
-                        .push_constant_ranges(&pc16),
-                    None,
-                )
-                .map_err(|e| format!("pl_flow err={}", e.as_raw()))?
-        };
-        let pipe_flow = create_quad_pipeline(&device, EXP_VERT_SPV, OF_FLOW_SPV, pl_flow, rp_rgba16f, mv_raw.extent)?;
+        let pc16 = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::FRAGMENT, offset: 0, size: 16 }];
+        let pl_pyr_down = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl_1tex]).push_constant_ranges(&pc16), None).map_err(|e| format!("pl_pd err={}", e.as_raw()))? };
+        let pipe_pyr_l1 = create_quad_pipeline(&device, EXP_VERT_SPV, OF_PYR_DOWN_SPV, pl_pyr_down, rp_rgba8, pyr[0].l1.extent, 1)?;
+        let pipe_pyr_l2 = create_quad_pipeline(&device, EXP_VERT_SPV, OF_PYR_DOWN_SPV, pl_pyr_down, rp_rgba8, pyr[0].l2.extent, 1)?;
 
-        let pl_smooth = unsafe {
-            device
-                .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default()
-                        .set_layouts(&[dsl_2tex])
-                        .push_constant_ranges(&pc16),
-                    None,
-                )
-                .map_err(|e| format!("pl_sm err={}", e.as_raw()))?
-        };
-        let pipe_smooth = create_quad_pipeline(&device, EXP_VERT_SPV, OF_SMOOTH_SPV, pl_smooth, rp_rgba16f, mv_smooth.extent)?;
+        let pl_flow = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl_3tex]).push_constant_ranges(&pc16), None).map_err(|e| format!("pl_fl err={}", e.as_raw()))? };
+        let pipe_flow_l2 = create_quad_pipeline(&device, EXP_VERT_SPV, OF_FLOW_SPV, pl_flow, rp_rgba16f, mv_l2.extent, 1)?;
+        let pipe_flow_l1 = create_quad_pipeline(&device, EXP_VERT_SPV, OF_FLOW_SPV, pl_flow, rp_rgba16f, mv_l1.extent, 1)?;
+        let pipe_flow_l0 = create_quad_pipeline(&device, EXP_VERT_SPV, OF_FLOW_SPV, pl_flow, rp_rgba16f, mv_l0.extent, 1)?;
 
-        let pl_nv12 = unsafe {
-            device
-                .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default()
-                        .set_layouts(&[dsl_1tex])
-                        .push_constant_ranges(&pc16),
-                    None,
-                )
-                .map_err(|e| format!("pl_nv12 err={}", e.as_raw()))?
-        };
-        let pipe_nv12_y = create_quad_pipeline(&device, EXP_VERT_SPV, NV12_Y_SPV, pl_nv12, rp_r8_xfer, nv12_y.extent)?;
-        let pipe_nv12_uv = create_quad_pipeline(&device, EXP_VERT_SPV, NV12_UV_SPV, pl_nv12, rp_rg8_xfer, nv12_uv.extent)?;
+        let pl_fb_merge = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl_3tex]).push_constant_ranges(&pc16), None).map_err(|e| format!("pl_fbm err={}", e.as_raw()))? };
+        let pipe_fb_merge = create_quad_pipeline(&device, EXP_VERT_SPV, OF_FB_MERGE_SPV, pl_fb_merge, rp_rgba16f, mv_fb.extent, 1)?;
+
+        let pl_smooth = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl_2tex]).push_constant_ranges(&pc16), None).map_err(|e| format!("pl_sm err={}", e.as_raw()))? };
+        let pipe_smooth = create_quad_pipeline(&device, EXP_VERT_SPV, OF_SMOOTH_SPV, pl_smooth, rp_rgba16f, mv_smooth.extent, 1)?;
+
+        let pl_nv12_uv = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl_1tex]), None).map_err(|e| format!("pl_uv err={}", e.as_raw()))? };
+        let pipe_nv12_uv = create_quad_pipeline(&device, EXP_VERT_SPV, NV12_UV_SPV, pl_nv12_uv, rp_rg8_xfer, nv12_uv.extent, 1)?;
 
         let fixed_ps = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 8,
+            descriptor_count: 48,
         }];
         let fixed_dp = unsafe {
             device
                 .create_descriptor_pool(
-                    &vk::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&fixed_ps),
+                    &vk::DescriptorPoolCreateInfo::default().max_sets(20).pool_sizes(&fixed_ps),
                     None,
                 )
                 .map_err(|e| format!("fixed_dp err={}", e.as_raw()))?
         };
-        let f_sets = unsafe {
+        let alloc_layouts = [
+            dsl_1tex, dsl_1tex, // ds_pyr_l1[0..2]
+            dsl_1tex, dsl_1tex, // ds_pyr_l2[0..2]
+            dsl_1tex,           // ds_nv12_uv
+            dsl_3tex, dsl_3tex, // ds_flow_l2[0..2]
+            dsl_3tex, dsl_3tex, // ds_flow_l1[0..2]
+            dsl_3tex, dsl_3tex, // ds_flow_l0[0..2]
+            dsl_3tex, dsl_3tex, // ds_fb_merge[0..2]
+            dsl_2tex, dsl_2tex, // ds_smooth[0..2]
+        ];
+        let fs = unsafe {
             device
                 .allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
                         .descriptor_pool(fixed_dp)
-                        .set_layouts(&[dsl_2tex, dsl_2tex, dsl_1tex]),
+                        .set_layouts(&alloc_layouts),
                 )
                 .map_err(|e| format!("f_sets err={}", e.as_raw()))?
         };
-        let (ds_flow, ds_smooth, ds_nv12) = (f_sets[0], f_sets[1], f_sets[2]);
+        let ds_pyr_l1 = [fs[0], fs[1]];
+        let ds_pyr_l2 = [fs[2], fs[3]];
+        let ds_nv12_uv = fs[4];
+        let ds_flow_l2 = [fs[5], fs[6]];
+        let ds_flow_l1 = [fs[7], fs[8]];
+        let ds_flow_l0 = [fs[9], fs[10]];
+        let ds_fb_merge = [fs[11], fs[12]];
+        let ds_smooth = [fs[13], fs[14]];
 
-        let di_lp = [vk::DescriptorImageInfo::default().image_view(luma_prev.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let di_lc = [vk::DescriptorImageInfo::default().image_view(luma_curr.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let di_mr = [vk::DescriptorImageInfo::default().image_view(mv_raw.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let di_rgb = [vk::DescriptorImageInfo::default().image_view(graded_rgb.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        // Bind static pyramid & NV12 UV descriptor sets
+        let di = |v: vk::ImageView| [vk::DescriptorImageInfo::default().image_view(v).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let di_p0l0 = di(pyr[0].l0.view);
+        let di_p1l0 = di(pyr[1].l0.view);
+        let di_p0l1 = di(pyr[0].l1.view);
+        let di_p1l1 = di(pyr[1].l1.view);
+        let di_rgb = di(graded_rgb.view);
         unsafe {
             device.update_descriptor_sets(
                 &[
-                    vk::WriteDescriptorSet::default().dst_set(ds_flow).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_lp),
-                    vk::WriteDescriptorSet::default().dst_set(ds_flow).dst_binding(1).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_lc),
-                    vk::WriteDescriptorSet::default().dst_set(ds_smooth).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_mr),
-                    vk::WriteDescriptorSet::default().dst_set(ds_smooth).dst_binding(1).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_lc),
-                    vk::WriteDescriptorSet::default().dst_set(ds_nv12).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_rgb),
+                    vk::WriteDescriptorSet::default().dst_set(ds_pyr_l1[0]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_p0l0),
+                    vk::WriteDescriptorSet::default().dst_set(ds_pyr_l1[1]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_p1l0),
+                    vk::WriteDescriptorSet::default().dst_set(ds_pyr_l2[0]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_p0l1),
+                    vk::WriteDescriptorSet::default().dst_set(ds_pyr_l2[1]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_p1l1),
+                    vk::WriteDescriptorSet::default().dst_set(ds_nv12_uv).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_rgb),
                 ],
                 &[],
             );
         }
 
-        // Host-Visible + Cached Staging Buffer for Fast NV12 Readback (~0.45ms on unified LPDDR4X!)
+        // Double-Buffered Host-Visible + Cached Staging Buffers (overlaps GPU render N with CPU encode N-1!)
         let staging_size = ((dst_w as usize) * (dst_h as usize) * 3) / 2;
-        let staging_buf = unsafe {
-            device
-                .create_buffer(
-                    &vk::BufferCreateInfo::default()
-                        .size(staging_size as u64)
-                        .usage(vk::BufferUsageFlags::TRANSFER_DST)
-                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                    None,
-                )
-                .map_err(|e| format!("staging_buf err={}", e.as_raw()))?
-        };
-        let s_req = unsafe { device.get_buffer_memory_requirements(staging_buf) };
-        let s_mt = pick_mem_type(
-            &mem_props,
-            s_req.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE,
-            vk::MemoryPropertyFlags::HOST_CACHED | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )
-        .ok_or_else(|| "no HOST_VISIBLE staging mem".to_string())?;
-        let staging_coherent = mem_props.memory_types[s_mt as usize]
-            .property_flags
-            .contains(vk::MemoryPropertyFlags::HOST_COHERENT);
-        let staging_mem = unsafe {
-            device
-                .allocate_memory(
-                    &vk::MemoryAllocateInfo::default()
-                        .allocation_size(s_req.size)
-                        .memory_type_index(s_mt),
-                    None,
-                )
-                .map_err(|e| format!("staging_mem err={}", e.as_raw()))?
-        };
-        unsafe {
-            device
-                .bind_buffer_memory(staging_buf, staging_mem, 0)
-                .map_err(|e| format!("bind staging err={}", e.as_raw()))?;
+        let mut staging_bufs = [vk::Buffer::null(); SLOTS];
+        let mut staging_mems = [vk::DeviceMemory::null(); SLOTS];
+        let mut staging_ptrs = [core::ptr::null_mut(); SLOTS];
+        let mut staging_coherent = true;
+        for s in 0..SLOTS {
+            let buf = unsafe {
+                device
+                    .create_buffer(
+                        &vk::BufferCreateInfo::default()
+                            .size(staging_size as u64)
+                            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                            .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                        None,
+                    )
+                    .map_err(|e| format!("staging_buf err={}", e.as_raw()))?
+            };
+            let s_req = unsafe { device.get_buffer_memory_requirements(buf) };
+            let s_mt = pick_mem_type(
+                &mem_props,
+                s_req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE,
+                vk::MemoryPropertyFlags::HOST_CACHED | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .ok_or_else(|| "no HOST_VISIBLE staging mem".to_string())?;
+            staging_coherent = mem_props.memory_types[s_mt as usize]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+            let mem = unsafe {
+                device
+                    .allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(s_req.size)
+                            .memory_type_index(s_mt),
+                        None,
+                    )
+                    .map_err(|e| format!("staging_mem err={}", e.as_raw()))?
+            };
+            unsafe {
+                device
+                    .bind_buffer_memory(buf, mem, 0)
+                    .map_err(|e| format!("bind staging err={}", e.as_raw()))?;
+            }
+            let ptr = unsafe {
+                device
+                    .map_memory(mem, 0, staging_size as u64, vk::MemoryMapFlags::empty())
+                    .map_err(|e| format!("map staging err={}", e.as_raw()))? as *mut u8
+            };
+            staging_bufs[s] = buf;
+            staging_mems[s] = mem;
+            staging_ptrs[s] = ptr;
         }
-        let staging_ptr = unsafe {
-            device
-                .map_memory(staging_mem, 0, staging_size as u64, vk::MemoryMapFlags::empty())
-                .map_err(|e| format!("map staging err={}", e.as_raw()))? as *mut u8
-        };
 
         Ok(Self {
             _entry: entry,
             instance,
             device,
             queue,
+            q_family,
+            foreign_supported,
             ahb_loader,
             mem_props,
             dst_w,
             dst_h,
-            mv_w,
-            mv_h,
+            l0_w,
+            l0_h,
+            l1_w,
+            l1_h,
+            l2_w,
+            l2_h,
             cmd_pool,
-            cmd,
-            fence,
+            cmds,
+            fences,
+            slot_busy: [false; SLOTS],
+            slot_submit_ticks: [0; SLOTS],
+            slot_frames: [[None, None], [None, None]],
             lin_sampler,
-            rp_r8,
-            rp_r8_xfer,
-            rp_rg8_xfer,
-            rp_rgba16f,
             rp_rgba8,
-            luma_prev,
-            luma_curr,
-            mv_raw,
+            rp_rgba16f,
+            rp_grade_mrt,
+            rp_rg8_xfer,
+            pyr,
+            mv_l2,
+            mv_l1,
+            mv_l0,
+            mv_fb,
             mv_smooth,
             graded_rgb,
             nv12_y,
+            fb_grade_mrt,
             nv12_uv,
             dsl_1tex,
             dsl_2tex,
+            dsl_3tex,
+            pl_pyr_down,
+            pipe_pyr_l1,
+            pipe_pyr_l2,
             pl_flow,
-            pipe_flow,
+            pipe_flow_l2,
+            pipe_flow_l1,
+            pipe_flow_l0,
+            pl_fb_merge,
+            pipe_fb_merge,
             pl_smooth,
             pipe_smooth,
-            pl_nv12,
-            pipe_nv12_y,
+            pl_nv12_uv,
             pipe_nv12_uv,
             fixed_dp,
-            ds_flow,
+            ds_pyr_l1,
+            ds_pyr_l2,
+            ds_flow_l2,
+            ds_flow_l1,
+            ds_flow_l0,
+            ds_fb_merge,
             ds_smooth,
-            ds_nv12,
-            staging_buf,
-            staging_mem,
-            staging_ptr,
+            ds_nv12_uv,
+            staging_bufs,
+            staging_mems,
+            staging_ptrs,
             staging_size,
             staging_coherent,
             cur_format: vk::Format::UNDEFINED,
@@ -708,12 +848,13 @@ impl VulkanExportRenderer {
             pl_grade: vk::PipelineLayout::null(),
             pipe_grade: vk::Pipeline::null(),
             ahb_dp: vk::DescriptorPool::null(),
-            ds_luma_prev: vk::DescriptorSet::null(),
-            ds_luma_curr: vk::DescriptorSet::null(),
-            ds_grade: vk::DescriptorSet::null(),
+            ds_luma_prev: [vk::DescriptorSet::null(); SLOTS],
+            ds_luma_curr: [vk::DescriptorSet::null(); SLOTS],
+            ds_grade: [vk::DescriptorSet::null(); SLOTS],
             cache: Vec::with_capacity(MAX_AHB_CACHE),
             frame_seq: 0,
-            last_mv_pair: (0, 0),
+            last_mv_pair: ((0, i64::MIN), (0, i64::MIN)),
+            mv_targets_initialized: false,
         })
     }
 
@@ -846,7 +987,7 @@ impl VulkanExportRenderer {
                 )
                 .map_err(|e| format!("pl_luma err={}", e.as_raw()))?
         };
-        let pipe_ahb_luma = create_quad_pipeline(&self.device, EXP_VERT_SPV, OF_LUMA_SPV, pl_ahb_luma, self.rp_r8, self.luma_prev.extent)?;
+        let pipe_ahb_luma = create_quad_pipeline(&self.device, EXP_VERT_SPV, OF_LUMA_SPV, pl_ahb_luma, self.rp_rgba8, self.pyr[0].l0.extent, 1)?;
 
         let bg = [
             vk::DescriptorSetLayoutBinding::default()
@@ -888,16 +1029,17 @@ impl VulkanExportRenderer {
                 )
                 .map_err(|e| format!("pl_grade err={}", e.as_raw()))?
         };
-        let pipe_grade = create_quad_pipeline(&self.device, EXP_VERT_SPV, EXP_FRAG_SPV, pl_grade, self.rp_rgba8, self.graded_rgb.extent)?;
+        // MRT pipeline: 2 color attachments (graded_rgb RGBA8 + nv12_y R8)
+        let pipe_grade = create_quad_pipeline(&self.device, EXP_VERT_SPV, EXP_FRAG_SPV, pl_grade, self.rp_grade_mrt, self.graded_rgb.extent, 2)?;
 
         let ps = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 8,
+            descriptor_count: 16,
         }];
         let ahb_dp = unsafe {
             self.device
                 .create_descriptor_pool(
-                    &vk::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&ps),
+                    &vk::DescriptorPoolCreateInfo::default().max_sets(8).pool_sizes(&ps),
                     None,
                 )
                 .map_err(|e| format!("ahb_dp err={}", e.as_raw()))?
@@ -907,7 +1049,11 @@ impl VulkanExportRenderer {
                 .allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
                         .descriptor_pool(ahb_dp)
-                        .set_layouts(&[dsl_ahb_luma, dsl_ahb_luma, dsl_grade]),
+                        .set_layouts(&[
+                            dsl_ahb_luma, dsl_ahb_luma,
+                            dsl_ahb_luma, dsl_ahb_luma,
+                            dsl_grade, dsl_grade,
+                        ]),
                 )
                 .map_err(|e| format!("ahb_sets err={}", e.as_raw()))?
         };
@@ -921,9 +1067,9 @@ impl VulkanExportRenderer {
         self.pl_grade = pl_grade;
         self.pipe_grade = pipe_grade;
         self.ahb_dp = ahb_dp;
-        self.ds_luma_prev = sets[0];
-        self.ds_luma_curr = sets[1];
-        self.ds_grade = sets[2];
+        self.ds_luma_prev = [sets[0], sets[1]];
+        self.ds_luma_curr = [sets[2], sets[3]];
+        self.ds_grade = [sets[4], sets[5]];
         self.cur_format = fmt_props.format;
         self.cur_ext_format = fmt_props.external_format;
         self.use_ycbcr = need_ycbcr;
@@ -932,20 +1078,23 @@ impl VulkanExportRenderer {
             KLevel::Info,
             "EXPORT-VK",
             &format!(
-                "Bilateral 4-Pass Vulkan Optical-Flow+NV12 Ready ({}x{}, MV={}x{} | ext=0x{:x} coh={})",
-                self.dst_w, self.dst_h, self.mv_w, self.mv_h, fmt_props.external_format, self.staging_coherent
+                "M13.5 3-Level Pyramid Flow + MRT Grade/Y + 2-Slot Async Ready ({}x{}, Pyr={}x{}->{}x{}->{}x{} | ext=0x{:x} coh={})",
+                self.dst_w, self.dst_h, self.l2_w, self.l2_h, self.l1_w, self.l1_h, self.l0_w, self.l0_h,
+                fmt_props.external_format, self.staging_coherent
             ),
         );
         Ok(())
     }
 
-    fn prepare_ahb(&mut self, frame: &DecodedVideoFrame) -> Result<(vk::Image, vk::ImageView, bool), String> {
+    fn prepare_ahb(&mut self, frame: &DecodedVideoFrame) -> Result<(vk::Image, vk::ImageView, bool, bool), String> {
         let key = frame.ahb_key();
         if let Some(e) = self.cache.iter_mut().find(|x| x.key == key) {
             e.last_frame = self.frame_seq;
             let was = e.initialized;
+            let changed = !was || e.last_pts_us != frame.pts_us;
             e.initialized = true;
-            return Ok((e.image, e.view, was));
+            e.last_pts_us = frame.pts_us;
+            return Ok((e.image, e.view, was, changed));
         }
 
         let mut fmt_props = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
@@ -971,7 +1120,7 @@ impl VulkanExportRenderer {
                 .cache
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.last_frame.saturating_add(2) <= self.frame_seq)
+                .filter(|(_, e)| e.last_frame.saturating_add(4) <= self.frame_seq)
                 .min_by_key(|(_, e)| e.last_frame)
                 .map(|(i, _)| i);
             if let Some(idx) = oldest {
@@ -1061,47 +1210,94 @@ impl VulkanExportRenderer {
             memory,
             view,
             initialized: true,
+            last_pts_us: frame.pts_us,
             last_frame: self.frame_seq,
         });
-        Ok((image, view, false))
+        Ok((image, view, false, true))
     }
 
-    /// Renders full-res Optical Flow (4-pass coherent pyramid) + Color/Wheels/LUT/3D Grade -> BT.709 NV12/I420
-    /// directly into the encoder's input ByteBuffer!
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_to_encoder_buf(
+    /// Non-blocking async GPU submit into `slot` (0 or 1).
+    /// Overlaps Adreno 619 rendering of frame N with CPU NV12 copy + MediaCodec encoding of frame N-1!
+    pub fn submit_render(
         &mut self,
+        slot: usize,
         prev_frame: &Arc<DecodedVideoFrame>,
         curr_frame: &Arc<DecodedVideoFrame>,
         blend_t: f32,
         fx: &ExportFxParams,
-        dst_buf: &mut [u8],
-        enc_stride: usize,
-        enc_slice_h: usize,
-        enc_is_nv12: bool,
     ) -> Result<(), String> {
-        let t0 = read_ticks();
+        if self.slot_busy[slot] {
+            unsafe { let _ = self.device.wait_for_fences(&[self.fences[slot]], true, u64::MAX); }
+            self.slot_busy[slot] = false;
+            self.slot_frames[slot] = [None, None];
+        }
+
+        self.slot_submit_ticks[slot] = read_ticks();
         self.frame_seq = self.frame_seq.wrapping_add(1);
 
-        let (prev_img, prev_view, prev_init) = self.prepare_ahb(prev_frame)?;
-        let (curr_img, curr_view, curr_init) = self.prepare_ahb(curr_frame)?;
+        let (prev_img, prev_view, prev_init, prev_changed) = self.prepare_ahb(prev_frame)?;
+        let (curr_img, curr_view, curr_init, curr_changed) = self.prepare_ahb(curr_frame)?;
 
-        let need_flow = blend_t > 0.03 && blend_t < 0.97 && prev_frame.ahb_key() != curr_frame.ahb_key();
-        let pair_key = (prev_frame.ahb_key(), curr_frame.ahb_key());
+        let prev_key = (prev_frame.ahb_key(), prev_frame.pts_us);
+        let curr_key = (curr_frame.ahb_key(), curr_frame.pts_us);
+        let need_flow = blend_t > 0.03 && blend_t < 0.97 && prev_key != curr_key;
+        let pair_key = (prev_key, curr_key);
         let recompute_mv = need_flow && pair_key != self.last_mv_pair;
 
-        // Update descriptors for current frame pair
-        let di_p = [vk::DescriptorImageInfo::default().image_view(prev_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let di_c = [vk::DescriptorImageInfo::default().image_view(curr_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let di_mv = [vk::DescriptorImageInfo::default().image_view(self.mv_smooth.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        // Ping-pong pyramid bank selection: reuse previous frame's 3-level pyramid (50% GPU work saved!)
+        let (prev_bank, curr_bank) = if self.pyr[0].frame_key == prev_key {
+            (0usize, 1usize)
+        } else if self.pyr[1].frame_key == prev_key {
+            (1usize, 0usize)
+        } else {
+            (0usize, 1usize)
+        };
+        let build_prev_pyr = recompute_mv && self.pyr[prev_bank].frame_key != prev_key;
+        let build_curr_pyr = recompute_mv && self.pyr[curr_bank].frame_key != curr_key;
+
+        // Update per-slot descriptor sets (guaranteed idle on this slot!)
+        let di = |v: vk::ImageView| [vk::DescriptorImageInfo::default().image_view(v).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let di_p = di(prev_view);
+        let di_c = di(curr_view);
+        let di_mvs = di(self.mv_smooth.view);
+        let di_pl2 = di(self.pyr[prev_bank].l2.view);
+        let di_cl2 = di(self.pyr[curr_bank].l2.view);
+        let di_pl1 = di(self.pyr[prev_bank].l1.view);
+        let di_cl1 = di(self.pyr[curr_bank].l1.view);
+        let di_pl0 = di(self.pyr[prev_bank].l0.view);
+        let di_cl0 = di(self.pyr[curr_bank].l0.view);
+        let di_mvl2 = di(self.mv_l2.view);
+        let di_mvl1 = di(self.mv_l1.view);
+        let di_mvl0 = di(self.mv_l0.view);
+        let di_mvfb = di(self.mv_fb.view);
+
         unsafe {
             self.device.update_descriptor_sets(
                 &[
-                    vk::WriteDescriptorSet::default().dst_set(self.ds_luma_prev).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_p),
-                    vk::WriteDescriptorSet::default().dst_set(self.ds_luma_curr).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_c),
-                    vk::WriteDescriptorSet::default().dst_set(self.ds_grade).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_p),
-                    vk::WriteDescriptorSet::default().dst_set(self.ds_grade).dst_binding(1).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_c),
-                    vk::WriteDescriptorSet::default().dst_set(self.ds_grade).dst_binding(2).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_mv),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_luma_prev[slot]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_p),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_luma_curr[slot]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_c),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_grade[slot]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_p),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_grade[slot]).dst_binding(1).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_c),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_grade[slot]).dst_binding(2).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_mvs),
+
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_flow_l2[slot]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_pl2),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_flow_l2[slot]).dst_binding(1).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_cl2),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_flow_l2[slot]).dst_binding(2).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_mvl0),
+
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_flow_l1[slot]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_pl1),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_flow_l1[slot]).dst_binding(1).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_cl1),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_flow_l1[slot]).dst_binding(2).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_mvl2),
+
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_flow_l0[slot]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_pl0),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_flow_l0[slot]).dst_binding(1).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_cl0),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_flow_l0[slot]).dst_binding(2).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_mvl1),
+
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_fb_merge[slot]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_mvl0),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_fb_merge[slot]).dst_binding(1).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_pl2),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_fb_merge[slot]).dst_binding(2).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_cl2),
+
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_smooth[slot]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_mvfb),
+                    vk::WriteDescriptorSet::default().dst_set(self.ds_smooth[slot]).dst_binding(1).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_cl0),
                 ],
                 &[],
             );
@@ -1121,7 +1317,7 @@ impl VulkanExportRenderer {
             (curr_frame.width as f32, curr_frame.height as f32)
         };
         let src_ar = disp_w / disp_h.max(1.0);
-        let dst_ar = self.dst_w as f32 / self.dst_h.max(1) as f32;
+        let dst_ar = self.dst_w as f32 / self.dst_h.max(1.0);
         let (fit_x, fit_y) = if src_ar > dst_ar { (1.0, dst_ar / src_ar) } else { (src_ar / dst_ar, 1.0) };
 
         let auto_uv = curr_frame.is_sw_decoder
@@ -1130,12 +1326,15 @@ impl VulkanExportRenderer {
         let upscaling = self.dst_w > curr_frame.width || self.dst_h > curr_frame.height;
         let eff_sharp = if upscaling { fx.sharpness.max(0.45) } else { fx.sharpness };
 
-        let luma_pc: [f32; 4] = [u_scale, v_scale, 0.25 * u_scale / self.mv_w as f32, 0.25 * v_scale / self.mv_h as f32];
-        let inv_mv_pc: [f32; 4] = [1.0 / self.mv_w as f32, 1.0 / self.mv_h as f32, 0.0, 0.0];
-        let y_sharp_boost = if need_flow { 0.24f32 } else { 0.0f32 };
-        let y_push_pc: [f32; 4] = [1.0 / self.dst_w as f32, 1.0 / self.dst_h as f32, y_sharp_boost, 0.0];
-        // Pass exact blend_t (0.0 -> u_prev, 1.0 -> u_curr, 0.03..0.97 -> Optical Flow!)
-        let eff_bt = if prev_frame.ahb_key() == curr_frame.ahb_key() { 1.0 } else { blend_t.clamp(0.0, 1.0) };
+        let luma_pc: [f32; 4] = [u_scale, v_scale, 0.25 * u_scale / self.l0_w as f32, 0.25 * v_scale / self.l0_h as f32];
+        let pd_l1_pc: [f32; 4] = [1.0 / self.l0_w as f32, 1.0 / self.l0_h as f32, 0.0, 0.0];
+        let pd_l2_pc: [f32; 4] = [1.0 / self.l1_w as f32, 1.0 / self.l1_h as f32, 0.0, 0.0];
+        let fl_l2_pc: [f32; 4] = [1.0 / self.l2_w as f32, 1.0 / self.l2_h as f32, 0.0, 0.0];
+        let fl_l1_pc: [f32; 4] = [1.0 / self.l1_w as f32, 1.0 / self.l1_h as f32, 1.0, 0.0];
+        let fl_l0_pc: [f32; 4] = [1.0 / self.l0_w as f32, 1.0 / self.l0_h as f32, 1.0, 0.0];
+        let inv_l0_pc: [f32; 4] = [1.0 / self.l0_w as f32, 1.0 / self.l0_h as f32, 0.0, 0.0];
+
+        let eff_bt = if prev_key == curr_key { 1.0 } else { blend_t.clamp(0.0, 1.0) };
         let grade_pc = ExportPushConstants {
             uv_crop: [u_scale, v_scale, fit_x, fit_y],
             fx_color: [fx.exposure, fx.contrast, fx.saturation, fx.vignette],
@@ -1146,23 +1345,75 @@ impl VulkanExportRenderer {
         };
 
         let as_bytes = |ptr: *const u8, len: usize| unsafe { core::slice::from_raw_parts(ptr, len) };
+        let cmd = self.cmds[slot];
+        let fence = self.fences[slot];
 
         unsafe {
-            let _ = self.device.reset_fences(&[self.fence]);
-            let _ = self.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty());
+            let _ = self.device.reset_fences(&[fence]);
+            let _ = self.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty());
             let _ = self.device.begin_command_buffer(
-                self.cmd,
+                cmd,
                 &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             );
 
-            let mk_bar = |img: vk::Image, init: bool| {
+            // Global inter-slot memory barrier ensures previous slot's reads/transfers finish before this slot writes shared offscreen targets!
+            let mem_bar = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)
+                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &mem_bar,
+                &[],
+                &[],
+            );
+
+            // Transition mv_l0 & mv_smooth once on first submit so layout is always valid
+            if !self.mv_targets_initialized {
+                let mk_init = |img: vk::Image| {
+                    vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::empty())
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(img)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                };
+                self.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[mk_init(self.mv_l0.image), mk_init(self.mv_smooth.image)],
+                );
+                self.mv_targets_initialized = true;
+            }
+
+            let mk_ahb_bar = |img: vk::Image, init: bool, changed: bool| {
+                let (sqf, dqf) = if changed && self.foreign_supported {
+                    (vk::QUEUE_FAMILY_FOREIGN_EXT, self.q_family)
+                } else {
+                    (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+                };
                 vk::ImageMemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::empty())
                     .dst_access_mask(vk::AccessFlags::SHADER_READ)
                     .old_layout(if init { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL } else { vk::ImageLayout::UNDEFINED })
                     .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .src_queue_family_index(sqf)
+                    .dst_queue_family_index(dqf)
                     .image(img)
                     .subresource_range(vk::ImageSubresourceRange {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1174,131 +1425,75 @@ impl VulkanExportRenderer {
             };
             if prev_img == curr_img {
                 self.device.cmd_pipeline_barrier(
-                    self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(), &[], &[], &[mk_bar(curr_img, curr_init)],
+                    cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(), &[], &[], &[mk_ahb_bar(curr_img, curr_init, curr_changed)],
                 );
             } else {
                 self.device.cmd_pipeline_barrier(
-                    self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(), &[], &[], &[mk_bar(prev_img, prev_init), mk_bar(curr_img, curr_init)],
+                    cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(), &[], &[], &[mk_ahb_bar(prev_img, prev_init, prev_changed), mk_ahb_bar(curr_img, curr_init, curr_changed)],
                 );
             }
 
-            // Passes 1-3: Compute 160x90 Smoothed Optical-Flow Pyramid (cached per prev/curr pair!)
+            // Helper closure to record a single-target fullscreen pass
+            let run_pass = |rp: vk::RenderPass, fb: vk::Framebuffer, ext: vk::Extent2D, pipe: vk::Pipeline, pl: vk::PipelineLayout, ds: vk::DescriptorSet, pc_opt: Option<&[u8]>| {
+                self.device.cmd_begin_render_pass(
+                    cmd,
+                    &vk::RenderPassBeginInfo::default()
+                        .render_pass(rp)
+                        .framebuffer(fb)
+                        .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: ext }),
+                    vk::SubpassContents::INLINE,
+                );
+                self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+                self.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, pl, 0, &[ds], &[]);
+                if let Some(pb) = pc_opt {
+                    self.device.cmd_push_constants(cmd, pl, vk::ShaderStageFlags::FRAGMENT, 0, pb);
+                }
+                self.device.cmd_draw(cmd, 6, 1, 0, 0);
+                self.device.cmd_end_render_pass(cmd);
+            };
+
             if recompute_mv {
                 let lpc_b = as_bytes(luma_pc.as_ptr() as *const u8, 16);
-                let inv_b = as_bytes(inv_mv_pc.as_ptr() as *const u8, 16);
+                let pd1_b = as_bytes(pd_l1_pc.as_ptr() as *const u8, 16);
+                let pd2_b = as_bytes(pd_l2_pc.as_ptr() as *const u8, 16);
 
-                // 1A: luma_prev
-                self.device.cmd_begin_render_pass(
-                    self.cmd,
-                    &vk::RenderPassBeginInfo::default()
-                        .render_pass(self.rp_r8)
-                        .framebuffer(self.luma_prev.fb)
-                        .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: self.luma_prev.extent }),
-                    vk::SubpassContents::INLINE,
-                );
-                self.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_ahb_luma);
-                self.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pl_ahb_luma, 0, &[self.ds_luma_prev], &[]);
-                self.device.cmd_push_constants(self.cmd, self.pl_ahb_luma, vk::ShaderStageFlags::FRAGMENT, 0, lpc_b);
-                self.device.cmd_draw(self.cmd, 6, 1, 0, 0);
-                self.device.cmd_end_render_pass(self.cmd);
+                if build_prev_pyr {
+                    run_pass(self.rp_rgba8, self.pyr[prev_bank].l0.fb, self.pyr[prev_bank].l0.extent, self.pipe_ahb_luma, self.pl_ahb_luma, self.ds_luma_prev[slot], Some(lpc_b));
+                    run_pass(self.rp_rgba8, self.pyr[prev_bank].l1.fb, self.pyr[prev_bank].l1.extent, self.pipe_pyr_l1, self.pl_pyr_down, self.ds_pyr_l1[prev_bank], Some(pd1_b));
+                    run_pass(self.rp_rgba8, self.pyr[prev_bank].l2.fb, self.pyr[prev_bank].l2.extent, self.pipe_pyr_l2, self.pl_pyr_down, self.ds_pyr_l2[prev_bank], Some(pd2_b));
+                    self.pyr[prev_bank].frame_key = prev_key;
+                }
+                if build_curr_pyr {
+                    run_pass(self.rp_rgba8, self.pyr[curr_bank].l0.fb, self.pyr[curr_bank].l0.extent, self.pipe_ahb_luma, self.pl_ahb_luma, self.ds_luma_curr[slot], Some(lpc_b));
+                    run_pass(self.rp_rgba8, self.pyr[curr_bank].l1.fb, self.pyr[curr_bank].l1.extent, self.pipe_pyr_l1, self.pl_pyr_down, self.ds_pyr_l1[curr_bank], Some(pd1_b));
+                    run_pass(self.rp_rgba8, self.pyr[curr_bank].l2.fb, self.pyr[curr_bank].l2.extent, self.pipe_pyr_l2, self.pl_pyr_down, self.ds_pyr_l2[curr_bank], Some(pd2_b));
+                    self.pyr[curr_bank].frame_key = curr_key;
+                }
 
-                // 1B: luma_curr
-                self.device.cmd_begin_render_pass(
-                    self.cmd,
-                    &vk::RenderPassBeginInfo::default()
-                        .render_pass(self.rp_r8)
-                        .framebuffer(self.luma_curr.fb)
-                        .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: self.luma_curr.extent }),
-                    vk::SubpassContents::INLINE,
-                );
-                self.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_ahb_luma);
-                self.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pl_ahb_luma, 0, &[self.ds_luma_curr], &[]);
-                self.device.cmd_push_constants(self.cmd, self.pl_ahb_luma, vk::ShaderStageFlags::FRAGMENT, 0, lpc_b);
-                self.device.cmd_draw(self.cmd, 6, 1, 0, 0);
-                self.device.cmd_end_render_pass(self.cmd);
+                // 3-Level Hierarchical Coarse-to-Fine Bidirectional Flow (40x22 -> 80x45 -> 160x90)
+                run_pass(self.rp_rgba16f, self.mv_l2.fb, self.mv_l2.extent, self.pipe_flow_l2, self.pl_flow, self.ds_flow_l2[slot], Some(as_bytes(fl_l2_pc.as_ptr() as *const u8, 16)));
+                run_pass(self.rp_rgba16f, self.mv_l1.fb, self.mv_l1.extent, self.pipe_flow_l1, self.pl_flow, self.ds_flow_l1[slot], Some(as_bytes(fl_l1_pc.as_ptr() as *const u8, 16)));
+                run_pass(self.rp_rgba16f, self.mv_l0.fb, self.mv_l0.extent, self.pipe_flow_l0, self.pl_flow, self.ds_flow_l0[slot], Some(as_bytes(fl_l0_pc.as_ptr() as *const u8, 16)));
 
-                // 2: mv_raw (3-level patch-SAD block matching)
-                self.device.cmd_begin_render_pass(
-                    self.cmd,
-                    &vk::RenderPassBeginInfo::default()
-                        .render_pass(self.rp_rgba16f)
-                        .framebuffer(self.mv_raw.fb)
-                        .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: self.mv_raw.extent }),
-                    vk::SubpassContents::INLINE,
-                );
-                self.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_flow);
-                self.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pl_flow, 0, &[self.ds_flow], &[]);
-                self.device.cmd_push_constants(self.cmd, self.pl_flow, vk::ShaderStageFlags::FRAGMENT, 0, inv_b);
-                self.device.cmd_draw(self.cmd, 6, 1, 0, 0);
-                self.device.cmd_end_render_pass(self.cmd);
-
-                // 3: mv_smooth (3x3 outlier-rejected coherence filter)
-                self.device.cmd_begin_render_pass(
-                    self.cmd,
-                    &vk::RenderPassBeginInfo::default()
-                        .render_pass(self.rp_rgba16f)
-                        .framebuffer(self.mv_smooth.fb)
-                        .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: self.mv_smooth.extent }),
-                    vk::SubpassContents::INLINE,
-                );
-                self.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_smooth);
-                self.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pl_smooth, 0, &[self.ds_smooth], &[]);
-                self.device.cmd_push_constants(self.cmd, self.pl_smooth, vk::ShaderStageFlags::FRAGMENT, 0, inv_b);
-                self.device.cmd_draw(self.cmd, 6, 1, 0, 0);
-                self.device.cmd_end_render_pass(self.cmd);
+                // True Warped FB Consistency + Disocclusion Synthesis + Global L2 Scene-Cut Gate
+                let inv_b = as_bytes(inv_l0_pc.as_ptr() as *const u8, 16);
+                run_pass(self.rp_rgba16f, self.mv_fb.fb, self.mv_fb.extent, self.pipe_fb_merge, self.pl_fb_merge, self.ds_fb_merge[slot], Some(inv_b));
+                // 3x3 Edge-Aware Vector Median + Bilateral Polish
+                run_pass(self.rp_rgba16f, self.mv_smooth.fb, self.mv_smooth.extent, self.pipe_smooth, self.pl_smooth, self.ds_smooth[slot], Some(inv_b));
 
                 self.last_mv_pair = pair_key;
             }
 
-            // Pass 4: Full-Res Coherent Warp + Grade -> graded_rgb
+            // Merged MRT Pass: Full-Res Disocclusion Warp + Grade -> graded_rgb + nv12_y SIMULTANEOUSLY!
             let gpc_b = as_bytes((&grade_pc as *const ExportPushConstants) as *const u8, core::mem::size_of::<ExportPushConstants>());
-            self.device.cmd_begin_render_pass(
-                self.cmd,
-                &vk::RenderPassBeginInfo::default()
-                    .render_pass(self.rp_rgba8)
-                    .framebuffer(self.graded_rgb.fb)
-                    .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: self.graded_rgb.extent }),
-                vk::SubpassContents::INLINE,
-            );
-            self.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_grade);
-            self.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pl_grade, 0, &[self.ds_grade], &[]);
-            self.device.cmd_push_constants(self.cmd, self.pl_grade, vk::ShaderStageFlags::FRAGMENT, 0, gpc_b);
-            self.device.cmd_draw(self.cmd, 6, 1, 0, 0);
-            self.device.cmd_end_render_pass(self.cmd);
+            run_pass(self.rp_grade_mrt, self.fb_grade_mrt, self.graded_rgb.extent, self.pipe_grade, self.pl_grade, self.ds_grade[slot], Some(gpc_b));
 
-            // Pass 5A: BT.709 RGB -> NV12 Y Plane (R8)
-            self.device.cmd_begin_render_pass(
-                self.cmd,
-                &vk::RenderPassBeginInfo::default()
-                    .render_pass(self.rp_r8_xfer)
-                    .framebuffer(self.nv12_y.fb)
-                    .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: self.nv12_y.extent }),
-                vk::SubpassContents::INLINE,
-            );
-            let ypc_b = as_bytes(y_push_pc.as_ptr() as *const u8, 16);
-            self.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_nv12_y);
-            self.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pl_nv12, 0, &[self.ds_nv12], &[]);
-            self.device.cmd_push_constants(self.cmd, self.pl_nv12, vk::ShaderStageFlags::FRAGMENT, 0, ypc_b);
-            self.device.cmd_draw(self.cmd, 6, 1, 0, 0);
-            self.device.cmd_end_render_pass(self.cmd);
+            // Quarter-Res Pass: BT.709 RGB -> NV12 UV Plane (hardware 2x2 bilinear subsample)
+            run_pass(self.rp_rg8_xfer, self.nv12_uv.fb, self.nv12_uv.extent, self.pipe_nv12_uv, self.pl_nv12_uv, self.ds_nv12_uv, None);
 
-            // Pass 5B: BT.709 RGB -> NV12 UV Plane (R8G8, hardware 2x2 bilinear subsample)
-            self.device.cmd_begin_render_pass(
-                self.cmd,
-                &vk::RenderPassBeginInfo::default()
-                    .render_pass(self.rp_rg8_xfer)
-                    .framebuffer(self.nv12_uv.fb)
-                    .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: self.nv12_uv.extent }),
-                vk::SubpassContents::INLINE,
-            );
-            self.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_nv12_uv);
-            self.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pl_nv12, 0, &[self.ds_nv12], &[]);
-            self.device.cmd_draw(self.cmd, 6, 1, 0, 0);
-            self.device.cmd_end_render_pass(self.cmd);
-
-            // Copy Y & UV planes into staging buffer
+            // Copy Y & UV planes into THIS slot's staging buffer
             let y_bytes = (self.dst_w as u64) * (self.dst_h as u64);
             let sub = vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1322,26 +1517,47 @@ impl VulkanExportRenderer {
                 image_offset: vk::Offset3D::default(),
                 image_extent: vk::Extent3D { width: self.dst_w / 2, height: self.dst_h / 2, depth: 1 },
             }];
-            self.device.cmd_copy_image_to_buffer(self.cmd, self.nv12_y.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.staging_buf, &reg_y);
-            self.device.cmd_copy_image_to_buffer(self.cmd, self.nv12_uv.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.staging_buf, &reg_uv);
+            self.device.cmd_copy_image_to_buffer(cmd, self.nv12_y.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.staging_bufs[slot], &reg_y);
+            self.device.cmd_copy_image_to_buffer(cmd, self.nv12_uv.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.staging_bufs[slot], &reg_uv);
 
-            let _ = self.device.end_command_buffer(self.cmd);
-            let cmds = [self.cmd];
+            let _ = self.device.end_command_buffer(cmd);
+            let cmds = [cmd];
             self.device
-                .queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence)
+                .queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence)
                 .map_err(|e| format!("exp submit err={}", e.as_raw()))?;
-            let _ = self.device.wait_for_fences(&[self.fence], true, u64::MAX);
+        }
 
+        self.slot_frames[slot] = [Some(Arc::clone(prev_frame)), Some(Arc::clone(curr_frame))];
+        self.slot_busy[slot] = true;
+        Ok(())
+    }
+
+    /// Waits for `slot`'s fence (already overlapped with CPU/encoder work!) and copies NV12/I420 into encoder buffer.
+    pub fn collect_to_encoder_buf(
+        &mut self,
+        slot: usize,
+        dst_buf: &mut [u8],
+        enc_stride: usize,
+        enc_slice_h: usize,
+        enc_is_nv12: bool,
+    ) -> Result<(), String> {
+        if !self.slot_busy[slot] {
+            return Ok(());
+        }
+        let t_wait0 = read_ticks();
+        unsafe {
+            let _ = self.device.wait_for_fences(&[self.fences[slot]], true, u64::MAX);
             if !self.staging_coherent {
                 let _ = self.device.invalidate_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
-                    .memory(self.staging_mem)
+                    .memory(self.staging_mems[slot])
                     .offset(0)
                     .size(vk::WHOLE_SIZE)]);
             }
         }
+        self.slot_busy[slot] = false;
+        self.slot_frames[slot] = [None, None];
 
-        // Fast row copy into MediaCodec ByteBuffer (respects Qualcomm stride & slice-height!)
-        let src = unsafe { core::slice::from_raw_parts(self.staging_ptr, self.staging_size) };
+        let src = unsafe { core::slice::from_raw_parts(self.staging_ptrs[slot], self.staging_size) };
         let dw = self.dst_w as usize;
         let dh = self.dst_h as usize;
         let src_y_len = dw * dh;
@@ -1360,7 +1576,6 @@ impl VulkanExportRenderer {
                 dst_buf[d_off..d_off + dw].copy_from_slice(&src_uv[cy * dw..(cy + 1) * dw]);
             }
         } else {
-            // I420 Planar fallback
             let c_stride = enc_stride / 2;
             let c_slice = enc_slice_h / 2;
             let u_base = dst_y_len;
@@ -1383,7 +1598,7 @@ impl VulkanExportRenderer {
             }
         }
 
-        let dt_us = ticks_to_ns(read_ticks().saturating_sub(t0)) / 1_000;
+        let dt_us = ticks_to_ns(read_ticks().saturating_sub(t_wait0)) / 1_000;
         klog::record_stage_us("EXP_GPU", dt_us);
         Ok(())
     }
@@ -1391,7 +1606,9 @@ impl VulkanExportRenderer {
 
 fn destroy_target(device: &ash::Device, t: &OffscreenTarget) {
     unsafe {
-        device.destroy_framebuffer(t.fb, None);
+        if t.fb != vk::Framebuffer::null() {
+            device.destroy_framebuffer(t.fb, None);
+        }
         device.destroy_image_view(t.view, None);
         device.destroy_image(t.image, None);
         device.free_memory(t.memory, None);
@@ -1401,38 +1618,54 @@ fn destroy_target(device: &ash::Device, t: &OffscreenTarget) {
 impl Drop for VulkanExportRenderer {
     fn drop(&mut self) {
         unsafe { let _ = self.device.device_wait_idle(); }
+        self.slot_frames = [[None, None], [None, None]];
         self.destroy_ahb_bundle();
         unsafe {
-            self.device.unmap_memory(self.staging_mem);
-            self.device.destroy_buffer(self.staging_buf, None);
-            self.device.free_memory(self.staging_mem, None);
+            for s in 0..SLOTS {
+                self.device.unmap_memory(self.staging_mems[s]);
+                self.device.destroy_buffer(self.staging_bufs[s], None);
+                self.device.free_memory(self.staging_mems[s], None);
+                self.device.destroy_fence(self.fences[s], None);
+            }
 
             self.device.destroy_descriptor_pool(self.fixed_dp, None);
             self.device.destroy_pipeline(self.pipe_nv12_uv, None);
-            self.device.destroy_pipeline(self.pipe_nv12_y, None);
-            self.device.destroy_pipeline_layout(self.pl_nv12, None);
+            self.device.destroy_pipeline_layout(self.pl_nv12_uv, None);
             self.device.destroy_pipeline(self.pipe_smooth, None);
             self.device.destroy_pipeline_layout(self.pl_smooth, None);
-            self.device.destroy_pipeline(self.pipe_flow, None);
+            self.device.destroy_pipeline(self.pipe_fb_merge, None);
+            self.device.destroy_pipeline_layout(self.pl_fb_merge, None);
+            self.device.destroy_pipeline(self.pipe_flow_l0, None);
+            self.device.destroy_pipeline(self.pipe_flow_l1, None);
+            self.device.destroy_pipeline(self.pipe_flow_l2, None);
             self.device.destroy_pipeline_layout(self.pl_flow, None);
+            self.device.destroy_pipeline(self.pipe_pyr_l2, None);
+            self.device.destroy_pipeline(self.pipe_pyr_l1, None);
+            self.device.destroy_pipeline_layout(self.pl_pyr_down, None);
+            self.device.destroy_descriptor_set_layout(self.dsl_3tex, None);
             self.device.destroy_descriptor_set_layout(self.dsl_2tex, None);
             self.device.destroy_descriptor_set_layout(self.dsl_1tex, None);
 
+            self.device.destroy_framebuffer(self.fb_grade_mrt, None);
             destroy_target(&self.device, &self.nv12_uv);
             destroy_target(&self.device, &self.nv12_y);
             destroy_target(&self.device, &self.graded_rgb);
             destroy_target(&self.device, &self.mv_smooth);
-            destroy_target(&self.device, &self.mv_raw);
-            destroy_target(&self.device, &self.luma_curr);
-            destroy_target(&self.device, &self.luma_prev);
+            destroy_target(&self.device, &self.mv_fb);
+            destroy_target(&self.device, &self.mv_l0);
+            destroy_target(&self.device, &self.mv_l1);
+            destroy_target(&self.device, &self.mv_l2);
+            for p in &self.pyr {
+                destroy_target(&self.device, &p.l2);
+                destroy_target(&self.device, &p.l1);
+                destroy_target(&self.device, &p.l0);
+            }
 
-            self.device.destroy_render_pass(self.rp_rgba8, None);
-            self.device.destroy_render_pass(self.rp_rgba16f, None);
             self.device.destroy_render_pass(self.rp_rg8_xfer, None);
-            self.device.destroy_render_pass(self.rp_r8_xfer, None);
-            self.device.destroy_render_pass(self.rp_r8, None);
+            self.device.destroy_render_pass(self.rp_grade_mrt, None);
+            self.device.destroy_render_pass(self.rp_rgba16f, None);
+            self.device.destroy_render_pass(self.rp_rgba8, None);
             self.device.destroy_sampler(self.lin_sampler, None);
-            self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.cmd_pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);

@@ -17,9 +17,14 @@ layout(push_constant) uniform ExportPush {
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out mediump vec4 out_color;
+layout(location = 1) out mediump float out_y;
 
 mediump float luma709(mediump vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+mediump float bt709_limited_y(mediump vec3 rgb) {
+    return clamp(0.062745 + dot(rgb, vec3(0.182586, 0.614231, 0.062007)), 0.062745, 0.921569);
 }
 
 mediump vec3 fix_bt709_uv_swap(mediump vec3 c) {
@@ -136,43 +141,52 @@ void main() {
 
     if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
         out_color = vec4(0.0, 0.0, 0.0, 1.0);
+        out_y = 0.062745;
         return;
     }
 
     mediump float bt = pc.fx_xform.w;
     mediump vec3 col;
     if (bt <= 0.03) {
-        // EXACT FIX: bt near 0 MUST sample u_prev (fixes forward-backward stutter!)
         col = sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
     } else if (bt >= 0.97) {
         col = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
     } else {
         vec4 mv_data = texture(u_mv_smooth, clamp(ruv, vec2(0.002), vec2(0.998)));
         vec2 mv = mv_data.xy;
-        mediump float conf = mv_data.z;
-        vec2 lo = vec2(0.001);
-        vec2 hi = max(pc.uv_crop.xy - vec2(0.001), lo);
+        mediump float conf_p = mv_data.z;
+        mediump float conf_c = mv_data.w;
 
-        // Raw unwarped endpoints (safe fallback for scene cuts, text overlays & disocclusions)
-        mediump vec3 p_raw = texture(u_prev, sample_uv).rgb;
-        mediump vec3 c_raw = texture(u_curr, sample_uv).rgb;
-        mediump float raw_diff = length(p_raw - c_raw);
-
-        // Hard scene cut or popping text (e.g. "1000" vanishing): snap cleanly to nearest true frame!
-        mediump float cut_gate = smoothstep(0.28, 0.48, raw_diff);
-        mediump vec3 safe_col = mix(mix(p_raw, c_raw, bt), (bt < 0.5) ? p_raw : c_raw, cut_gate);
-
-        if (conf > 0.25 && cut_gate < 0.5) {
+        if (conf_p + conf_c < 0.04) {
+            // Global scene cut detected at L2: clean nearest true frame!
+            col = (bt < 0.5)
+                ? sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x)
+                : sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+        } else {
+            vec2 lo = vec2(0.001);
+            vec2 hi = max(pc.uv_crop.xy - vec2(0.001), lo);
             vec2 uv_p = clamp((ruv - mv * bt) * pc.uv_crop.xy, lo, hi);
             vec2 uv_c = clamp((ruv + mv * (1.0 - bt)) * pc.uv_crop.xy, lo, hi);
-            mediump vec3 wp = texture(u_prev, uv_p).rgb;
-            mediump vec3 wc = texture(u_curr, uv_c).rgb;
+
+            mediump float interp_sharp = max(pc.fx_extra.x, 0.25);
+            mediump vec3 wp = sample_prev_sharp(uv_p, pc.uv_crop.xy, step_uv, interp_sharp);
+            mediump vec3 wc = sample_curr_sharp(uv_c, pc.uv_crop.xy, step_uv, interp_sharp);
+
+            // Disocclusion-aware synthesis: when both agree -> smooth bilateral warp;
+            // when one side is occluded -> automatically favor the unoccluded warped source!
             mediump float warp_err = length(wp - wc);
-            // ONLY accept warped pixels if they actually match better than raw & stay clean!
-            mediump float use_warp = (1.0 - smoothstep(0.08, 0.20, warp_err)) * smoothstep(0.25, 0.65, conf);
-            col = mix(safe_col, mix(wp, wc, bt), use_warp);
-        } else {
-            col = safe_col;
+            mediump float w0 = (1.0 - bt) * conf_p;
+            mediump float w1 = bt * conf_c;
+            mediump vec3 warped = (wp * w0 + wc * w1) / max(w0 + w1, 0.0001);
+
+            // Only soften extreme local occlusion mismatch (never copy-paste snap!)
+            if (warp_err > 0.35) {
+                mediump vec3 best_side = (conf_p > conf_c + 0.12) ? wp
+                                       : ((conf_c > conf_p + 0.12) ? wc : ((bt < 0.5) ? wp : wc));
+                col = mix(warped, best_side, smoothstep(0.35, 0.65, warp_err));
+            } else {
+                col = warped;
+            }
         }
     }
 
@@ -196,4 +210,5 @@ void main() {
     col = clamp(col * vig, 0.0, 1.0);
 
     out_color = vec4(col, 1.0);
+    out_y = bt709_limited_y(col);
 }

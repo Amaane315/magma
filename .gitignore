@@ -6,6 +6,7 @@
 
 # Compiled SPIR-V shaders (built in CI via glslangValidator)
 /engine/ve-vulkan/shaders/*.spv
+/engine/ve-media/shaders/*.spv
 
 # Rust & Gradle build artifacts
 /engine/target/

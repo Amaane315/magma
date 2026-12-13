@@ -665,6 +665,10 @@ where
                         klog::log(KLevel::Err, "PROXY-GPU", &format!("render_and_present err: {e}"));
                         break;
                     }
+                    // Force IDR every 30 frames (0.5s @ 60fps) -> 2x faster scrub seeks!
+                    if enc_frames > 0 && enc_frames % 30 == 0 {
+                        request_encoder_idr(api, enc_ptr);
+                    }
                     pts_fifo.push_back(pts);
                     enc_frames += 1;
                     let tot_done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
@@ -746,8 +750,15 @@ where
     let mut prev_job_idx: Option<usize> = None;
     let mut total_kept: u64 = 0;
 
+    let mut claimed_first = false;
     while !is_cancelled() {
-        let j_idx = next_job_idx.fetch_add(1, Ordering::AcqRel);
+        // Worker 0 ALWAYS claims GOP #0 first so Progressive Chunk-0 instant play fires every single time!
+        let j_idx = if worker_id == 0 && !claimed_first {
+            claimed_first = true;
+            0
+        } else {
+            next_job_idx.fetch_add(1, Ordering::AcqRel)
+        };
         if j_idx >= jobs.len() { break; }
         let job = jobs[j_idx];
         let pkt_path = out_base.with_extension(format!("g{}.pkt", job.idx));
@@ -1218,7 +1229,7 @@ where
     let (dst_w, dst_h) = compute_turbo_proxy_dims(src_w as u32, src_h as u32);
     let est_frames = ((dur_us as f64 / 1e6) * 60.0).max(10.0) as u64;
     let shared_done = Arc::new(AtomicU64::new(0));
-    let next_job = Arc::new(AtomicUsize::new(0));
+    let next_job = Arc::new(AtomicUsize::new(1));
     let jobs_arc = Arc::new(gop_jobs);
     progress_pct.store(1, Ordering::Relaxed);
 

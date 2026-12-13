@@ -678,9 +678,14 @@ impl TimelineState {
         bitrate_mbps: u32,
         include_audio: bool,
     ) -> String {
-        let (fx, segments) = if let Ok(mut g) = self.doc.lock() {
+        let (fx, segments, eff_audio) = if let Ok(mut g) = self.doc.lock() {
             g.playing = false;
-            // Collect ALL non-muted video clips across the entire timeline in chronological order!
+            let a_trk_muted = g
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Audio)
+                .all(|t| t.muted);
+            let eff_aud = include_audio && !g.fx.audio_muted && !a_trk_muted;
             let mut vclips: Vec<&TimelineClip> = g
                 .clips
                 .iter()
@@ -694,11 +699,16 @@ impl TimelineState {
             vclips.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
 
             let mut segs: Vec<ExportSegment> = Vec::new();
+            let mut last_tl_end = -1.0f32;
             for c in &vclips {
+                // Skip fully occluded overlapping lower-track clips so timeline duration never doubles
+                if c.start_sec + c.duration_sec <= last_tl_end + 0.02 {
+                    continue;
+                }
                 let s_in = (c.trim_in_sec.max(0.0) * 1_000_000.0).round() as i64;
                 let s_out = ((c.trim_in_sec + c.duration_sec).max(0.05) * 1_000_000.0).round() as i64;
+                last_tl_end = last_tl_end.max(c.start_sec + c.duration_sec);
                 if let Some(last) = segs.last_mut() {
-                    // Coalesce contiguous splits into 1 seamless segment (zero seek overhead!)
                     if (s_in - last.src_out_us).abs() <= 50_000 && s_out > last.src_out_us {
                         last.src_out_us = s_out;
                         continue;
@@ -709,18 +719,18 @@ impl TimelineState {
             klog::log(
                 KLevel::Info,
                 "EXPORT",
-                &format!("Sequence Export Plan: {} timeline clips -> {} merged segments", vclips.len(), segs.len()),
+                &format!("Sequence Export Plan: {} timeline clips -> {} merged segments (audio={})", vclips.len(), segs.len(), eff_aud),
             );
-            (g.fx, segs)
+            (g.fx, segs, eff_aud)
         } else {
-            (FxParams::default(), Vec::new())
+            (FxParams::default(), Vec::new(), include_audio)
         };
         let req = ExportRequest {
             codec_hevc,
             short_side,
             target_fps,
             bitrate_mbps,
-            include_audio,
+            include_audio: eff_audio,
             segments,
             fx: ExportFxParams {
                 exposure: fx.exposure,

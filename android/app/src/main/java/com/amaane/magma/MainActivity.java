@@ -451,13 +451,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         highlightGroup(delivBitBtns, bIdx);
 
         if (deliverSpecCard != null) {
-            String optFlow = expFps > 60 ? "GPU Bidirectional Optical Flow ACTIVE (" + expFps + "fps synthesis)" : "Native Frame Cadence + GPU CAS/ACES/LUT/Wheels";
-            String dstNote = "Gallery -> Movies/Magma/ (Auto-Publish, 0-Byte Protected)";
+            String optFlow = expFps > 60
+                    ? "3-Level Hierarchical Vulkan Optical Flow (40x22->80x45->160x90, " + expFps + "fps)"
+                    : "Native Cadence (Optical Flow bypassed for max speed) + GPU CAS/ACES/LUT";
+            String capNote = expShortSide > 1080
+                    ? "NOTE: >1080p uses SW encoder + SW Gallery decode (use 1080p for smooth HW 120fps playback)"
+                    : "HW Venus VPU path + Playback-Safe Bitrate + BT.709 VUI (smooth Gallery playback)";
             deliverSpecCard.setText(
-                    "PIPELINE : CPU All-8 Decode -> Adreno Vulkan 1.1 Grade -> HW/SW Surface Encode -> MP4\n"
+                    "PIPELINE : 2-Slot Async GPU MRT + Ping-Pong Pyramid -> Exact-PTS Encode -> MP4\n"
                   + "MOTION   : " + optFlow + "\n"
-                  + "SOURCE   : Original Master File (Proxy NEVER used for Export!) | Clip: " + lastImportedName + "\n"
-                  + "OUTPUT   : " + dstNote
+                  + "SILICON  : " + capNote + "\n"
+                  + "OUTPUT   : Gallery -> Movies/Magma/ | Master: " + lastImportedName
             );
         }
     }

@@ -303,12 +303,24 @@ fn open_best_bytebuffer_encoder(
                 continue;
             }
 
-            // Exact bitrate math: encoder sees uniform cfg_fps timestamps, muxer plays at target_fps!
-            // So bitrate_enc = target_bitrate * (cfg_fps / target_fps) yields EXACT target playback bitrate!
+            // Playback-Safe Bitrate Math:
+            // Cap ACTUAL playback bitrate first so mobile Gallery HW/SW decoders NEVER choke at 120fps,
+            // then scale to cfg_fps timestamps so muxed output hits exact target playback Mbps!
             let is_sw = explicit_name.is_some();
-            let scaled_mbps = ((bitrate_mbps as f64) * (cfg_fps as f64 / target_fps.max(1) as f64)).round() as u32;
-            let cap_mbps = if is_sw { scaled_mbps.clamp(4, 24) } else { scaled_mbps.clamp(4, 60) };
-            let bps = ((cap_mbps as i64) * 1_000_000).min(i32::MAX as i64) as i32;
+            let max_play_mbps = if is_sw {
+                if target_fps > 60 { 24 } else { 32 }
+            } else if target_fps > 60 {
+                if codec_hevc { 38 } else { 44 }
+            } else {
+                55
+            };
+            let eff_play_mbps = bitrate_mbps.clamp(4, max_play_mbps);
+            let enc_mbps = ((eff_play_mbps as f64) * (cfg_fps as f64 / target_fps.max(1) as f64))
+                .round()
+                .clamp(3.0, if is_sw { 24.0 } else { 55.0 }) as u32;
+            let bps = ((enc_mbps as i64) * 1_000_000).min(i32::MAX as i64) as i32;
+            // Scale keyframe interval by (target_fps / cfg_fps) so real playback gets 1 keyframe / sec!
+            let i_frame_int = ((target_fps + cfg_fps - 1) / cfg_fps.max(1)).clamp(1, 4) as i32;
 
             let efmt = unsafe { (api.format_new)() };
             if let Ok(cm) = CString::new(mime) {
@@ -318,10 +330,13 @@ fn open_best_bytebuffer_encoder(
                     (api.format_set_int32)(efmt, c"height".as_ptr(), dst_h as i32);
                     (api.format_set_int32)(efmt, c"color-format".as_ptr(), cf);
                     (api.format_set_int32)(efmt, c"bitrate".as_ptr(), bps);
-                    (api.format_set_int32)(efmt, c"bitrate-mode".as_ptr(), 1); // Clean VBR with exact PTS!
+                    (api.format_set_int32)(efmt, c"bitrate-mode".as_ptr(), 1);
                     (api.format_set_int32)(efmt, c"frame-rate".as_ptr(), cfg_fps as i32);
-                    (api.format_set_int32)(efmt, c"i-frame-interval".as_ptr(), 1);
+                    (api.format_set_int32)(efmt, c"i-frame-interval".as_ptr(), i_frame_int);
                     (api.format_set_int32)(efmt, c"max-bframes".as_ptr(), 0);
+                    (api.format_set_int32)(efmt, c"color-standard".as_ptr(), 1); // BT.709
+                    (api.format_set_int32)(efmt, c"color-transfer".as_ptr(), 3); // SDR
+                    (api.format_set_int32)(efmt, c"color-range".as_ptr(), 2);    // Limited
                     (api.format_set_int32)(efmt, c"operating-rate".as_ptr(), 1000);
                     (api.format_set_int32)(efmt, c"priority".as_ptr(), 0);
                 }
@@ -370,8 +385,8 @@ fn open_best_bytebuffer_encoder(
                 KLevel::Info,
                 "EXPORT",
                 &format!(
-                    "Exact-PTS Encoder ACTIVE: {label} {}x{} @ {}fps (cfg={}fps, {}M, s={} sl={} nv12={})",
-                    dst_w, dst_h, target_fps, cfg_fps, cap_mbps, stride, slice_h, is_nv12
+                    "Exact-PTS Encoder ACTIVE: {label} {}x{} @ {}fps (cfg={}fps, enc={}M -> play~{}M, gop={}s, s={} sl={} nv12={})",
+                    dst_w, dst_h, target_fps, cfg_fps, enc_mbps, eff_play_mbps, i_frame_int, stride, slice_h, is_nv12
                 ),
             );
             return Ok(OpenedEncoder {
@@ -543,7 +558,17 @@ fn run_export_job(
         return Err("Export AImageReader failed".to_string());
     }
     let mut r_win: *mut c_void = core::ptr::null_mut();
-    let _ = unsafe { (api.image_reader_get_window)(reader, &mut r_win) };
+    if unsafe { (api.image_reader_get_window)(reader, &mut r_win) } != 0 || r_win.is_null() {
+        drop(vk_exp);
+        unsafe {
+            (api.image_reader_delete)(reader);
+            let _ = (api.codec_stop)(enc);
+            let _ = (api.codec_delete)(enc);
+            (api.format_delete)(v_fmt);
+            (api.extractor_delete)(v_ext);
+        }
+        return Err("Export AImageReader_getWindow failed".to_string());
+    }
 
     let mut dec: *mut c_void = core::ptr::null_mut();
     let mut dec_is_sw = false;
@@ -671,6 +696,7 @@ fn run_export_job(
         let mut aud_seg_idx: usize = 0;
         let mut aud_tl_off: i64 = 0;
         let mut aud_pkts: u64 = 0;
+        let mut last_a_pts: i64 = -1;
         let mut aud_buf = vec![0u8; 64 * 1024];
         let mut pts_fifo: VecDeque<i64> = VecDeque::with_capacity(64);
         let mut last_v_pts: i64 = 0;
@@ -680,6 +706,9 @@ fn run_export_job(
         let mut last_ui_ticks: u64 = 0;
         let mut prev_item: Option<(Arc<DecodedVideoFrame>, i64)> = None;
         let mut render_err: Option<String> = None;
+        let mut pending_slot: Option<(usize, i64, u64)> = None;
+        let mut next_slot: usize = 0;
+        let allow_interp = target_fps > 60;
 
         let mut drain_encoder = |mux_started: &mut bool,
                                  v_mux_track: &mut usize,
@@ -750,12 +779,14 @@ fn run_export_job(
                                         unsafe { let _ = (api.extractor_advance)(aext_ptr); }
                                         continue;
                                     }
-                                    let tl_apts = aud_tl_off + (raw_apts - aseg.src_in_us);
+                                    let mut tl_apts = aud_tl_off + (raw_apts - aseg.src_in_us);
                                     if tl_apts > pts + 100_000 { break; }
                                     let asz = unsafe {
                                         (api.extractor_read_sample_data)(aext_ptr, aud_buf.as_mut_ptr(), aud_buf.len())
                                     };
                                     if asz < 0 { *aud_eos = true; break; }
+                                    if tl_apts <= last_a_pts { tl_apts = last_a_pts + 1_000; }
+                                    last_a_pts = tl_apts;
                                     let ai = AMediaCodecBufferInfo {
                                         offset: 0,
                                         size: asz as i32,
@@ -780,20 +811,20 @@ fn run_export_job(
             false
         };
 
-        let submit_one = |vk: &mut VulkanExportRenderer,
-                          prev: &Arc<DecodedVideoFrame>,
-                          curr: &Arc<DecodedVideoFrame>,
-                          blend_t: f32,
-                          mux_pts_us: i64,
-                          enc_idx: u64,
-                          pts_fifo: &mut VecDeque<i64>,
-                          drain: &mut dyn FnMut(&mut VecDeque<i64>, i64) -> bool|
+        let encode_completed_slot = |vk: &mut VulkanExportRenderer,
+                                     slot_id: usize,
+                                     mux_pts_us: i64,
+                                     enc_idx: u64,
+                                     pts_fifo: &mut VecDeque<i64>,
+                                     drain: &mut dyn FnMut(&mut VecDeque<i64>, i64) -> bool|
          -> Result<(), String> {
+            // Drain encoder output FIRST so we never hit 10ms input starvation!
+            let _ = drain(pts_fifo, 0);
             let mut ein: isize = -1;
-            for _ in 0..40 {
-                ein = unsafe { (api.codec_dequeue_input_buffer)(enc_ptr, 10_000) };
+            for _ in 0..60 {
+                ein = unsafe { (api.codec_dequeue_input_buffer)(enc_ptr, 4_000) };
                 if ein >= 0 { break; }
-                let _ = drain(pts_fifo, 1_000);
+                let _ = drain(pts_fifo, 2_000);
                 if cancel_g.load(Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -810,8 +841,7 @@ fn run_export_job(
                 return Err(format!("Encoder input buffer too small ({dst_cap} < {frame_bytes})"));
             }
             let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst_ptr, dst_cap) };
-            vk.render_to_encoder_buf(prev, curr, blend_t, &fx_copy, dst_slice, enc_stride, enc_slice_h, enc_is_nv12)?;
-            // Feed 100% uniform cfg_fps timestamps to encoder -> ZERO blur flicker, ZERO QP oscillation!
+            vk.collect_to_encoder_buf(slot_id, dst_slice, enc_stride, enc_slice_h, enc_is_nv12)?;
             unsafe {
                 let _ = (api.codec_queue_input_buffer)(
                     enc_ptr,
@@ -827,6 +857,36 @@ fn run_export_job(
             Ok(())
         };
 
+        let submit_pipelined = |vk: &mut VulkanExportRenderer,
+                                pending_slot: &mut Option<(usize, i64, u64)>,
+                                next_slot: &mut usize,
+                                prev: &Arc<DecodedVideoFrame>,
+                                curr: &Arc<DecodedVideoFrame>,
+                                blend_t: f32,
+                                mux_pts_us: i64,
+                                enc_idx: u64,
+                                pts_fifo: &mut VecDeque<i64>,
+                                drain: &mut dyn FnMut(&mut VecDeque<i64>, i64) -> bool|
+         -> Result<(), String> {
+            let cur_s = *next_slot;
+            let eff_t = if allow_interp {
+                blend_t
+            } else if blend_t < 0.5 {
+                0.0
+            } else {
+                1.0
+            };
+            // 1. Kick off Adreno GPU render for Frame N asynchronously (~0.3ms)
+            vk.submit_render(cur_s, prev, curr, eff_t, &fx_copy)?;
+            // 2. While GPU renders Frame N, copy + encode Frame N-1 in parallel!
+            if let Some((ps, pmux, pidx)) = pending_slot.take() {
+                encode_completed_slot(vk, ps, pmux, pidx, pts_fifo, drain)?;
+            }
+            *pending_slot = Some((cur_s, mux_pts_us, enc_idx));
+            *next_slot = 1 - cur_s;
+            Ok(())
+        };
+
         while let Ok(item) = rx.recv() {
             if cancel_g.load(Ordering::Relaxed) || render_err.is_some() {
                 break;
@@ -834,7 +894,6 @@ fn run_export_job(
             let curr = item.frame;
             let curr_tl_pts = item.tl_pts_us;
             if item.is_cut {
-                // Never Optical-Flow across a hard edit cut!
                 prev_item = None;
             }
             if let Some((ref prev, prev_tl_pts)) = prev_item {
@@ -842,8 +901,10 @@ fn run_export_job(
                 let mut emitted = 0u32;
                 while next_out_pts_us <= curr_tl_pts + (frame_step_us / 3) && emitted < 6 {
                     let t = ((next_out_pts_us - prev_tl_pts) as f32 / span as f32).clamp(0.0, 1.0);
-                    let res = submit_one(
+                    let res = submit_pipelined(
                         &mut vk,
+                        &mut pending_slot,
+                        &mut next_slot,
                         prev,
                         &curr,
                         t,
@@ -864,9 +925,12 @@ fn run_export_job(
                     if cancel_g.load(Ordering::Relaxed) { break; }
                 }
             } else {
-                let out_pts = next_out_pts_us.max(curr_tl_pts);
-                let res = submit_one(
+                // Exact monotonic grid across cuts (zero dropped post-cut frame!)
+                let out_pts = if enc_frames == 0 { curr_tl_pts } else { next_out_pts_us };
+                let res = submit_pipelined(
                     &mut vk,
+                    &mut pending_slot,
+                    &mut next_slot,
                     &curr,
                     &curr,
                     1.0,
@@ -906,6 +970,23 @@ fn run_export_job(
             }
         }
 
+        // Flush final pipelined GPU slot before EOS
+        if render_err.is_none() && !cancel_g.load(Ordering::Relaxed) {
+            if let Some((ps, pmux, pidx)) = pending_slot.take() {
+                if let Err(e) = encode_completed_slot(
+                    &mut vk,
+                    ps,
+                    pmux,
+                    pidx,
+                    &mut pts_fifo,
+                    &mut |pf, to| {
+                        drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to)
+                    },
+                ) {
+                    render_err = Some(e);
+                }
+            }
+        }
         drop(prev_item);
         if render_err.is_none() && !cancel_g.load(Ordering::Relaxed) {
             for _ in 0..30 {
@@ -952,16 +1033,20 @@ fn run_export_job(
                         }
                         let asz = unsafe { (api.extractor_read_sample_data)(aext_ptr, aud_buf.as_mut_ptr(), aud_buf.len()) };
                         if asz < 0 { break; }
+                        let mut tl_apts = aud_tl_off + (raw_apts - aseg.src_in_us);
+                        if tl_apts <= last_a_pts { tl_apts = last_a_pts + 1_000; }
+                        last_a_pts = tl_apts;
                         let ai = AMediaCodecBufferInfo {
                             offset: 0,
                             size: asz as i32,
-                            presentation_time_us: aud_tl_off + (raw_apts - aseg.src_in_us),
+                            presentation_time_us: tl_apts,
                             flags: 0,
                         };
                         unsafe {
                             let _ = (api.muxer_write_sample_data)(mux_ptr, at, aud_buf.as_ptr(), &ai);
                             let _ = (api.extractor_advance)(aext_ptr);
                         }
+                        aud_pkts += 1;
                     }
                 }
             }
