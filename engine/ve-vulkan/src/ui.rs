@@ -318,7 +318,10 @@ impl TimelineState {
     pub fn is_proxy_building(&self) -> bool {
         self.video_player
             .get()
-            .map(|p| p.stats().proxy_pct <= 100)
+            .map(|p| {
+                let s = p.stats();
+                s.proxy_pct <= 100 && !s.proxy_partial_ready
+            })
             .unwrap_or(false)
     }
 
@@ -429,8 +432,10 @@ impl TimelineState {
                 .get()
                 .map(|p| {
                     let s = p.stats();
-                    if s.proxy_pct <= 100 {
-                        format!("TURBO-PROXY:{}%", s.proxy_pct)
+                    if s.proxy_pct <= 100 && s.proxy_partial_ready {
+                        format!("VID:{:.0}fps(CHUNK0) BG:{}%", s.video_fps, s.proxy_pct)
+                    } else if s.proxy_pct <= 100 {
+                        format!("CHUNK0-PROXY:{}%", s.proxy_pct)
                     } else if s.active {
                         let m = if s.is_proxy {
                             "PROXY-HW"
@@ -890,8 +895,10 @@ impl TimelineState {
                     let aud = self.audio_stats();
                     let luts = ["REC709", "CINEMA", "TEAL", "NOIR", "WARM", "VIBR"];
                     let lut = luts[(g.fx.lut_id as usize).min(5)];
-                    let dec_line = if vs.proxy_pct <= 100 {
-                        format!("PROXY:{}%\nTURBO 540p\nGPU IDLE", vs.proxy_pct)
+                    let dec_line = if vs.proxy_pct <= 100 && vs.proxy_partial_ready {
+                        format!("CHUNK0 LIVE\nBG-PXY:{}%\n{:.0} fps", vs.proxy_pct, vs.video_fps)
+                    } else if vs.proxy_pct <= 100 {
+                        format!("CHUNK0:{}%\nVULKAN 4x4\nBUILDING", vs.proxy_pct)
                     } else if vs.is_proxy {
                         let fps_s = if g.playing { format!("{:.0} fps", vs.video_fps) } else { "PAUSED".to_string() };
                         format!("HW-PROXY\n{}x{}\n{fps_s}", vs.width, vs.height)

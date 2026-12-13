@@ -746,6 +746,7 @@ impl AudioPlayer {
         let sh = Arc::clone(&shared);
         let worker = std::thread::spawn(move || {
             klog::set_thread_name("magma-aud");
+            let _ = ve_hal::cpu::pin_little_cluster();
             klog::log(KLevel::Info, "AAUDIO", "Callback-SPSC AAudio worker ready");
 
             let mut active: Option<ActiveAudio> = None;
@@ -813,6 +814,10 @@ impl AudioPlayer {
                 let target_us = ((src_sec * 1_000_000.0) as i64).min(aud.duration_us);
                 let near_end = target_us >= aud.duration_us.saturating_sub(250_000);
                 if aud.eos_out && near_end {
+                    // Stop callback pull once ring drains at EOF so 0 false underruns are counted!
+                    if aud.buffered_us() < 15_000 {
+                        aud.ring.playing.store(false, Ordering::Relaxed);
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     continue;
                 }

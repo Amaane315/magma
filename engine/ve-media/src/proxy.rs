@@ -45,7 +45,8 @@ fn sw_decoder_names(mime: &str) -> &'static [&'static str] {
 }
 
 fn is_droppable_h264_non_ref(data: &[u8]) -> bool {
-    let n = data.len();
+    // Only inspect header NALUs (first 64 bytes) — never scan 125MB of slice payload!
+    let n = data.len().min(64);
     if n < 5 {
         return false;
     }
@@ -304,7 +305,9 @@ fn try_open_surface_encoder(
         (api.format_set_int32)(efmt, c"width".as_ptr(), dst_w as i32);
         (api.format_set_int32)(efmt, c"height".as_ptr(), dst_h as i32);
         (api.format_set_int32)(efmt, c"color-format".as_ptr(), COLOR_FORMAT_SURFACE);
-        (api.format_set_int32)(efmt, c"bitrate".as_ptr(), 4_200_000);
+        // Compensate wall-clock surface interval (~3x slower than 30fps on 4K SW) + CBR mode -> ~6-8MB proxy
+        (api.format_set_int32)(efmt, c"bitrate".as_ptr(), 1_400_000);
+        (api.format_set_int32)(efmt, c"bitrate-mode".as_ptr(), 2);
         (api.format_set_int32)(efmt, c"frame-rate".as_ptr(), 30);
         (api.format_set_int32)(efmt, c"i-frame-interval".as_ptr(), 1);
         (api.format_set_int32)(efmt, c"max-bframes".as_ptr(), 0);
@@ -357,7 +360,7 @@ fn encode_segment_to_pkt_file(
     progress_pct: Arc<AtomicU8>,
     preview_opt: Option<(Arc<Mutex<Option<Arc<DecodedVideoFrame>>>>, Arc<AtomicBool>, u64)>,
 ) -> Result<SegmentResult, String> {
-    klog::set_thread_name(if seg_id == 0 { "magma-px0" } else { "magma-px1" });
+    klog::set_thread_name(match seg_id { 0 => "magma-px0", 1 => "magma-px1", _ => "magma-px2" });
     let _ = ve_hal::cpu::unpin_current_thread_all_cores();
     let api = media_api().map_err(|e| format!("media_api: {e}"))?;
     let is_cancelled = || proxy_gen.load(Ordering::Relaxed) != my_gen;
@@ -639,7 +642,7 @@ fn encode_segment_to_pkt_file(
     let pct_enc = Arc::clone(&progress_pct);
 
     let enc_thread = std::thread::spawn(move || -> (u64, Vec<u8>) {
-        klog::set_thread_name(if seg_id == 0 { "magma-gk0" } else { "magma-gk1" });
+        klog::set_thread_name(match seg_id { 0 => "magma-gk0", 1 => "magma-gk1", _ => "magma-gk2" });
         let _ = ve_hal::cpu::unpin_current_thread_all_cores();
         let enc_ptr = enc_addr as *mut c_void;
         let mut scaler_opt = vk_scaler;
@@ -832,6 +835,7 @@ fn encode_segment_to_pkt_file(
     let mut last_kept_pts: i64 = -100_000;
     let mut kept_count: u64 = 0;
     let mut fed_count: u64 = 0;
+    let mut consec_ref: u32 = 0;
     let mut d_info = AMediaCodecBufferInfo::default();
     let mut last_preview_weak: Option<Weak<DecodedVideoFrame>> = None;
 
@@ -873,12 +877,16 @@ fn encode_segment_to_pkt_file(
                     }
                     break;
                 }
-                let pkt_bytes = unsafe { core::slice::from_raw_parts(ptr, sz as usize) };
-                if is_avc && fed_count > 0 && is_droppable_h264_non_ref(pkt_bytes) {
-                    unsafe {
-                        let _ = (api.extractor_advance)(extractor);
+                if is_avc && fed_count > 0 && consec_ref < 24 {
+                    let pkt_bytes = unsafe { core::slice::from_raw_parts(ptr, (sz as usize).min(64)) };
+                    if is_droppable_h264_non_ref(pkt_bytes) {
+                        consec_ref = 0;
+                        unsafe {
+                            let _ = (api.extractor_advance)(extractor);
+                        }
+                        continue;
                     }
-                    continue;
+                    consec_ref += 1;
                 }
                 fed_count += 1;
                 unsafe {
@@ -1037,18 +1045,18 @@ fn encode_segment_to_pkt_file(
     })
 }
 
-fn find_split_keyframe_us(
+fn find_progressive_splits_us(
     api: &'static MediaNdkApi,
     src_fd: i32,
     file_size: i64,
-) -> (i32, i32, i32, i64, i64) {
+) -> (i32, i32, i32, i64, i64, i64) {
     let ext = unsafe { (api.extractor_new)() };
     if ext.is_null() {
-        return (1920, 1080, 0, 10_000_000, 0);
+        return (1920, 1080, 0, 10_000_000, 0, 0);
     }
     if unsafe { (api.extractor_set_data_source_fd)(ext, src_fd, 0, file_size) } != 0 {
         unsafe { (api.extractor_delete)(ext) };
-        return (1920, 1080, 0, 10_000_000, 0);
+        return (1920, 1080, 0, 10_000_000, 0, 0);
     }
 
     let n = unsafe { (api.extractor_get_track_count)(ext) };
@@ -1082,19 +1090,30 @@ fn find_split_keyframe_us(
         unsafe { (api.format_delete)(fmt) };
     }
 
-    let mut split1 = 0i64;
-    if found && dur >= 4_000_000 {
+    let mut chunk0_end = 0i64;
+    let mut mid_split = 0i64;
+    if found && dur >= 5_000_000 {
         unsafe {
-            let _ = (api.extractor_seek_to)(ext, dur / 2, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
-            let k1 = (api.extractor_get_sample_time)(ext);
-            if k1 > 1_000_000 && k1 < dur - 1_000_000 {
-                split1 = k1;
+            let _ = (api.extractor_seek_to)(ext, 2_400_000, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+            let mut k0 = (api.extractor_get_sample_time)(ext);
+            if k0 < 1_000_000 {
+                let _ = (api.extractor_seek_to)(ext, 3_600_000, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+                k0 = (api.extractor_get_sample_time)(ext);
+            }
+            if k0 >= 1_000_000 && k0 < dur - 2_000_000 {
+                chunk0_end = k0;
+                let mid_target = k0 + (dur - k0) / 2;
+                let _ = (api.extractor_seek_to)(ext, mid_target, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+                let km = (api.extractor_get_sample_time)(ext);
+                if km > k0 + 1_000_000 && km < dur - 1_000_000 {
+                    mid_split = km;
+                }
             }
         }
     }
 
     unsafe { (api.extractor_delete)(ext) };
-    (w.max(64), h.max(64), rot, dur.max(100_000), split1)
+    (w.max(64), h.max(64), rot, dur.max(100_000), chunk0_end, mid_split)
 }
 
 fn mux_segments_to_mp4(
@@ -1230,10 +1249,10 @@ fn mux_segments_to_mp4(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_720p_hw_proxy(
+pub fn build_720p_hw_proxy<F>(
     src_fd0: i32,
     src_fd1: i32,
-    _src_fd2: i32,
+    src_fd2: i32,
     file_size: i64,
     out_path: PathBuf,
     proxy_gen: Arc<AtomicU64>,
@@ -1242,14 +1261,19 @@ pub fn build_720p_hw_proxy(
     preview_sink: Arc<Mutex<Option<Arc<DecodedVideoFrame>>>>,
     dirty_wake: Arc<AtomicBool>,
     preview_gen: u64,
-) -> Result<PathBuf, String> {
+    on_partial_ready: F,
+) -> Result<PathBuf, String>
+where
+    F: FnOnce(PathBuf),
+{
     let t0 = read_ticks();
     let api = media_api().map_err(|e| format!("media_api: {e}"))?;
     if let Some(parent) = out_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let (src_w, src_h, rot_deg, dur_us, split1) = find_split_keyframe_us(api, src_fd0, file_size);
+    let (src_w, src_h, rot_deg, dur_us, chunk0_end, mid_split) =
+        find_progressive_splits_us(api, src_fd0, file_size);
     let (dst_w, dst_h) = compute_turbo_proxy_dims(src_w as u32, src_h as u32);
     let est_frames = ((dur_us as f64 / 1e6) * 30.0).max(10.0) as u64;
     let shared_done = Arc::new(AtomicU64::new(0));
@@ -1257,45 +1281,102 @@ pub fn build_720p_hw_proxy(
 
     let seg0_path = out_path.with_extension("seg0.pkt");
     let seg1_path = out_path.with_extension("seg1.pkt");
+    let seg2_path = out_path.with_extension("seg2.pkt");
+    let part0_mp4 = out_path.with_extension("part0.mp4");
     let p_opt = Some((preview_sink, dirty_wake, preview_gen));
 
-    // Optimal 2x-GOP Heterogeneous Split (1 Big + 3 LITTLE per decoder + Native Vulkan GPU 4x4 Surface Downscale)
-    let segs: Vec<SegmentResult> = if split1 > 0 && src_fd1 >= 0 {
+    // Progressive "Chunk-0 First" Pipeline:
+    // Phase 1 (~2.5-3.5s): Encode Chunk 0 (0..~2.4s) at 100% 8-core speed -> INSTANT playable HW-VPU proxy!
+    // Phase 2 (background): Encode remaining clip 2x-GOP parallel -> stitch into permanent cached MP4!
+    let segs: Vec<SegmentResult> = if chunk0_end > 0 && src_fd1 >= 0 {
         klog::log(
             KLevel::Info,
             "PROXY",
             &format!(
-                "2x-GOP CPU+Vulkan-GPU Proxy START: {}x{} -> {}x{} | split@{:.2}s",
-                src_w,
-                src_h,
-                dst_w,
-                dst_h,
-                split1 as f64 / 1e6
+                "PROGRESSIVE Proxy START: {}x{} -> {}x{} | Chunk0=0..{:.2}s + BG 2x-GOP",
+                src_w, src_h, dst_w, dst_h, chunk0_end as f64 / 1e6
             ),
         );
-        let (pgen1, done1, pct1, s1p) = (
+
+        let s0 = match encode_segment_to_pkt_file(
+            0,
+            src_fd0,
+            file_size,
+            0,
+            chunk0_end,
+            dst_w,
+            dst_h,
+            seg0_path.clone(),
             Arc::clone(&proxy_gen),
+            my_gen,
             Arc::clone(&shared_done),
+            est_frames,
             Arc::clone(&progress_pct),
-            seg1_path.clone(),
-        );
-        let h1 = std::thread::spawn(move || {
-            encode_segment_to_pkt_file(
-                1, src_fd1, file_size, split1, 0, dst_w, dst_h, s1p, pgen1, my_gen, done1, est_frames, pct1, None,
-            )
-        });
-        let r0 = encode_segment_to_pkt_file(
-            0, src_fd0, file_size, 0, split1, dst_w, dst_h, seg0_path.clone(),
-            Arc::clone(&proxy_gen), my_gen, Arc::clone(&shared_done), est_frames, Arc::clone(&progress_pct), p_opt,
-        );
-        let r1 = h1.join().unwrap_or_else(|_| Err("seg1 panicked".to_string()));
-        match (r0, r1) {
-            (Ok(s0), Ok(s1)) => vec![s0, s1],
-            (Err(e), _) | (_, Err(e)) => {
-                let _ = std::fs::remove_file(&seg0_path);
-                let _ = std::fs::remove_file(&seg1_path);
+            p_opt,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
                 progress_pct.store(255, Ordering::Relaxed);
                 return Err(e);
+            }
+        };
+
+        // Immediately mux Chunk 0 -> hot-swap player so editing starts in ~3 seconds!
+        if let Ok(n0) = mux_segments_to_mp4(api, &part0_mp4, dst_w, dst_h, rot_deg, core::slice::from_ref(&s0)) {
+            if n0 >= 2 {
+                let c0_sec = ticks_to_ns(read_ticks().saturating_sub(t0)) as f64 / 1e9;
+                klog::log(
+                    KLevel::Info,
+                    "PROXY",
+                    &format!("CHUNK-0 READY ({n0}f) in {c0_sec:.2}s! Launching instant HW-VPU playback while BG completes..."),
+                );
+                on_partial_ready(part0_mp4.clone());
+            }
+        }
+
+        // Phase 2: encode remaining clip in parallel (2x-GOP if mid_split & src_fd2 available)
+        if mid_split > chunk0_end && src_fd2 >= 0 {
+            let (pgen2, done2, pct2, s2p) = (
+                Arc::clone(&proxy_gen),
+                Arc::clone(&shared_done),
+                Arc::clone(&progress_pct),
+                seg2_path.clone(),
+            );
+            let h2 = std::thread::spawn(move || {
+                encode_segment_to_pkt_file(
+                    2, src_fd2, file_size, mid_split, 0, dst_w, dst_h, s2p, pgen2, my_gen, done2, est_frames, pct2, None,
+                )
+            });
+            let r1 = encode_segment_to_pkt_file(
+                1, src_fd1, file_size, chunk0_end, mid_split, dst_w, dst_h, seg1_path.clone(),
+                Arc::clone(&proxy_gen), my_gen, Arc::clone(&shared_done), est_frames, Arc::clone(&progress_pct), None,
+            );
+            let r2 = h2.join().unwrap_or_else(|_| Err("seg2 panicked".to_string()));
+            match (r1, r2) {
+                (Ok(s1), Ok(s2)) => vec![s0, s1, s2],
+                (Err(e), _) | (_, Err(e)) => {
+                    let _ = std::fs::remove_file(&seg0_path);
+                    let _ = std::fs::remove_file(&seg1_path);
+                    let _ = std::fs::remove_file(&seg2_path);
+                    let _ = std::fs::remove_file(&part0_mp4);
+                    progress_pct.store(255, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        } else {
+            let r1 = encode_segment_to_pkt_file(
+                1, src_fd1, file_size, chunk0_end, 0, dst_w, dst_h, seg1_path.clone(),
+                Arc::clone(&proxy_gen), my_gen, Arc::clone(&shared_done), est_frames, Arc::clone(&progress_pct), None,
+            );
+            match r1 {
+                Ok(s1) => vec![s0, s1],
+                Err(e) => {
+                    let _ = std::fs::remove_file(&seg0_path);
+                    let _ = std::fs::remove_file(&seg1_path);
+                    let _ = std::fs::remove_file(&part0_mp4);
+                    progress_pct.store(255, Ordering::Relaxed);
+                    return Err(e);
+                }
             }
         }
     } else {
@@ -1316,6 +1397,7 @@ pub fn build_720p_hw_proxy(
     for s in &segs {
         let _ = std::fs::remove_file(&s.pkt_path);
     }
+    let _ = std::fs::remove_file(&part0_mp4);
 
     let written = match mux_res {
         Ok(n) if n >= 2 => n,

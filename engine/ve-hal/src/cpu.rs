@@ -99,6 +99,55 @@ pub fn unpin_current_thread_all_cores() -> bool {
     }
 }
 
+pub fn pin_current_thread_cores(cores: &[usize]) -> bool {
+    if cores.is_empty() {
+        return false;
+    }
+    unsafe {
+        let mut set: libc::cpu_set_t = core::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        let mut added = 0usize;
+        for &c in cores {
+            if c < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(c, &mut set);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return false;
+        }
+        libc::sched_setaffinity(0, core::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+/// Pin Vulkan render thread to the Big CPU cluster (e.g. C6+C7 on 8-core SoCs)
+/// so a single-core preemption never stalls VSync.
+pub fn pin_big_cluster(fastest_core_id: usize) -> bool {
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize;
+    if n >= 6 && fastest_core_id >= 1 {
+        pin_current_thread_cores(&[fastest_core_id - 1, fastest_core_id])
+    } else {
+        pin_current_thread(fastest_core_id)
+    }
+}
+
+/// Pin background HW-VPU / AAudio / Sensor threads to LITTLE cores (C0..C5 on 8-core SoCs)
+/// so they NEVER preempt the Vulkan render thread on Big cores!
+pub fn pin_little_cluster() -> bool {
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize;
+    if n >= 6 {
+        let lit_end = n - 2;
+        let mut cores = [0usize; 8];
+        let cnt = lit_end.min(8);
+        for (i, slot) in cores[..cnt].iter_mut().enumerate() {
+            *slot = i;
+        }
+        pin_current_thread_cores(&cores[..cnt])
+    } else {
+        unpin_current_thread_all_cores()
+    }
+}
+
 fn read_max_freq_khz(core_id: usize) -> u64 {
     let path = format!("/sys/devices/system/cpu/cpu{core_id}/cpufreq/cpuinfo_max_freq");
     fs::read_to_string(path)

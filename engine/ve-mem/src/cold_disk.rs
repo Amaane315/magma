@@ -81,8 +81,8 @@ pub fn verify_cold_tmp_mmap(cache_dir: &str) -> Result<String, String> {
         }
     }
 
-    cleanup_tmp_dir(&tmp_root);
-    Ok("OK (256KB mmap + MADV/FADV_DONTNEED + wiped)".to_string())
+    let _ = fs::remove_file(&probe_file);
+    Ok("OK (256KB mmap + MADV/FADV_DONTNEED + probe wiped)".to_string())
 }
 
 pub fn cleanup_tmp_dir(path: &Path) {

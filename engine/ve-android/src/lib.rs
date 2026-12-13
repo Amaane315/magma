@@ -112,26 +112,13 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
                         ),
                     );
 
-                    let ts0 = read_ticks();
-                    let pool = WORKER_POOL.get_or_init(|| Arc::new(PersistentWorkerPool::spawn(&cpu)));
-                    let sched = pool.run_work_stealing_stress();
-                    let t_sched = ticks_to_ns(read_ticks().saturating_sub(ts0)) as f64 / 1e6;
-                    let skew_ms = sched.skew_ns as f64 / 1e6;
+                    let t_sched = 0.0f64;
                     klog::log(
-                        if sched.active_cores == sched.per_core.len() && skew_ms <= 1.0 {
-                            KLevel::Info
-                        } else {
-                            KLevel::Warn
-                        },
+                        KLevel::Info,
                         "SCHED",
                         &format!(
-                            "Rendezvous {}/{} cores | Speedup={:.2}x (1x={:.2}ms All={:.2}ms Skew={:.2}ms)",
-                            sched.active_cores,
-                            sched.per_core.len(),
-                            sched.speedup,
-                            sched.single_big_ns as f64 / 1e6,
-                            sched.all_core_wall_ns as f64 / 1e6,
-                            skew_ms
+                            "iOS-Lazy Pool: {} cores probed (0 idle worker threads until STRESS)",
+                            cpu.cores.len()
                         ),
                     );
 
@@ -513,7 +500,9 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeRunStressTest<'l
     _unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) {
-    if let Some(pool) = WORKER_POOL.get().cloned() {
+    let cpu = TOPO.get_or_init(ve_hal::cpu::probe_cpu_topology).clone();
+    let pool = Arc::clone(WORKER_POOL.get_or_init(|| Arc::new(PersistentWorkerPool::spawn(&cpu))));
+    {
         std::thread::spawn(move || {
             klog::log(KLevel::Info, "STRESS", "Dispatching Two-Phase Rendezvous 256-tile NEON stress...");
             let r = pool.run_work_stealing_stress();
@@ -546,8 +535,6 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeRunStressTest<'l
                 ),
             );
         });
-    } else {
-        klog::log(KLevel::Warn, "STRESS", "Worker pool still calibrating in BG boot, retry in 1s");
     }
 }
 

@@ -206,6 +206,7 @@ pub fn sample_sensors(little_core: usize, big_core: usize) -> HardwareSensors {
         let m = Mutex::new(HardwareSensors::default());
         std::thread::spawn(|| {
             klog::set_thread_name("magma-sns");
+            let _ = ve_hal::cpu::pin_little_cluster();
             loop {
                 let lit = CORE_LIT.load(Ordering::Relaxed);
                 let big = CORE_BIG.load(Ordering::Relaxed);
