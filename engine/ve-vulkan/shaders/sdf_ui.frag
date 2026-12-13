@@ -22,7 +22,11 @@ layout(location = 0) out vec4 out_color;
 highp float sdRoundedBox(highp vec2 p, highp vec2 b, highp float r) {
     highp float rr = min(r, min(b.x, b.y));
     highp vec2 q = abs(p) - b + vec2(rr);
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rr;
+    highp float m = max(q.x, q.y);
+    if (m <= 0.0) {
+        return m - rr;
+    }
+    return length(max(q, 0.0)) - rr;
 }
 
 float fastWave(float x) {

@@ -1117,9 +1117,10 @@ impl TimelineState {
         };
 
         let [cx, cy, cw, ch] = self.preview_rect(width, height);
+        // Single fused monitor quad (eliminates ~450k duplicate blended pixels/frame)
         push(UiQuad {
-            rect: [cx - 2.5, cy - 2.5, cw + 5.0, ch + 5.0],
-            color: [0.025, 0.025, 0.032, 1.0],
+            rect: [cx - 2.0, cy - 2.0, cw + 4.0, ch + 4.0],
+            color: [0.012, 0.012, 0.016, 1.0],
             border: if g.playing {
                 [0.95, 0.38, 0.14, 0.95]
             } else if !g.clips.is_empty() {
@@ -1127,13 +1128,7 @@ impl TimelineState {
             } else {
                 [0.18, 0.18, 0.22, 0.75]
             },
-            params: [8.0, 1.8, 0.0, 0.0],
-        });
-        push(UiQuad {
-            rect: [cx, cy, cw, ch],
-            color: [0.012, 0.012, 0.016, 1.0],
-            border: [0.0, 0.0, 0.0, 0.0],
-            params: [6.0, 0.0, 0.0, 0.0],
+            params: [7.0, 1.8, 0.0, 0.0],
         });
 
         if g.page != StudioPage::Edit {

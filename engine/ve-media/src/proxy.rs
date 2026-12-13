@@ -635,7 +635,7 @@ fn encode_segment_to_pkt_file(
     let pkt_file = File::create(&pkt_path).map_err(|e| format!("create pkt file: {e}"))?;
     let mut pkt_writer = BufWriter::with_capacity(65536, pkt_file);
 
-    let (tx, rx) = mpsc::sync_channel::<ProxyFrame>(2);
+    let (tx, rx) = mpsc::sync_channel::<ProxyFrame>(4);
     let enc_addr = enc as usize;
     let pgen_enc = Arc::clone(&proxy_gen);
     let done_cnt = Arc::clone(&shared_frames_done);
@@ -842,7 +842,7 @@ fn encode_segment_to_pkt_file(
     while !dec_out_eos && !is_cancelled() {
         let tf0 = read_ticks();
         let mut did_feed = false;
-        for _ in 0..6 {
+        for _ in 0..12 {
             if dec_in_eos {
                 break;
             }
@@ -909,7 +909,7 @@ fn encode_segment_to_pkt_file(
         }
 
         let td0 = read_ticks();
-        let out_idx = unsafe { (api.codec_dequeue_output_buffer)(dec, &mut d_info, 10_000) };
+        let out_idx = unsafe { (api.codec_dequeue_output_buffer)(dec, &mut d_info, 1_500) };
         let td_us = ticks_to_ns(read_ticks().saturating_sub(td0)) / 1_000;
         if out_idx >= 0 {
             klog::record_stage_us("PXY_DEC_OK", td_us);

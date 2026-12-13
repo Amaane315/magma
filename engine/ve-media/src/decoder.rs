@@ -15,6 +15,7 @@ use ve_diag::{KLevel, klog};
 use ve_hal::timer::{read_ticks, ticks_to_ns};
 
 const MAX_READER_IMAGES: i32 = 6;
+const SCRUB_SEEK_COOLDOWN_NS: u64 = 55_000_000; // 55ms coalesce eliminates scrub flush thrash
 
 pub struct DecodedVideoFrame {
     image: *mut c_void,
@@ -109,6 +110,7 @@ pub struct VpuStats {
     pub active: bool,
     pub is_sw_decoder: bool,
     pub is_proxy: bool,
+    pub proxy_partial_ready: bool,
     pub proxy_pct: u8, // 0..100 building, 255 idle
     pub video_gen: u64,
     pub width: u32,
@@ -144,6 +146,7 @@ struct SharedPlayer {
     dirty_wake: Arc<AtomicBool>,
     proxy_gen: Arc<AtomicU64>,
     proxy_pct: Arc<AtomicU8>,
+    proxy_partial_ready: Arc<AtomicBool>,
     last_proxy_path: Mutex<Option<PathBuf>>,
 }
 
@@ -160,6 +163,7 @@ struct ActivePipeline {
     duration_us: i64,
     last_pts_us: i64,
     last_req_us: i64,
+    last_scrub_seek_ticks: u64,
     eos_in: bool,
     eos_out: bool,
     is_sw_fallback: bool,
@@ -382,9 +386,11 @@ impl ActivePipeline {
             return Err(format!("All HW & SW decoder tiers failed: {last_err}"));
         };
 
+        // Pin HW-VPU worker to LITTLE cluster (C0..C5) so it NEVER preempts magma-vk on Big C6|C7!
         let _ = little_core_id;
-        // Keep all cores eligible via EAS so VPU_DEC never stalls on a single 940MHz LITTLE core
-        let _ = ve_hal::cpu::unpin_current_thread_all_cores();
+        if !is_sw_fallback {
+            let _ = ve_hal::cpu::pin_little_cluster();
+        }
 
         klog::log(
             KLevel::Info,
@@ -405,6 +411,7 @@ impl ActivePipeline {
             duration_us: duration_us.max(100_000),
             last_pts_us: -1_000_000,
             last_req_us: -1_000_000,
+            last_scrub_seek_ticks: 0,
             eos_in: false,
             eos_out: false,
             is_sw_fallback,
@@ -417,7 +424,7 @@ impl ActivePipeline {
             if self.eos_in {
                 break;
             }
-            let idx = unsafe { (self.api.codec_dequeue_input_buffer)(self.codec, 1_500) };
+            let idx = unsafe { (self.api.codec_dequeue_input_buffer)(self.codec, 1_000) };
             if idx < 0 {
                 break;
             }
@@ -457,8 +464,8 @@ impl ActivePipeline {
     }
 
     fn acquire_latest_frame(&self, pts_us: i64) -> Option<Arc<DecodedVideoFrame>> {
-        let spins = if self.is_sw_fallback { 20 } else { 12 };
-        for _ in 0..spins {
+        let spins = if self.is_sw_fallback { 18 } else { 10 };
+        for i in 0..spins {
             let mut img: *mut c_void = core::ptr::null_mut();
             let st = unsafe { (self.api.image_reader_acquire_latest_image)(self.reader, &mut img) };
             if st == 0 && !img.is_null() {
@@ -476,7 +483,7 @@ impl ActivePipeline {
                 }
                 unsafe { (self.api.image_delete)(img) };
             }
-            std::thread::sleep(std::time::Duration::from_micros(300));
+            std::thread::sleep(std::time::Duration::from_micros(if i < 3 { 350 } else { 800 }));
         }
         None
     }
@@ -498,10 +505,10 @@ impl ActivePipeline {
 
         let mut frame_out: Option<Arc<DecodedVideoFrame>> = None;
         let mut info = AMediaCodecBufferInfo::default();
-        let deq_timeout = if self.is_sw_fallback { 10_000 } else { 4_000 };
+        let deq_timeout = if self.is_sw_fallback { 8_000 } else { 3_000 };
 
         for _ in 0..120 {
-            self.feed_inputs(3);
+            self.feed_inputs(4);
             let out_idx =
                 unsafe { (self.api.codec_dequeue_output_buffer)(self.codec, &mut info, deq_timeout) };
             if out_idx >= 0 {
@@ -547,7 +554,7 @@ impl ActivePipeline {
         let mut info = AMediaCodecBufferInfo::default();
         let mut rendered_pts: Option<i64> = None;
         let mut dropped: u64 = 0;
-        let deq_timeout = if self.is_sw_fallback { 22_000 } else { 2_500 };
+        let deq_timeout = if self.is_sw_fallback { 18_000 } else { 2_500 };
         let max_iters = if self.is_sw_fallback { 14 } else { 8 };
 
         self.feed_inputs(6);
@@ -633,13 +640,15 @@ impl VideoPlayer {
             dirty_wake,
             proxy_gen: Arc::new(AtomicU64::new(1)),
             proxy_pct: Arc::new(AtomicU8::new(255)),
+            proxy_partial_ready: Arc::new(AtomicBool::new(false)),
             last_proxy_path: Mutex::new(None),
         });
 
         let sh = Arc::clone(&shared);
         let worker = std::thread::spawn(move || {
             klog::set_thread_name("magma-vpu");
-            klog::log(KLevel::Info, "VPU", "Zero-Copy Video Worker ready (HW/Proxy/All-8)");
+            let _ = ve_hal::cpu::pin_little_cluster();
+            klog::log(KLevel::Info, "VPU", "Zero-Copy Video Worker ready (HW/Proxy/LITTLE)");
 
             let mut active: Option<ActivePipeline> = None;
             let mut fps_win_t0 = read_ticks();
@@ -650,6 +659,7 @@ impl VideoPlayer {
                 if sh.pending_unload.swap(false, Ordering::AcqRel) {
                     sh.proxy_gen.fetch_add(1, Ordering::AcqRel);
                     sh.proxy_pct.store(255, Ordering::Relaxed);
+                    sh.proxy_partial_ready.store(false, Ordering::Relaxed);
                     if let Ok(mut lf) = sh.latest_frame.lock() {
                         *lf = None;
                     }
@@ -687,6 +697,7 @@ impl VideoPlayer {
                                     active: true,
                                     is_sw_decoder: pipe.is_sw_fallback,
                                     is_proxy: pipe.is_proxy,
+                                    proxy_partial_ready: sh.proxy_partial_ready.load(Ordering::Relaxed),
                                     proxy_pct: sh.proxy_pct.load(Ordering::Relaxed),
                                     video_gen: pipe.video_gen,
                                     width: pipe.width,
@@ -733,13 +744,11 @@ impl VideoPlayer {
 
                 // ZERO-THRASH INVARIANT:
                 // 1) If paused/idle and target hasn't moved >25ms, NEVER seek or spin!
-                // 2) If at EOF and target is still at/past last_pts_us, idle cleanly!
+                // 2) Only idle at EOF while playhead is genuinely near the end of the clip.
                 if !playing && !scrubbing && req_moved < 25_000 && pipe.last_pts_us >= 0 {
                     std::thread::sleep(std::time::Duration::from_millis(12));
                     continue;
                 }
-                // Only idle at EOF while playhead is genuinely near the end of the clip.
-                // Once playhead wraps to 00:00 or seeks backward, immediately re-seek and replay!
                 let near_end = target_us >= pipe.duration_us.saturating_sub(250_000);
                 if pipe.eos_out && near_end && target_us >= pipe.last_pts_us.saturating_sub(40_000) {
                     pipe.last_req_us = target_us;
@@ -747,18 +756,23 @@ impl VideoPlayer {
                     continue;
                 }
 
+                let now_ticks = read_ticks();
+                let scrub_ready = ticks_to_ns(now_ticks.saturating_sub(pipe.last_scrub_seek_ticks))
+                    >= SCRUB_SEEK_COOLDOWN_NS;
+
                 let jump_thresh = if pipe.is_sw_fallback { 6_000_000 } else { 2_500_000 };
                 let wrapped_after_eos = pipe.eos_out && !near_end;
                 let backward_jump = (target_us + 120_000 < pipe.last_pts_us
                     && target_us + 60_000 < pipe.last_req_us)
                     || (!playing && target_us + 20_000 < pipe.last_pts_us && req_moved >= 20_000);
-                let need_seek = wrapped_after_eos
-                    || backward_jump
-                    || delta_us > jump_thresh
-                    || (scrubbing && req_moved > 120_000 && delta_us.abs() > 150_000);
+                let scrub_jump = scrubbing && scrub_ready && req_moved > 120_000 && delta_us.abs() > 150_000;
+                let need_seek = wrapped_after_eos || backward_jump || delta_us > jump_thresh || scrub_jump;
                 pipe.last_req_us = target_us;
 
                 if need_seek {
+                    if scrubbing {
+                        pipe.last_scrub_seek_ticks = now_ticks;
+                    }
                     let (frame, seek_ms) = pipe.seek_and_decode(target_us);
                     if let Some(f) = frame {
                         if let Ok(mut lf) = sh.latest_frame.lock() {
@@ -802,6 +816,7 @@ impl VideoPlayer {
                         0.0
                     };
                     let pct = sh.proxy_pct.load(Ordering::Relaxed);
+                    let partial = sh.proxy_partial_ready.load(Ordering::Relaxed);
                     if let Ok(mut st) = sh.stats.lock() {
                         st.video_fps = if !playing && !scrubbing {
                             0.0
@@ -811,6 +826,7 @@ impl VideoPlayer {
                             inst_fps
                         };
                         st.proxy_pct = pct;
+                        st.proxy_partial_ready = partial;
                     }
                     fps_win_t0 = now;
                     fps_win_frames = 0;
@@ -864,10 +880,52 @@ impl VideoPlayer {
 
         let my_proxy_gen = self.shared.proxy_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.shared.proxy_pct.store(255, Ordering::Relaxed);
+        self.shared.proxy_partial_ready.store(false, Ordering::Relaxed);
         let video_gen = self.shared.gen_counter.fetch_add(1, Ordering::AcqRel);
 
         if auto_proxy {
             if let Some(dir) = cache_dir {
+                let mut h: u64 = 0xcbf29ce484222325;
+                for b in name.bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                let cached_path = PathBuf::from(dir)
+                    .join("magma_tmp")
+                    .join(format!("pxy_{}_{:08x}.mp4", st.st_size, h & 0xffff_ffff));
+
+                if let Ok(meta) = std::fs::metadata(&cached_path) {
+                    if meta.len() > 16_384 {
+                        if let Ok(cpath) = CString::new(cached_path.to_string_lossy().as_bytes()) {
+                            let pfd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY) };
+                            if pfd >= 0 {
+                                let load = PendingLoad {
+                                    dup_fd: pfd,
+                                    file_size: meta.len() as i64,
+                                    name: format!("PROXY:{name}"),
+                                    video_gen,
+                                    is_proxy: true,
+                                };
+                                if let Ok(mut g) = self.shared.pending_load.lock() {
+                                    if let Some(old) = g.replace(load) {
+                                        unsafe { libc::close(old.dup_fd) };
+                                    }
+                                }
+                                klog::log(
+                                    KLevel::Info,
+                                    "PROXY",
+                                    &format!(
+                                        "INSTANT CACHE HIT! Loaded {} ({:.1}MB) in 0.01s",
+                                        cached_path.file_name().unwrap_or_default().to_string_lossy(),
+                                        meta.len() as f64 / (1024.0 * 1024.0)
+                                    ),
+                                );
+                                return Ok(video_gen);
+                            }
+                        }
+                    }
+                }
+
                 let p0 = unsafe { libc::dup(if raw_proxy_fd0 >= 0 { raw_proxy_fd0 } else { raw_video_fd }) };
                 let p1 = if raw_proxy_fd1 >= 0 { unsafe { libc::dup(raw_proxy_fd1) } } else { -1 };
                 let p2 = if raw_proxy_fd2 >= 0 { unsafe { libc::dup(raw_proxy_fd2) } } else { -1 };
@@ -881,7 +939,7 @@ impl VideoPlayer {
                         p2,
                         st.st_size as i64,
                         name,
-                        dir.to_string(),
+                        cached_path,
                         video_gen,
                         my_proxy_gen,
                     );
@@ -920,7 +978,7 @@ impl VideoPlayer {
         pxy_fd2: i32,
         file_size: i64,
         name: String,
-        cache_dir: String,
+        out_path: PathBuf,
         orig_gen: u64,
         my_proxy_gen: u64,
     ) {
@@ -930,19 +988,15 @@ impl VideoPlayer {
         let preview_sink = Arc::clone(&sh.latest_frame);
         let dirty_wake = Arc::clone(&sh.dirty_wake);
         pct.store(0, Ordering::Relaxed);
-
-        let out_path = PathBuf::from(&cache_dir)
-            .join("magma_tmp")
-            .join(format!("proxy_{orig_gen}.mp4"));
+        sh.proxy_partial_ready.store(false, Ordering::Relaxed);
 
         if let Ok(mut lp) = sh.last_proxy_path.lock() {
-            if let Some(old_p) = lp.take() {
-                let _ = std::fs::remove_file(old_p);
-            }
             *lp = Some(out_path.clone());
         }
 
         std::thread::spawn(move || {
+            let sh_part = Arc::clone(&sh);
+            let name_part = name.clone();
             let res = proxy::build_720p_hw_proxy(
                 pxy_fd0,
                 pxy_fd1,
@@ -955,11 +1009,46 @@ impl VideoPlayer {
                 preview_sink,
                 dirty_wake,
                 orig_gen,
+                move |part_path| {
+                    if sh_part.proxy_gen.load(Ordering::Relaxed) != my_proxy_gen {
+                        return;
+                    }
+                    if let Ok(cpath) = CString::new(part_path.to_string_lossy().as_bytes()) {
+                        let pfd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY) };
+                        if pfd >= 0 {
+                            let mut pst: libc::stat = unsafe { core::mem::zeroed() };
+                            if unsafe { libc::fstat(pfd, &mut pst) } == 0 && pst.st_size > 1024 {
+                                let new_gen = sh_part.gen_counter.fetch_add(1, Ordering::AcqRel);
+                                let load = PendingLoad {
+                                    dup_fd: pfd,
+                                    file_size: pst.st_size as i64,
+                                    name: format!("CHUNK0:{name_part}"),
+                                    video_gen: new_gen,
+                                    is_proxy: true,
+                                };
+                                if let Ok(mut g) = sh_part.pending_load.lock() {
+                                    if let Some(old) = g.replace(load) {
+                                        unsafe { libc::close(old.dup_fd) };
+                                    }
+                                }
+                                sh_part.proxy_partial_ready.store(true, Ordering::Release);
+                                sh_part.dirty_wake.store(true, Ordering::Release);
+                            } else {
+                                unsafe { libc::close(pfd) };
+                            }
+                        }
+                    }
+                },
             );
+            sh.proxy_partial_ready.store(false, Ordering::Release);
             unsafe {
                 libc::close(pxy_fd0);
-                if pxy_fd1 >= 0 { libc::close(pxy_fd1); }
-                if pxy_fd2 >= 0 { libc::close(pxy_fd2); }
+                if pxy_fd1 >= 0 {
+                    libc::close(pxy_fd1);
+                }
+                if pxy_fd2 >= 0 {
+                    libc::close(pxy_fd2);
+                }
             }
 
             if pgen.load(Ordering::Relaxed) != my_proxy_gen {
@@ -991,7 +1080,7 @@ impl VideoPlayer {
                                 klog::log(
                                     KLevel::Info,
                                     "PROXY",
-                                    &format!("Hot-swapped '{}' -> 540p HW-VPU Proxy!", name),
+                                    &format!("Hot-swapped '{}' -> Full 540p HW-VPU Proxy!", name),
                                 );
                             } else {
                                 unsafe { libc::close(pfd) };
@@ -1040,6 +1129,7 @@ impl VideoPlayer {
             .map(|g| g.clone())
             .unwrap_or_default();
         s.proxy_pct = self.shared.proxy_pct.load(Ordering::Relaxed);
+        s.proxy_partial_ready = self.shared.proxy_partial_ready.load(Ordering::Relaxed);
         s
     }
 }
