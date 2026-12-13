@@ -152,7 +152,15 @@ fn read_rss_mb() -> f32 {
     0.0
 }
 
-fn sample_sensors_blocking(little_core: usize, big_core: usize) -> HardwareSensors {
+struct SmapsCache {
+    priv_dirty_mb: f32,
+    pss_mb: f32,
+    swap_mb: f32,
+    last_rss_mb: f32,
+    tick: u32,
+}
+
+fn sample_sensors_blocking(little_core: usize, big_core: usize, sc: &mut SmapsCache) -> HardwareSensors {
     let (threads, maj_faults, min_faults, cur_jiffies) = read_proc_stat();
     let prev_maj = LAST_MAJFLT.swap(maj_faults, Ordering::Relaxed);
     if prev_maj > 0 && maj_faults > prev_maj {
@@ -178,18 +186,27 @@ fn sample_sensors_blocking(little_core: usize, big_core: usize) -> HardwareSenso
         0.0
     };
 
-    let (priv_dirty_mb, pss_mb, swap_mb) = read_smaps_footprint();
+    // Lock-free /proc/self/statm every tick; only walk /proc/self/smaps_rollup (mmap_lock)
+    // when RSS shifts >= 3MB or every 8th tick -> eliminates periodic 1-second VSync drops!
     let rss_mb = read_rss_mb();
+    if sc.tick == 0 || (rss_mb - sc.last_rss_mb).abs() >= 3.0 || sc.tick % 8 == 0 {
+        let (pd, pss, sw) = read_smaps_footprint();
+        sc.priv_dirty_mb = pd;
+        sc.pss_mb = pss;
+        sc.swap_mb = sw;
+        sc.last_rss_mb = rss_mb;
+    }
+    sc.tick = sc.tick.wrapping_add(1);
 
     HardwareSensors {
         little_mhz: read_cur_mhz(little_core),
         big_mhz: read_cur_mhz(big_core),
         temp_c: read_temp_c(),
         gpu_busy_pct: read_gpu_busy(),
-        priv_dirty_mb: if priv_dirty_mb > 0.1 { priv_dirty_mb } else { rss_mb },
-        pss_mb,
+        priv_dirty_mb: if sc.priv_dirty_mb > 0.1 { sc.priv_dirty_mb } else { rss_mb },
+        pss_mb: sc.pss_mb,
         rss_mb,
-        swap_mb,
+        swap_mb: sc.swap_mb,
         proc_cpu_pct,
         threads,
         maj_faults,
@@ -197,8 +214,6 @@ fn sample_sensors_blocking(little_core: usize, big_core: usize) -> HardwareSenso
     }
 }
 
-/// Non-blocking O(1) cached hardware sensor read!
-/// All /proc/self/smaps_rollup & /sys reads run off the Main UI thread at 1Hz -> 0 VSync stalls & accurate ProcCPU%.
 pub fn sample_sensors(little_core: usize, big_core: usize) -> HardwareSensors {
     CORE_LIT.store(little_core, Ordering::Relaxed);
     CORE_BIG.store(big_core, Ordering::Relaxed);
@@ -207,10 +222,17 @@ pub fn sample_sensors(little_core: usize, big_core: usize) -> HardwareSensors {
         std::thread::spawn(|| {
             klog::set_thread_name("magma-sns");
             let _ = ve_hal::cpu::pin_little_cluster();
+            let mut sc = SmapsCache {
+                priv_dirty_mb: 0.0,
+                pss_mb: 0.0,
+                swap_mb: 0.0,
+                last_rss_mb: -999.0,
+                tick: 0,
+            };
             loop {
                 let lit = CORE_LIT.load(Ordering::Relaxed);
                 let big = CORE_BIG.load(Ordering::Relaxed);
-                let fresh = sample_sensors_blocking(lit, big);
+                let fresh = sample_sensors_blocking(lit, big, &mut sc);
                 if let Some(cm) = CACHED.get() {
                     if let Ok(mut g) = cm.lock() {
                         *g = fresh;

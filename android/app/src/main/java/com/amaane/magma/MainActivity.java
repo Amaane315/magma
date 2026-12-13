@@ -1221,12 +1221,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         actionRow.addView(makeFlexBtn("EXPORT TO GALLERY", "#E6D94816", v -> launchDirectExport()));
         actionRow.addView(makeFlexBtn("STOP RENDER", "#DD8E1E1E", v -> {
             nativeCancelExport();
-            if (activeExportTmp != null) {
-                activeExportTmp.delete();
-                activeExportTmp = null;
-            }
-            deliverQueueText.setText("QUEUE [STOPPING] Cancelling render & cleaning temp file...");
-            Toast.makeText(this, "Render stopped & cleaned", Toast.LENGTH_SHORT).show();
+            deliverQueueText.setText("QUEUE [STOPPING] Waiting for clean GPU/encoder shutdown...");
+            Toast.makeText(this, "Stopping render cleanly...", Toast.LENGTH_SHORT).show();
         }));
         actionRow.addView(makeFlexBtn("8-CORE STRESS", "#CC3B1D10", v -> nativeRunStressTest()));
         actionRow.addView(makeFlexBtn("SAVE DUMP", "#CC18442C", v -> Toast.makeText(this, nativeDumpDiagnostics(getCacheDir().getAbsolutePath()), Toast.LENGTH_LONG).show()));

@@ -257,8 +257,9 @@ fn open_best_surface_encoder(
     } else {
         target_fps
     };
-    attempts.push((None, pref_mime, hw_cfg_fps, 2, if target_fps > 60 { "HW-HI-FPS" } else { "HW-CBR" }));
-    attempts.push((None, pref_mime, hw_cfg_fps, 1, "HW-VBR"));
+    // Prefer VBR (1) on Surface input to avoid CBR wall-clock gap padding (fixes 151-196MB bloat!)
+    attempts.push((None, pref_mime, hw_cfg_fps, 1, if target_fps > 60 { "HW-HI-FPS" } else { "HW-VBR" }));
+    attempts.push((None, pref_mime, hw_cfg_fps, 2, "HW-CBR"));
     attempts.push((None, alt_mime, hw_cfg_fps, 1, "HW-ALT"));
 
     // Tier 2: SW Codec2 Surface Fallback (H.264/H.265 + Android 14 VP9/AV1 for >1080p!)
@@ -293,10 +294,12 @@ fn open_best_surface_encoder(
             continue;
         }
 
-        // Compensate bitrate for cfg_fps vs target_fps (prevents 2.5x bitrate overshoot & SW clamp errors!)
+        // Compensate Vulkan Surface wall-clock interval (~2.2x slower than real-time on 4K SW decode)
+        // so 24Mbps target outputs ~25-35MB (not 151-196MB!)
         let is_sw = explicit_name.is_some();
-        let scaled_mbps = ((bitrate_mbps as f64) * (cfg_fps as f64 / target_fps.max(1) as f64)).round() as u32;
-        let cap_mbps = if is_sw { scaled_mbps.clamp(4, 20) } else { scaled_mbps.clamp(4, 60) };
+        let surface_comp = if is_sw { 0.65 } else { 0.45 };
+        let scaled_mbps = ((bitrate_mbps as f64) * surface_comp * (cfg_fps as f64 / target_fps.max(1) as f64)).round() as u32;
+        let cap_mbps = if is_sw { scaled_mbps.clamp(4, 18) } else { scaled_mbps.clamp(4, 34) };
         let bps = ((cap_mbps as i64) * 1_000_000).min(i32::MAX as i64) as i32;
 
         let efmt = unsafe { (api.format_new)() };
