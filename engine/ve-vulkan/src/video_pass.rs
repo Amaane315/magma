@@ -16,6 +16,7 @@ pub struct VideoPushConstants {
     pub fx_geom: [f32; 4],
     pub fx_extra: [f32; 4],
     pub fx_xform: [f32; 4],
+    pub fx_wheels: [u32; 4],
 }
 
 fn bytes_to_spv_words(bytes: &[u8]) -> Vec<u32> {

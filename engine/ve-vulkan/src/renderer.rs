@@ -712,6 +712,7 @@ pub fn run_m2_loop(
                         fx_geom: [fx.zoom, fx.tilt_x, 6.0, uv_flag],
                         fx_extra: [fx.sharpness, fx.temp, fx.tilt_y, fx.lut_id as f32],
                         fx_xform: [fx.pan_x, fx.pan_y, fx.rot_rad, 0.0],
+                        fx_wheels: fx.packed_wheels(),
                     });
                     prepared_video = Some(prep);
                     in_flight_frames[slot] = Some(Arc::clone(vf));

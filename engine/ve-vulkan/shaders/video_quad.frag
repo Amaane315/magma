@@ -5,13 +5,14 @@ precision mediump int;
 layout(set = 0, binding = 0) uniform sampler2D u_video;
 
 layout(push_constant) uniform VideoPush {
-    vec4 rect;      // x, y, w, h
-    vec4 viewport;  // vw, vh, pre_rot_mode, video_rot_mode
-    vec4 uv_crop;   // u_scale, v_scale, fit_x, fit_y
-    vec4 fx_color;  // exposure, contrast, saturation, vignette
-    vec4 fx_geom;   // zoom, tilt_x, corner_radius_px, uv_swap_flag
-    vec4 fx_extra;  // cas_sharpness, temp_warmth, tilt_y, lut_id (0..5)
-    vec4 fx_xform;  // pan_x, pan_y, rot_rad, pad
+    vec4 rect;       // x, y, w, h
+    vec4 viewport;   // vw, vh, pre_rot_mode, video_rot_mode
+    vec4 uv_crop;    // u_scale, v_scale, fit_x, fit_y
+    vec4 fx_color;   // exposure, contrast, saturation, vignette
+    vec4 fx_geom;    // zoom, tilt_x, corner_radius_px, uv_swap_flag
+    vec4 fx_extra;   // cas_sharpness, temp_warmth, tilt_y, lut_id (0..5)
+    vec4 fx_xform;   // pan_x, pan_y, rot_rad, pad
+    uvec4 fx_wheels; // snorm4x8 packed: x=lift, y=gamma, z=gain, w=offset
 } pc;
 
 layout(location = 0) in vec2 v_uv;
@@ -23,7 +24,11 @@ layout(location = 0) out mediump vec4 out_color;
 float sdRoundedBox(vec2 p, vec2 b, float r) {
     float rr = min(r, min(b.x, b.y));
     vec2 q = abs(p) - b + vec2(rr);
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rr;
+    float m = max(q.x, q.y);
+    if (m <= 0.0) {
+        return m - rr;
+    }
+    return length(max(q, 0.0)) - rr;
 }
 
 mediump float luma709(mediump vec3 c) {
@@ -64,6 +69,32 @@ mediump vec3 sample_cas(vec2 uv, vec2 max_uv, mediump float sharpness) {
 
 mediump vec3 aces_filmic(mediump vec3 x) {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+mediump vec3 apply_davinci_primaries(mediump vec3 col, uvec4 wheels) {
+    if ((wheels.x | wheels.y | wheels.z | wheels.w) == 0u) {
+        return col;
+    }
+    mediump vec4 lift = unpackSnorm4x8(wheels.x);
+    mediump vec4 gamma = unpackSnorm4x8(wheels.y);
+    mediump vec4 gain = unpackSnorm4x8(wheels.z);
+    mediump vec4 offset = unpackSnorm4x8(wheels.w);
+
+    // 1. Gain (Highlights multiplier)
+    mediump vec3 g_mul = max(vec3(1.0) + gain.rgb * 0.65 + vec3(gain.w * 0.65), vec3(0.10));
+    col *= g_mul;
+
+    // 2. Lift (Shadows pivot at 1.0 — raises/tints shadows without clipping white)
+    mediump vec3 l_val = lift.rgb * 0.32 + vec3(lift.w * 0.32);
+    col = col * (vec3(1.0) - l_val) + l_val;
+
+    // 3. Offset (Global printer-light shift)
+    col += offset.rgb * 0.28 + vec3(offset.w * 0.28);
+
+    // 4. Gamma (Midtone power curve)
+    mediump vec3 gam_exp = clamp(vec3(1.0) - (gamma.rgb * 0.55 + vec3(gamma.w * 0.55)), vec3(0.25), vec3(3.0));
+    col = pow(max(col, vec3(0.0)), gam_exp);
+    return clamp(col, 0.0, 1.0);
 }
 
 mediump vec3 apply_lut(mediump vec3 col, int lut_id) {
@@ -114,7 +145,7 @@ void main() {
     suv += 0.5;
 
     if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
-        out_color = vec4(0.02, 0.02, 0.025, mask);
+        out_color = vec4(0.015, 0.015, 0.020, mask);
         return;
     }
 
@@ -135,13 +166,14 @@ void main() {
         col = fix_bt709_uv_swap(col);
     }
 
+    // White Balance Temp -> Exposure -> DaVinci 4-Wheel Primaries -> Contrast -> Saturation -> LUT -> Vignette
     mediump float temp = pc.fx_extra.y;
     col *= vec3(1.0 + temp * 0.18, 1.0 + temp * 0.03, 1.0 - temp * 0.18);
-
     col *= exp2(pc.fx_color.x * 1.5);
     if (pc.fx_color.x > 0.05) {
         col = mix(col, aces_filmic(col), clamp(pc.fx_color.x * 0.55, 0.0, 0.55));
     }
+    col = apply_davinci_primaries(clamp(col, 0.0, 1.0), pc.fx_wheels);
     col = (col - 0.5) * pc.fx_color.y + 0.5;
     mediump float luma = luma709(col);
     col = mix(vec3(luma), col, pc.fx_color.z);

@@ -178,7 +178,7 @@ pub fn probe_mp4_fd(fd: i32) -> Result<Mp4ProbeInfo, String> {
     } else {
         0
     };
-    let needs_proxy = acc.width >= 2560 || acc.height >= 1440 || avg_gop > 30;
+    let needs_proxy = acc.width.max(acc.height) > 1920;
 
     Ok(Mp4ProbeInfo {
         file_size_bytes: file_size,

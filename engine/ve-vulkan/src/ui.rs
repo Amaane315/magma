@@ -57,6 +57,15 @@ pub struct TrackDef {
     pub muted: bool,
 }
 
+#[inline]
+fn pack_snorm4x8(v: [f32; 4]) -> u32 {
+    let enc = |x: f32| -> u32 {
+        let q = (x.clamp(-1.0, 1.0) * 127.0).round() as i8;
+        (q as u8) as u32
+    };
+    enc(v[0]) | (enc(v[1]) << 8) | (enc(v[2]) << 16) | (enc(v[3]) << 24)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct FxParams {
     pub exposure: f32,
@@ -66,15 +75,31 @@ pub struct FxParams {
     pub sharpness: f32,
     pub temp: f32,
     pub lut_id: u32,
+    pub lift: [f32; 4],   // r, g, b, y in [-1, 1]
+    pub gamma: [f32; 4],  // r, g, b, y in [-1, 1]
+    pub gain: [f32; 4],   // r, g, b, y in [-1, 1]
+    pub offset: [f32; 4], // r, g, b, y in [-1, 1]
     pub zoom: f32,
     pub tilt_x: f32,
     pub tilt_y: f32,
     pub pan_x: f32,
     pub pan_y: f32,
     pub rot_rad: f32,
-    pub uv_mode: u32, // 0=AUTO, 1=FORCE_ON, 2=FORCE_OFF
+    pub uv_mode: u32,
     pub audio_gain: f32,
     pub audio_muted: bool,
+}
+
+impl FxParams {
+    #[inline]
+    pub fn packed_wheels(&self) -> [u32; 4] {
+        [
+            pack_snorm4x8(self.lift),
+            pack_snorm4x8(self.gamma),
+            pack_snorm4x8(self.gain),
+            pack_snorm4x8(self.offset),
+        ]
+    }
 }
 
 impl Default for FxParams {
@@ -87,6 +112,10 @@ impl Default for FxParams {
             sharpness: 0.30,
             temp: 0.0,
             lut_id: 0,
+            lift: [0.0; 4],
+            gamma: [0.0; 4],
+            gain: [0.0; 4],
+            offset: [0.0; 4],
             zoom: 1.0,
             tilt_x: 0.0,
             tilt_y: 0.0,
@@ -265,6 +294,64 @@ impl EditorDoc {
         klog::log(KLevel::Info, "TRACK", &label);
         label
     }
+
+    /// Page-aware Monitor Rect (Premiere Top-Right on EDIT, DaVinci Top-Center on COLOR)
+    fn preview_rect_for(&self, width: f32, height: f32) -> [f32; 4] {
+        match self.page {
+            StudioPage::Edit => {
+                // Premiere Pro Top-Right Program Monitor (49.5%..99.0% W, 7.2%..44.6% H)
+                let rx0 = width * 0.495;
+                let rx1 = width * 0.990;
+                let ry0 = height * 0.072;
+                let ry1 = height * 0.446;
+                let avail_w = (rx1 - rx0).max(160.0);
+                let avail_h = (ry1 - ry0).max(80.0);
+                let mut cw = avail_h * (16.0 / 9.0);
+                let mut ch = avail_h;
+                if cw > avail_w {
+                    cw = avail_w;
+                    ch = cw * (9.0 / 16.0);
+                }
+                let cx = rx0 + (avail_w - cw) * 0.5;
+                let cy = ry0 + (avail_h - ch) * 0.5;
+                [cx, cy, cw, ch]
+            }
+            StudioPage::Color => {
+                // DaVinci Resolve Large Centered Color Viewer (22.4%..77.6% W, 7.2%..49.4% H)
+                let rx0 = width * 0.224;
+                let rx1 = width * 0.776;
+                let ry0 = height * 0.072;
+                let ry1 = height * 0.494;
+                let avail_w = (rx1 - rx0).max(160.0);
+                let avail_h = (ry1 - ry0).max(80.0);
+                let mut cw = avail_h * (16.0 / 9.0);
+                let mut ch = avail_h;
+                if cw > avail_w {
+                    cw = avail_w;
+                    ch = cw * (9.0 / 16.0);
+                }
+                let cx = rx0 + (avail_w - cw) * 0.5;
+                let cy = ry0 + (avail_h - ch) * 0.5;
+                [cx, cy, cw, ch]
+            }
+            _ => {
+                let pad = (height * 0.012).clamp(8.0, 14.0);
+                let top_reserved = height * 0.074;
+                let tl_top = height * 0.505;
+                let avail_h = (tl_top - top_reserved - pad * 2.0).max(80.0);
+                let max_cw = (width * 0.56).max(160.0);
+                let mut cw = avail_h * (16.0 / 9.0);
+                let mut ch = avail_h;
+                if cw > max_cw {
+                    cw = max_cw;
+                    ch = cw * (9.0 / 16.0);
+                }
+                let cx = (width - cw) * 0.5;
+                let cy = top_reserved + pad + (avail_h - ch) * 0.5;
+                [cx, cy, cw, ch]
+            }
+        }
+    }
 }
 
 pub struct TimelineState {
@@ -318,10 +405,7 @@ impl TimelineState {
     pub fn is_proxy_building(&self) -> bool {
         self.video_player
             .get()
-            .map(|p| {
-                let s = p.stats();
-                s.proxy_pct <= 100 && !s.proxy_partial_ready
-            })
+            .map(|p| p.stats().proxy_pct <= 100)
             .unwrap_or(false)
     }
 
@@ -329,7 +413,6 @@ impl TimelineState {
         if self.get_mode() == EngineMode::IdleShell {
             return false;
         }
-        // iOS Thermal Guard: pause 60Hz render burn while 4K Turbo Proxy builds!
         if self.is_proxy_building() {
             return false;
         }
@@ -432,10 +515,8 @@ impl TimelineState {
                 .get()
                 .map(|p| {
                     let s = p.stats();
-                    if s.proxy_pct <= 100 && s.proxy_partial_ready {
-                        format!("VID:{:.0}fps(CHUNK0) BG:{}%", s.video_fps, s.proxy_pct)
-                    } else if s.proxy_pct <= 100 {
-                        format!("CHUNK0-PROXY:{}%", s.proxy_pct)
+                    if s.proxy_pct <= 100 {
+                        format!("PROXY:{}%", s.proxy_pct)
                     } else if s.active {
                         let m = if s.is_proxy {
                             "PROXY-HW"
@@ -506,7 +587,7 @@ impl TimelineState {
                 trim_in_sec: 0.0,
                 width,
                 height,
-                color: [0.88, 0.34, 0.12, 1.0],
+                color: [0.24, 0.56, 0.78, 1.0],
                 style: 3.0,
                 seed: id as f32,
             });
@@ -515,7 +596,7 @@ impl TimelineState {
             g.playhead_sec = start;
             g.playing = true;
             let pxy_note = if width.max(height) > 1920 {
-                " [Turbo 540p HW Proxy Started]"
+                " [Focused 2x-GOP Proxy]"
             } else {
                 " [HW Zero-Copy + AAudio]"
             };
@@ -613,20 +694,11 @@ impl TimelineState {
     }
 
     pub fn preview_rect(&self, width: f32, height: f32) -> [f32; 4] {
-        let pad = (height * 0.012).clamp(8.0, 14.0);
-        let top_reserved = height * 0.085;
-        let tl_top = height * 0.51;
-        let avail_h = (tl_top - top_reserved - pad * 2.0).max(80.0);
-        let max_cw = (width - pad * 4.0).max(160.0);
-        let mut cw = avail_h * (16.0 / 9.0);
-        let mut ch = avail_h;
-        if cw > max_cw {
-            cw = max_cw;
-            ch = cw * (9.0 / 16.0);
+        if let Ok(g) = self.doc.lock() {
+            g.preview_rect_for(width, height)
+        } else {
+            [width * 0.25, height * 0.08, width * 0.5, height * 0.4]
         }
-        let cx = (width - cw) * 0.5;
-        let cy = top_reserved + pad + (avail_h - ch) * 0.5;
-        [cx, cy, cw, ch]
     }
 
     pub fn editor_action(&self, action_id: i32, value: f32) -> String {
@@ -751,7 +823,11 @@ impl TimelineState {
                     g.fx.temp = 0.0;
                     g.fx.lut_id = 0;
                     g.fx.uv_mode = 0;
-                    msg = "Color, LUT & Chroma reset".into();
+                    g.fx.lift = [0.0; 4];
+                    g.fx.gamma = [0.0; 4];
+                    g.fx.gain = [0.0; 4];
+                    g.fx.offset = [0.0; 4];
+                    msg = "Color, Wheels, LUT & Chroma reset".into();
                     klog::log(KLevel::Info, "COLOR", &msg);
                 }
                 13 => {
@@ -823,13 +899,13 @@ impl TimelineState {
                     let vs = self.vpu_stats();
                     let aud = self.audio_stats();
                     let pxy = if vs.proxy_pct <= 100 {
-                        format!("Building Turbo 540p HW Proxy: {}% (GPU-Idle Boost)", vs.proxy_pct)
+                        format!("Building Focused 2x-GOP Proxy: {}%", vs.proxy_pct)
                     } else if vs.is_proxy {
                         format!("540p Short-GOP HW Proxy ACTIVE ({:.1}fps)", vs.video_fps)
                     } else if vs.active {
                         format!("Direct Hardware VPU Zero-Copy ACTIVE ({:.1}fps)", vs.video_fps)
                     } else {
-                        "No media loaded. Tap +IMPORT VIDEO.".to_string()
+                        "No media loaded. Tap +IMP to load MP4/MOV.".to_string()
                     };
                     let aud_s = if aud.active {
                         format!(
@@ -841,7 +917,7 @@ impl TimelineState {
                             aud.xruns
                         )
                     } else {
-                        "AAudio IDLE (import video with audio track)".to_string()
+                        "AAudio IDLE".to_string()
                     };
                     let mut list = format!(
                         "VIDEO : {pxy}\nAUDIO : {aud_s}\nTIMELN: Tracks={} Clips={} Dur={:.2}s\n",
@@ -850,15 +926,15 @@ impl TimelineState {
                         g.timeline_len_sec
                     );
                     for c in &g.clips {
+                        let sel = if g.selected_id == Some(c.id) { "*" } else { " " };
                         list.push_str(&format!(
-                            "  #{} '{}' | {}x{} | {:.1}s..{:.1}s (in={:.1}s)\n",
+                            "{sel} #{} '{}' | {}x{} | {:.1}s..{:.1}s\n",
                             c.id,
                             c.name,
                             c.width,
                             c.height,
                             c.start_sec,
-                            c.start_sec + c.duration_sec,
-                            c.trim_in_sec
+                            c.start_sec + c.duration_sec
                         ));
                     }
                     return list;
@@ -876,64 +952,132 @@ impl TimelineState {
                     let ph = g.playhead_sec;
                     let m = (ph / 60.0) as u32;
                     let s = (ph % 60.0) as u32;
-                    let sel_line = g
-                        .selected_id
-                        .and_then(|sid| g.clips.iter().find(|c| c.id == sid))
-                        .map(|c| {
-                            format!(
-                                "CLIP #{}\n{}x{}\nIN :{:.1}s\nDUR:{:.1}s",
-                                c.id, c.width, c.height, c.trim_in_sec, c.duration_sec
-                            )
-                        })
-                        .unwrap_or_else(|| "NO CLIP\nTap +IMP\nto load\nMP4/MOV".to_string());
-                    let left = format!(
-                        "TC {:02}:{:02}\nZOOM {:.1}x\nTRK:{} CLP:{}\n----------\n{}",
-                        m, s, g.zoom, g.tracks.len(), g.clips.len(), sel_line
-                    );
-
+                    let fr = ((ph.fract()) * 30.0) as u32;
+                    let tm = (g.timeline_len_sec / 60.0) as u32;
+                    let ts = (g.timeline_len_sec % 60.0) as u32;
                     let vs = self.vpu_stats();
                     let aud = self.audio_stats();
                     let luts = ["REC709", "CINEMA", "TEAL", "NOIR", "WARM", "VIBR"];
                     let lut = luts[(g.fx.lut_id as usize).min(5)];
-                    let dec_line = if vs.proxy_pct <= 100 && vs.proxy_partial_ready {
-                        format!("CHUNK0 LIVE\nBG-PXY:{}%\n{:.0} fps", vs.proxy_pct, vs.video_fps)
-                    } else if vs.proxy_pct <= 100 {
-                        format!("CHUNK0:{}%\nVULKAN 4x4\nBUILDING", vs.proxy_pct)
-                    } else if vs.is_proxy {
-                        let fps_s = if g.playing { format!("{:.0} fps", vs.video_fps) } else { "PAUSED".to_string() };
-                        format!("HW-PROXY\n{}x{}\n{fps_s}", vs.width, vs.height)
-                    } else if vs.active {
-                        let fps_s = if g.playing { format!("{:.0} fps", vs.video_fps) } else { "PAUSED".to_string() };
-                        format!(
-                            "{}\n{}x{}\n{fps_s}",
-                            if vs.is_sw_decoder { "SW-ALL8" } else { "HW-VPU" },
-                            vs.width,
-                            vs.height
-                        )
+
+                    // Part 0: Project Bin text
+                    let mut bin = format!("BIN ({} clips | {} trk)\n", g.clips.len(), g.tracks.len());
+                    if g.clips.is_empty() {
+                        bin.push_str("  (empty)\n  Tap +IMP to\n  add video clip");
                     } else {
-                        "VPU IDLE\n0% LOAD".to_string()
+                        for c in g.clips.iter().take(6) {
+                            let mark = if g.selected_id == Some(c.id) { ">" } else { " " };
+                            let short_nm: String = c.name.chars().take(16).collect();
+                            bin.push_str(&format!(
+                                "{mark}#{:<2} {}\n   {}x{} {:.1}s\n",
+                                c.id, short_nm, c.width, c.height, c.duration_sec
+                            ));
+                        }
+                    }
+
+                    // Part 1: Effect Controls / Source Inspector text
+                    let sel_hdr = g
+                        .selected_id
+                        .and_then(|sid| g.clips.iter().find(|c| c.id == sid))
+                        .map(|c| format!("CLIP #{} ({}x{}, in={:.1}s)", c.id, c.width, c.height, c.trim_in_sec))
+                        .unwrap_or_else(|| "NO CLIP SELECTED".to_string());
+                    let dec_s = if vs.proxy_pct <= 100 {
+                        format!("PROXY BUILDING: {}%", vs.proxy_pct)
+                    } else if vs.is_proxy {
+                        format!("HW-PROXY {}x{} ({:.0}fps)", vs.width, vs.height, vs.video_fps)
+                    } else if vs.active {
+                        format!("{} {}x{} ({:.0}fps)", if vs.is_sw_decoder { "SW" } else { "HW" }, vs.width, vs.height, vs.video_fps)
+                    } else {
+                        "VPU IDLE".to_string()
                     };
-                    let aud_tag = if !aud.active {
+                    let aud_s = if !aud.active {
                         "AUD:OFF".to_string()
                     } else if g.fx.audio_muted {
-                        "AUD:MUTE".to_string()
+                        "AUD:MUTED".to_string()
                     } else {
-                        format!("AUD:{}k {:.0}%", aud.sample_rate / 1000, g.fx.audio_gain * 100.0)
+                        format!("AUD:{}k {:.0}% xrun:{}", aud.sample_rate / 1000, g.fx.audio_gain * 100.0, aud.xruns)
                     };
-                    let right = format!(
-                        "{}\n{}\n----------\nLUT:{}\nEXP:{:+.1} CON:{:.1}\nCAS:{:.0}% Z:{:.1}x",
-                        dec_line,
-                        aud_tag,
-                        lut,
+                    let inspector = format!(
+                        "{sel_hdr}\n{dec_s}\n{aud_s}\nMotion : Scale {:.0}% | Pan {:+.2},{:+.2}\nColor  : LUT {lut} | Exp {:+.2} Con {:.2}\nSharp  : CAS {:.0}% | Undo {}/{}",
+                        g.fx.zoom * 100.0,
+                        g.fx.pan_x,
+                        g.fx.pan_y,
                         g.fx.exposure,
                         g.fx.contrast,
                         g.fx.sharpness * 100.0,
-                        g.fx.zoom
+                        g.undo_stack.len(),
+                        g.redo_stack.len()
                     );
-                    return format!("{left}|||{right}");
+
+                    // Part 2: Amber Premiere Timecode + Audio Meter level
+                    let tc = format!("{m:02}:{s:02}:{fr:02} / {tm:02}:{ts:02}:00");
+                    let level = if g.playing && aud.active && !g.fx.audio_muted {
+                        (0.55 + 0.35 * ((ph * 9.7).sin().abs())) * g.fx.audio_gain.clamp(0.0, 1.5)
+                    } else {
+                        0.0
+                    };
+                    return format!("{bin}|||{inspector}|||{tc}|||{level:.3}");
                 }
                 30 => {
                     return if g.playing { "1".to_string() } else { "0".to_string() };
+                }
+                // DaVinci 4 Color Wheels (Lift 32..35, Gamma 36..39, Gain 40..43, Offset 44..47)
+                32 => g.fx.lift[0] = value.clamp(-1.0, 1.0),
+                33 => g.fx.lift[1] = value.clamp(-1.0, 1.0),
+                34 => g.fx.lift[2] = value.clamp(-1.0, 1.0),
+                35 => g.fx.lift[3] = value.clamp(-1.0, 1.0),
+                36 => g.fx.gamma[0] = value.clamp(-1.0, 1.0),
+                37 => g.fx.gamma[1] = value.clamp(-1.0, 1.0),
+                38 => g.fx.gamma[2] = value.clamp(-1.0, 1.0),
+                39 => g.fx.gamma[3] = value.clamp(-1.0, 1.0),
+                40 => g.fx.gain[0] = value.clamp(-1.0, 1.0),
+                41 => g.fx.gain[1] = value.clamp(-1.0, 1.0),
+                42 => g.fx.gain[2] = value.clamp(-1.0, 1.0),
+                43 => g.fx.gain[3] = value.clamp(-1.0, 1.0),
+                44 => g.fx.offset[0] = value.clamp(-1.0, 1.0),
+                45 => g.fx.offset[1] = value.clamp(-1.0, 1.0),
+                46 => g.fx.offset[2] = value.clamp(-1.0, 1.0),
+                47 => g.fx.offset[3] = value.clamp(-1.0, 1.0),
+                48 => {
+                    match value as i32 {
+                        0 => g.fx.lift = [0.0; 4],
+                        1 => g.fx.gamma = [0.0; 4],
+                        2 => g.fx.gain = [0.0; 4],
+                        _ => g.fx.offset = [0.0; 4],
+                    }
+                    msg = "Wheel reset".into();
+                }
+                50 => {
+                    // Scope & NodeGraph Telemetry packet
+                    let fx = &g.fx;
+                    let prim_on = fx.packed_wheels().iter().any(|&w| w != 0)
+                        || fx.exposure.abs() > 0.01
+                        || (fx.contrast - 1.0).abs() > 0.01
+                        || (fx.saturation - 1.0).abs() > 0.01
+                        || fx.temp.abs() > 0.01;
+                    return format!(
+                        "{:.3}|{:.3}|{:.3}|{:.3}|{:.3}|{}|{:.3}|{:.3}|{:.3}|{:.3}|{:.3}|{:.3}|{:.3}|{:.3}|{:.3}|{:.3}|{:.3}|{:.3}|{:.3}|{}",
+                        fx.exposure,
+                        fx.contrast,
+                        fx.saturation,
+                        fx.temp,
+                        fx.sharpness,
+                        fx.lut_id,
+                        fx.lift[3],
+                        fx.gamma[3],
+                        fx.gain[3],
+                        fx.offset[3],
+                        fx.lift[0],
+                        fx.lift[1],
+                        fx.lift[2],
+                        fx.gamma[0],
+                        fx.gamma[1],
+                        fx.gamma[2],
+                        fx.gain[0],
+                        fx.gain[1],
+                        fx.gain[2],
+                        if prim_on { 1 } else { 0 }
+                    );
                 }
                 _ => {}
             }
@@ -954,18 +1098,20 @@ impl TimelineState {
         let w = self.last_width.load(Ordering::Relaxed).max(1) as f32;
         let h = self.last_height.load(Ordering::Relaxed).max(1) as f32;
 
-        let pad = (h * 0.012).clamp(8.0, 14.0);
-        let top_reserved = h * 0.085;
-        let tl_top = h * 0.61;
-        let bottom_reserved = h * 0.085;
-        let tl_h = (h - tl_top - bottom_reserved - pad).max(64.0);
-        let track_left = w * 0.082;
-        let track_right = w - pad - 6.0;
+        // Premiere EDIT Timeline Geometry (matches MainActivity.java tool strip & VU meter)
+        let tl_top = h * 0.592;
+        let bottom_reserved = h * 0.084;
+        let tl_h = (h - tl_top - bottom_reserved - 6.0).max(64.0);
+        let header_left = w * 0.054;
+        let track_left = w * 0.116;
+        let track_right = w * 0.942;
         let track_w = (track_right - track_left).max(100.0);
         let track_gap = 5.0;
 
         if let Ok(mut g) = self.doc.lock() {
-            if action == 0 && y >= top_reserved && y < h * 0.51 {
+            // Exact monitor hitbox check (tapping Project Bin or Effect Controls will NOT toggle play!)
+            let [mx, my, mw, mh] = g.preview_rect_for(w, h);
+            if action == 0 && x >= mx && x <= mx + mw && y >= my && y <= my + mh {
                 if !g.clips.is_empty() {
                     g.playing = !g.playing;
                 }
@@ -993,7 +1139,7 @@ impl TimelineState {
             }
 
             let num_tracks = g.tracks.len().max(1);
-            let row_h = ((tl_h - 10.0 - track_gap * (num_tracks.saturating_sub(1)) as f32)
+            let row_h = ((tl_h - 8.0 - track_gap * (num_tracks.saturating_sub(1)) as f32)
                 / num_tracks as f32)
                 .max(20.0);
             let visible_sec = (g.timeline_len_sec / g.zoom).max(2.0);
@@ -1001,18 +1147,18 @@ impl TimelineState {
 
             match action {
                 0 => {
-                    if y >= tl_top - 34.0 && y < tl_top && x >= track_left {
+                    if y >= tl_top - 34.0 && y < tl_top && x >= track_left && x <= track_right {
                         g.drag = DragMode::Scrub;
                         g.playhead_sec = ((x - track_left) * px_to_sec).clamp(0.0, g.timeline_len_sec);
                     } else if y >= tl_top && y < h - bottom_reserved {
                         let row = ((y - tl_top) / (row_h + track_gap)) as usize;
                         if row < g.tracks.len() {
-                            if x >= pad && x < track_left {
+                            if x >= header_left && x < track_left {
                                 g.tracks[row].muted = !g.tracks[row].muted;
                                 let tid = g.tracks[row].id;
                                 let muted = g.tracks[row].muted;
                                 klog::log(KLevel::Info, "TRACK", &format!("Track #{tid} muted={muted}"));
-                            } else if x >= track_left {
+                            } else if x >= track_left && x <= track_right {
                                 let trk_id = g.tracks[row].id;
                                 let mut hit = None;
                                 for c in &g.clips {
@@ -1116,75 +1262,68 @@ impl TimelineState {
             }
         };
 
-        let [cx, cy, cw, ch] = self.preview_rect(width, height);
-        // Single fused monitor quad (eliminates ~450k duplicate blended pixels/frame)
+        let [cx, cy, cw, ch] = g.preview_rect_for(width, height);
         push(UiQuad {
-            rect: [cx - 2.0, cy - 2.0, cw + 4.0, ch + 4.0],
-            color: [0.012, 0.012, 0.016, 1.0],
+            rect: [cx - 1.5, cy - 1.5, cw + 3.0, ch + 3.0],
+            color: [0.012, 0.012, 0.015, 1.0],
             border: if g.playing {
-                [0.95, 0.38, 0.14, 0.95]
+                [0.95, 0.56, 0.14, 0.95]
             } else if !g.clips.is_empty() {
-                [0.42, 0.44, 0.50, 0.85]
+                [0.34, 0.36, 0.42, 0.85]
             } else {
                 [0.18, 0.18, 0.22, 0.75]
             },
-            params: [7.0, 1.8, 0.0, 0.0],
+            params: [4.0, 1.4, 0.0, 0.0],
         });
 
         if g.page != StudioPage::Edit {
             return n as u32;
         }
 
-        let pad = (height * 0.012).clamp(8.0, 14.0);
-        let tl_top = height * 0.61;
-        let bottom_reserved = height * 0.085;
-        let tl_h = (height - tl_top - bottom_reserved - pad).max(64.0);
-        let track_left = width * 0.082;
-        let track_right = width - pad - 6.0;
+        // ZERO-OVERDRAW Premiere Multi-Track Timeline (no giant backdrop quad -> saves ~950k Adreno fragments/frame!)
+        let tl_top = height * 0.592;
+        let bottom_reserved = height * 0.084;
+        let tl_h = (height - tl_top - bottom_reserved - 6.0).max(64.0);
+        let header_left = width * 0.054;
+        let track_left = width * 0.116;
+        let track_right = width * 0.942;
         let track_w = (track_right - track_left).max(100.0);
         let visible_sec = (g.timeline_len_sec / g.zoom).max(2.0);
 
-        push(UiQuad {
-            rect: [pad, tl_top - 4.0, width - pad * 2.0, tl_h + 4.0],
-            color: [0.055, 0.055, 0.065, 1.0],
-            border: [0.20, 0.18, 0.20, 0.9],
-            params: [8.0, 1.2, 0.0, 0.0],
-        });
-
         let num_tracks = g.tracks.len().max(1);
         let track_gap = 5.0;
-        let row_h = ((tl_h - 10.0 - track_gap * (num_tracks.saturating_sub(1)) as f32)
+        let row_h = ((tl_h - 8.0 - track_gap * (num_tracks.saturating_sub(1)) as f32)
             / num_tracks as f32)
             .max(20.0);
-        let header_w = (track_left - pad - 10.0).max(24.0);
+        let header_w = (track_left - header_left - 4.0).max(24.0);
 
         for (row, trk) in g.tracks.iter().enumerate() {
-            let ry = tl_top + 4.0 + (row as f32) * (row_h + track_gap);
+            let ry = tl_top + 2.0 + (row as f32) * (row_h + track_gap);
             let (accent, label_id) = match trk.kind {
                 TrackKind::Video => {
                     let col = if trk.index == 1 {
-                        [0.95, 0.38, 0.14, 0.95]
+                        [0.30, 0.62, 0.92, 0.95]
                     } else {
-                        [0.32, 0.58, 0.98, 0.95]
+                        [0.52, 0.46, 0.94, 0.95]
                     };
                     let lbl = if trk.index == 1 { 2.0 } else { 1.0 };
                     (col, lbl)
                 }
-                TrackKind::Fx => ([0.74, 0.34, 0.96, 0.95], 3.0),
-                TrackKind::Audio => ([0.16, 0.72, 0.52, 0.95], 4.0),
+                TrackKind::Fx => ([0.82, 0.40, 0.96, 0.95], 3.0),
+                TrackKind::Audio => ([0.18, 0.76, 0.52, 0.95], 4.0),
             };
             let dim = if trk.muted { 0.35 } else { 1.0 };
             push(UiQuad {
-                rect: [pad + 6.0, ry, header_w, row_h],
-                color: [0.11 * dim, 0.11 * dim, 0.13 * dim, 1.0],
+                rect: [header_left, ry, header_w, row_h],
+                color: [0.13 * dim, 0.13 * dim, 0.15 * dim, 1.0],
                 border: [accent[0] * dim, accent[1] * dim, accent[2] * dim, accent[3]],
-                params: [5.0, 1.5, 5.0, label_id],
+                params: [3.0, 1.2, 5.0, label_id],
             });
             push(UiQuad {
                 rect: [track_left, ry, track_w, row_h],
-                color: [0.085, 0.085, 0.098, 1.0],
-                border: [0.15, 0.15, 0.18, 0.65],
-                params: [5.0, 1.0, 0.0, 0.0],
+                color: [0.095, 0.095, 0.105, 1.0],
+                border: [0.17, 0.17, 0.20, 0.70],
+                params: [3.0, 1.0, 0.0, 0.0],
             });
         }
 
@@ -1199,8 +1338,8 @@ impl TimelineState {
             }
             let cx = x0.max(track_left);
             let cw = (x1.min(track_right) - cx).max(12.0);
-            let ry = tl_top + 4.0 + (row as f32) * (row_h + track_gap) + 2.5;
-            let ch = (row_h - 5.0).max(12.0);
+            let ry = tl_top + 2.0 + (row as f32) * (row_h + track_gap) + 2.0;
+            let ch = (row_h - 4.0).max(12.0);
             let selected = g.selected_id == Some(c.id);
             let dim = if g.tracks[row].muted { 0.38 } else { 1.0 };
 
@@ -1208,49 +1347,50 @@ impl TimelineState {
                 rect: [cx, ry, cw, ch],
                 color: [c.color[0] * dim, c.color[1] * dim, c.color[2] * dim, c.color[3]],
                 border: if selected {
-                    [1.0, 0.88, 0.35, 1.0]
+                    [1.0, 0.84, 0.26, 1.0]
                 } else {
-                    [0.95, 0.88, 0.82, 0.38]
+                    [0.82, 0.88, 0.94, 0.45]
                 },
-                params: [5.0, if selected { 2.4 } else { 1.1 }, c.style, c.seed],
+                params: [3.0, if selected { 2.2 } else { 1.0 }, c.style, c.seed],
             });
 
             let h_col = if selected {
-                [1.0, 0.90, 0.35, 0.98]
+                [1.0, 0.86, 0.28, 0.98]
             } else {
-                [1.0, 0.92, 0.86, 0.55]
+                [0.92, 0.94, 0.98, 0.55]
             };
             push(UiQuad {
-                rect: [cx + 2.0, ry + 3.0, 4.5, (ch - 6.0).max(4.0)],
+                rect: [cx + 1.5, ry + 2.0, 4.0, (ch - 4.0).max(4.0)],
                 color: h_col,
                 border: [0.0, 0.0, 0.0, 0.0],
-                params: [2.0, 0.0, 0.0, 0.0],
+                params: [1.5, 0.0, 0.0, 0.0],
             });
             push(UiQuad {
-                rect: [cx + cw - 6.5, ry + 3.0, 4.5, (ch - 6.0).max(4.0)],
+                rect: [cx + cw - 5.5, ry + 2.0, 4.0, (ch - 4.0).max(4.0)],
                 color: h_col,
                 border: [0.0, 0.0, 0.0, 0.0],
-                params: [2.0, 0.0, 0.0, 0.0],
+                params: [1.5, 0.0, 0.0, 0.0],
             });
         }
 
+        // Premiere Red/Amber Playhead Needle
         let ph_x = (track_left + (g.playhead_sec / visible_sec) * track_w).clamp(track_left, track_right);
         let ph_col = if g.drag == DragMode::Scrub {
-            [1.0, 0.86, 0.25, 1.0]
+            [1.0, 0.82, 0.20, 1.0]
         } else {
-            [1.0, 0.36, 0.14, 1.0]
+            [0.96, 0.26, 0.18, 1.0]
         };
         push(UiQuad {
-            rect: [ph_x - 6.0, tl_top - 4.0, 12.0, 10.0],
+            rect: [ph_x - 5.5, tl_top - 4.0, 11.0, 9.0],
             color: ph_col,
-            border: [1.0, 0.96, 0.90, 0.95],
-            params: [3.0, 1.2, 0.0, 0.0],
+            border: [1.0, 0.94, 0.86, 0.95],
+            params: [2.5, 1.0, 0.0, 0.0],
         });
         push(UiQuad {
-            rect: [ph_x - 1.5, tl_top + 4.0, 3.0, (tl_h - 6.0).max(20.0)],
+            rect: [ph_x - 1.2, tl_top + 4.0, 2.4, (tl_h - 6.0).max(20.0)],
             color: ph_col,
             border: [0.0, 0.0, 0.0, 0.0],
-            params: [1.5, 0.0, 0.0, 0.0],
+            params: [1.0, 0.0, 0.0, 0.0],
         });
 
         n as u32

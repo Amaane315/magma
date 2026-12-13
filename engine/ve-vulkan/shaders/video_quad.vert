@@ -1,13 +1,14 @@
 #version 450
 
 layout(push_constant) uniform VideoPush {
-    vec4 rect;      // x, y, w, h (logical pixels)
-    vec4 viewport;  // vw, vh, pre_rot_mode (0..3), video_rot_mode (0..3)
-    vec4 uv_crop;   // u_scale, v_scale, fit_x, fit_y
-    vec4 fx_color;  // exposure, contrast, saturation, vignette
-    vec4 fx_geom;   // zoom, tilt_x, corner_radius_px, uv_swap_flag
-    vec4 fx_extra;  // cas_sharpness, temp_warmth, tilt_y, lut_id
-    vec4 fx_xform;  // pan_x, pan_y, rot_rad, pad
+    vec4 rect;       // x, y, w, h (logical pixels)
+    vec4 viewport;   // vw, vh, pre_rot_mode (0..3), video_rot_mode (0..3)
+    vec4 uv_crop;    // u_scale, v_scale, fit_x, fit_y
+    vec4 fx_color;   // exposure, contrast, saturation, vignette
+    vec4 fx_geom;    // zoom, tilt_x, corner_radius_px, uv_swap_flag
+    vec4 fx_extra;   // cas_sharpness, temp_warmth, tilt_y, lut_id
+    vec4 fx_xform;   // pan_x, pan_y, rot_rad, pad
+    uvec4 fx_wheels; // snorm4x8 packed: x=lift(rgby), y=gamma(rgby), z=gain(rgby), w=offset(rgby)
 } pc;
 
 layout(location = 0) out vec2 v_uv;
