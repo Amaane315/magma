@@ -244,7 +244,7 @@ fn sample_sensors_blocking(little_core: usize, big_core: usize, sc: &mut SmapsCa
     if sc.tick == 2 && open_fds > 0 {
         sc.base_fd = open_fds;
     }
-    if sc.base_fd > 0 && open_fds > sc.base_fd + 45 && open_fds > sc.last_fd_warn + 15 {
+    if sc.base_fd > 0 && open_fds > sc.base_fd + 350 && open_fds > sc.last_fd_warn + 40 {
         sc.last_fd_warn = open_fds;
         klog::log(
             KLevel::Warn,
@@ -264,8 +264,13 @@ fn sample_sensors_blocking(little_core: usize, big_core: usize, sc: &mut SmapsCa
     if sc.tick % 2 == 1 {
         let thr_str = sample_thread_cores(&mut sc.thr_jiffies, dt_sec.max(1.0), clk_tck);
         let us = klog::uptime_us();
+        let gpu_tag = if gpu_busy >= 0 {
+            format!(" GPU:{gpu_busy}%@{gpu_mhz}")
+        } else {
+            String::new()
+        };
         let line = format!(
-            "[{:>5}.{:06}] [HEALTH] Priv={:.1}MB PSS={:.1}MB RSS={:.1}MB Swp={:.1}MB FD={} THR={} | CPU={:.0}% B:{}MHz L:{}MHz GPU:{}%@{}",
+            "[{:>5}.{:06}] [HEALTH] Priv={:.1}MB PSS={:.1}MB RSS={:.1}MB Swp={:.1}MB FD={} THR={} | CPU={:.0}% B:{}MHz L:{}MHz{}",
             us / 1_000_000,
             us % 1_000_000,
             priv_mb,
@@ -277,8 +282,7 @@ fn sample_sensors_blocking(little_core: usize, big_core: usize, sc: &mut SmapsCa
             proc_cpu_pct,
             big_mhz,
             lit_mhz,
-            gpu_busy,
-            gpu_mhz
+            gpu_tag
         );
         let full = if thr_str.is_empty() {
             format!("{line} T={temp_c:.1}C")

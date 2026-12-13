@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use ve_diag::{KLevel, klog};
 use ve_hal::timer::{read_ticks, ticks_to_ns};
 
-const PROXY_READER_SLOTS: i32 = 12;
+const PROXY_READER_SLOTS: i32 = 6;
 
 fn round_down_16(v: u32) -> u32 {
     (v & !15).max(16)
@@ -558,7 +558,7 @@ where
         return Err("px decoder open failed".to_string());
     }
 
-    let (tx, rx) = mpsc::sync_channel::<ProxyFrame>(6);
+    let (tx, rx) = mpsc::sync_channel::<ProxyFrame>(3);
     let enc_addr = enc as usize;
     let pgen_enc = Arc::clone(&proxy_gen);
     let done_cnt = Arc::clone(&shared_frames_done);
@@ -642,8 +642,8 @@ where
                     sc.wait_idle_and_release_frames();
                 }
                 // Drain in-flight packets belonging to the previous chunk before switching file!
-                for _ in 0..40 {
-                    let _ = drain_enc(&mut pkt_writer, &mut csd0, &mut pts_fifo, &mut last_out_pts, &mut e_info, scaler_opt.is_some(), 1_500);
+                for _ in 0..80 {
+                    let _ = drain_enc(&mut pkt_writer, &mut csd0, &mut pts_fifo, &mut last_out_pts, &mut e_info, scaler_opt.is_some(), 2_000);
                     if pts_fifo.is_empty() { break; }
                 }
                 if let Some(ref mut w) = pkt_writer { let _ = w.flush(); }
@@ -751,8 +751,6 @@ where
         if j_idx >= jobs.len() { break; }
         let job = jobs[j_idx];
         let pkt_path = out_base.with_extension(format!("g{}.pkt", job.idx));
-        let contiguous = prev_job_idx.is_some_and(|p| p + 1 == job.idx);
-
         // Switch encoder output file cleanly + request IDR on chunk boundary
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         if tx
@@ -767,9 +765,14 @@ where
         }
         let _ = ack_rx.recv();
 
-        if !contiguous {
+        // CRITICAL: Previous GOP ended with EOS -> Codec2 MUST be flushed before ANY next job!
+        if prev_job_idx.is_some() {
             unsafe {
                 let _ = (api.codec_flush)(dec);
+                let _ = (api.extractor_seek_to)(extractor, job.start_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+            }
+        } else if job.start_us > 0 {
+            unsafe {
                 let _ = (api.extractor_seek_to)(extractor, job.start_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
             }
         }
@@ -779,6 +782,7 @@ where
         let mut dec_out_eos = false;
         let mut last_kept_pts: i64 = -100_000;
         let mut chunk_kept: u64 = 0;
+        let mut stall_polls: u32 = 0;
 
         while !dec_out_eos && !is_cancelled() {
             let tf0 = read_ticks();
@@ -823,6 +827,7 @@ where
             let out_idx = unsafe { (api.codec_dequeue_output_buffer)(dec, &mut d_info, 1_500) };
             let td_us = ticks_to_ns(read_ticks().saturating_sub(td0)) / 1_000;
             if out_idx >= 0 {
+                stall_polls = 0;
                 klog::record_stage_us("PXY_DEC_OK", td_us);
                 let is_eos = (d_info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
                 let pts = d_info.presentation_time_us;
@@ -883,8 +888,20 @@ where
                 if is_eos { dec_out_eos = true; }
             } else {
                 klog::record_stage_us("PXY_DEC_WT", td_us);
+                stall_polls += 1;
                 if out_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER && dec_in_eos {
                     std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                if stall_polls >= 1500 {
+                    klog::log(
+                        KLevel::Err,
+                        "PROXY",
+                        &format!(
+                            "w{worker_id} GOP#{} decoder stall watchdog triggered (kept={chunk_kept} eos_in={dec_in_eos})",
+                            job.idx
+                        ),
+                    );
+                    break;
                 }
             }
         }

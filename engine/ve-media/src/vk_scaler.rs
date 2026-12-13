@@ -8,7 +8,7 @@ use ve_hal::timer::{read_ticks, ticks_to_ns};
 const PROXY_VERT_SPV: &[u8] = include_bytes!("../shaders/proxy_scale_vert.spv");
 const PROXY_FRAG_SPV: &[u8] = include_bytes!("../shaders/proxy_scale_frag.spv");
 const MAX_IN_FLIGHT: usize = 2;
-const MAX_AHB_CACHE: usize = 16;
+const MAX_AHB_CACHE: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
