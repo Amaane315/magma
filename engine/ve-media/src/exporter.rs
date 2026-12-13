@@ -308,19 +308,19 @@ fn open_best_bytebuffer_encoder(
             // then scale to cfg_fps timestamps so muxed output hits exact target playback Mbps!
             let is_sw = explicit_name.is_some();
             let max_play_mbps = if is_sw {
-                if target_fps > 60 { 18 } else { 28 }
+                if target_fps > 60 { 16 } else { 24 }
             } else if target_fps > 60 {
-                if codec_hevc { 26 } else { 32 }
+                if codec_hevc { 18 } else { 22 }
             } else {
-                50
+                42
             };
             let eff_play_mbps = bitrate_mbps.clamp(4, max_play_mbps);
             let enc_mbps = ((eff_play_mbps as f64) * (cfg_fps as f64 / target_fps.max(1) as f64))
                 .round()
-                .clamp(3.0, if is_sw { 24.0 } else { 55.0 }) as u32;
+                .clamp(3.0, if is_sw { 24.0 } else { 50.0 }) as u32;
             let bps = ((enc_mbps as i64) * 1_000_000).min(i32::MAX as i64) as i32;
-            // Scale keyframe interval by (target_fps / cfg_fps) so real playback gets 1 keyframe / sec!
-            let i_frame_int = ((target_fps + cfg_fps - 1) / cfg_fps.max(1)).clamp(1, 4) as i32;
+            // Keep i-frame-interval = 1 (0.5s GOP at 120fps) -> instant Gallery seek & zero 1s buffer stalls!
+            let i_frame_int: i32 = 1;
 
             let efmt = unsafe { (api.format_new)() };
             if let Ok(cm) = CString::new(mime) {
@@ -494,6 +494,16 @@ fn run_export_job(
             segments.len(), total_tl_dur_us as f64 / 1e6
         ),
     );
+    klog::log(
+        KLevel::Info,
+        "EXPORT-FX",
+        &format!(
+            "exp={:+.2} con={:.2} sat={:.2} temp={:+.2} cas={:.2} vig={:.2} lut={} uv={} wheels=[{:08x},{:08x},{:08x},{:08x}]",
+            req.fx.exposure, req.fx.contrast, req.fx.saturation, req.fx.temp,
+            req.fx.sharpness, req.fx.vignette, req.fx.lut_id, req.fx.uv_mode,
+            req.fx.packed_wheels[0], req.fx.packed_wheels[1], req.fx.packed_wheels[2], req.fx.packed_wheels[3]
+        ),
+    );
 
     // 2. Open Exact-PTS ByteBuffer Encoder (HW Venus -> SW Codec2 fallback)
     let opened = match open_best_bytebuffer_encoder(
@@ -620,21 +630,36 @@ fn run_export_job(
     let mut a_fmt: *mut c_void = core::ptr::null_mut();
     if req.include_audio && src_aud_fd >= 0 && aud_size > 0 {
         let ae = unsafe { (api.extractor_new)() };
-        if !ae.is_null() && unsafe { (api.extractor_set_data_source_fd)(ae, src_aud_fd, 0, aud_size) } == 0 {
+        let set_st = if !ae.is_null() {
+            unsafe { (api.extractor_set_data_source_fd)(ae, src_aud_fd, 0, aud_size) }
+        } else {
+            -1
+        };
+        if !ae.is_null() && set_st == 0 {
             let ac = unsafe { (api.extractor_get_track_count)(ae) };
             for i in 0..ac {
                 let f = unsafe { (api.extractor_get_track_format)(ae, i) };
                 if f.is_null() { continue; }
                 let mut mp: *const c_char = core::ptr::null();
                 if unsafe { (api.format_get_string)(f, c"mime".as_ptr(), &mut mp) } && !mp.is_null() {
-                    let m = unsafe { CStr::from_ptr(mp) }.to_string_lossy();
+                    let m = unsafe { CStr::from_ptr(mp) }.to_string_lossy().into_owned();
                     if m.starts_with("audio/") {
+                        let mut sr = 0i32;
+                        let mut ch = 0i32;
                         unsafe {
+                            let _ = (api.format_get_int32)(f, c"sample-rate".as_ptr(), &mut sr);
+                            let _ = (api.format_get_int32)(f, c"channel-count".as_ptr(), &mut ch);
                             let _ = (api.extractor_select_track)(ae, i);
                             if segments[0].src_in_us > 0 {
                                 let _ = (api.extractor_seek_to)(ae, segments[0].src_in_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
                             }
                         }
+                        let first_apts = unsafe { (api.extractor_get_sample_time)(ae) };
+                        klog::log(
+                            KLevel::Info,
+                            "EXPORT-AUD",
+                            &format!("Audio track #{i} '{m}' {sr}Hz/{ch}ch first_pts={first_apts}us (sz={aud_size}B)"),
+                        );
                         a_ext = ae;
                         a_fmt = f;
                         break;
@@ -642,9 +667,13 @@ fn run_export_job(
                 }
                 unsafe { (api.format_delete)(f) };
             }
-            if a_ext.is_null() { unsafe { (api.extractor_delete)(ae) }; }
-        } else if !ae.is_null() {
-            unsafe { (api.extractor_delete)(ae) };
+            if a_ext.is_null() {
+                klog::log(KLevel::Warn, "EXPORT-AUD", &format!("No audio/* track found (tracks={ac})"));
+                unsafe { (api.extractor_delete)(ae) };
+            }
+        } else {
+            klog::log(KLevel::Warn, "EXPORT-AUD", &format!("Audio extractor open failed (fd={src_aud_fd} sz={aud_size} st={set_st})"));
+            if !ae.is_null() { unsafe { (api.extractor_delete)(ae) }; }
         }
     }
 
@@ -697,7 +726,7 @@ fn run_export_job(
         let mut aud_tl_off: i64 = 0;
         let mut aud_pkts: u64 = 0;
         let mut last_a_pts: i64 = -1;
-        let mut aud_buf = vec![0u8; 64 * 1024];
+        let mut aud_buf = vec![0u8; 256 * 1024];
         let mut pts_fifo: VecDeque<i64> = VecDeque::with_capacity(64);
         let mut last_v_pts: i64 = 0;
         let mut enc_frames: u64 = 0;
@@ -731,7 +760,12 @@ fn run_export_job(
                             *v_mux_track = vt as usize;
                             if !afmt_ptr.is_null() {
                                 let at = unsafe { (api.muxer_add_track)(mux_ptr, afmt_ptr) };
-                                if at >= 0 { *a_mux_track = Some(at as usize); }
+                                if at >= 0 {
+                                    *a_mux_track = Some(at as usize);
+                                    klog::log(KLevel::Info, "EXPORT-AUD", &format!("Muxer added audio track={at}"));
+                                } else {
+                                    klog::log(KLevel::Warn, "EXPORT-AUD", &format!("AMediaMuxer_addTrack(audio) REJECTED err={at}"));
+                                }
                             }
                             if unsafe { (api.muxer_start)(mux_ptr) } == 0 {
                                 *mux_started = true;
@@ -762,8 +796,24 @@ fn run_export_job(
                             if let Some(at) = *a_mux_track {
                                 while !*aud_eos && aud_seg_idx < aud_segs.len() {
                                     let aseg = aud_segs[aud_seg_idx];
+                                    // Authoritative EOF check via read_sample_data (CapCut AAC priming packets have negative PTS < 0!)
+                                    let asz = unsafe {
+                                        (api.extractor_read_sample_data)(aext_ptr, aud_buf.as_mut_ptr(), aud_buf.len())
+                                    };
+                                    if asz < 0 {
+                                        aud_tl_off += (aseg.src_out_us - aseg.src_in_us).max(0);
+                                        aud_seg_idx += 1;
+                                        if aud_seg_idx >= aud_segs.len() {
+                                            *aud_eos = true;
+                                            break;
+                                        }
+                                        unsafe {
+                                            let _ = (api.extractor_seek_to)(aext_ptr, aud_segs[aud_seg_idx].src_in_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+                                        }
+                                        continue;
+                                    }
                                     let raw_apts = unsafe { (api.extractor_get_sample_time)(aext_ptr) };
-                                    if raw_apts < 0 || raw_apts >= aseg.src_out_us {
+                                    if raw_apts >= aseg.src_out_us {
                                         aud_tl_off += (aseg.src_out_us - aseg.src_in_us).max(0);
                                         aud_seg_idx += 1;
                                         if aud_seg_idx >= aud_segs.len() {
@@ -779,12 +829,8 @@ fn run_export_job(
                                         unsafe { let _ = (api.extractor_advance)(aext_ptr); }
                                         continue;
                                     }
-                                    let mut tl_apts = aud_tl_off + (raw_apts - aseg.src_in_us);
+                                    let mut tl_apts = aud_tl_off + (raw_apts - aseg.src_in_us).max(0);
                                     if tl_apts > pts + 100_000 { break; }
-                                    let asz = unsafe {
-                                        (api.extractor_read_sample_data)(aext_ptr, aud_buf.as_mut_ptr(), aud_buf.len())
-                                    };
-                                    if asz < 0 { *aud_eos = true; break; }
                                     if tl_apts <= last_a_pts { tl_apts = last_a_pts + 1_000; }
                                     last_a_pts = tl_apts;
                                     let ai = AMediaCodecBufferInfo {
@@ -1017,8 +1063,18 @@ fn run_export_job(
                 if let Some(at) = a_mux_track {
                     while !aud_eos && aud_seg_idx < aud_segs.len() {
                         let aseg = aud_segs[aud_seg_idx];
+                        let asz = unsafe { (api.extractor_read_sample_data)(aext_ptr, aud_buf.as_mut_ptr(), aud_buf.len()) };
+                        if asz < 0 {
+                            aud_tl_off += (aseg.src_out_us - aseg.src_in_us).max(0);
+                            aud_seg_idx += 1;
+                            if aud_seg_idx >= aud_segs.len() { break; }
+                            unsafe {
+                                let _ = (api.extractor_seek_to)(aext_ptr, aud_segs[aud_seg_idx].src_in_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+                            }
+                            continue;
+                        }
                         let raw_apts = unsafe { (api.extractor_get_sample_time)(aext_ptr) };
-                        if raw_apts < 0 || raw_apts >= aseg.src_out_us {
+                        if raw_apts >= aseg.src_out_us {
                             aud_tl_off += (aseg.src_out_us - aseg.src_in_us).max(0);
                             aud_seg_idx += 1;
                             if aud_seg_idx >= aud_segs.len() { break; }
@@ -1031,9 +1087,7 @@ fn run_export_job(
                             unsafe { let _ = (api.extractor_advance)(aext_ptr); }
                             continue;
                         }
-                        let asz = unsafe { (api.extractor_read_sample_data)(aext_ptr, aud_buf.as_mut_ptr(), aud_buf.len()) };
-                        if asz < 0 { break; }
-                        let mut tl_apts = aud_tl_off + (raw_apts - aseg.src_in_us);
+                        let mut tl_apts = aud_tl_off + (raw_apts - aseg.src_in_us).max(0);
                         if tl_apts <= last_a_pts { tl_apts = last_a_pts + 1_000; }
                         last_a_pts = tl_apts;
                         let ai = AMediaCodecBufferInfo {

@@ -85,7 +85,7 @@ mediump vec3 apply_davinci_primaries(mediump vec3 col, uvec4 wheels) {
     col = col * (vec3(1.0) - l_val) + l_val;
     col += offset.rgb * 0.28 + vec3(offset.w * 0.28);
     mediump vec3 gam_exp = clamp(vec3(1.0) - (gamma.rgb * 0.55 + vec3(gamma.w * 0.55)), vec3(0.25), vec3(3.0));
-    col = pow(max(col, vec3(0.0)), gam_exp);
+    col = pow(max(col, vec3(0.0001)), gam_exp);
     return clamp(col, 0.0, 1.0);
 }
 

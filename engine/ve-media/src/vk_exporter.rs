@@ -1076,9 +1076,9 @@ impl VulkanExportRenderer {
             KLevel::Info,
             "EXPORT-VK",
             &format!(
-                "M13.5 3-Level Pyramid Flow + MRT Grade/Y + 2-Slot Async Ready ({}x{}, Pyr={}x{}->{}x{}->{}x{} | ext=0x{:x} coh={})",
+                "M13.5-E Chroma 3-Level Flow + MRT Grade/Y + 2-Slot Async ({}x{}, Pyr={}x{}->{}x{}->{}x{} | ext=0x{:x} m={} r={} coh={})",
                 self.dst_w, self.dst_h, self.l2_w, self.l2_h, self.l1_w, self.l1_h, self.l0_w, self.l0_h,
-                fmt_props.external_format, self.staging_coherent
+                fmt_props.external_format, fmt_props.suggested_ycbcr_model.as_raw(), fmt_props.suggested_ycbcr_range.as_raw(), self.staging_coherent
             ),
         );
         Ok(())

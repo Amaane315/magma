@@ -93,7 +93,7 @@ mediump vec3 apply_davinci_primaries(mediump vec3 col, uvec4 wheels) {
     col = col * (vec3(1.0) - l_val) + l_val;
     col += offset.rgb * 0.28 + vec3(offset.w * 0.28);
     mediump vec3 gam_exp = clamp(vec3(1.0) - (gamma.rgb * 0.55 + vec3(gamma.w * 0.55)), vec3(0.25), vec3(3.0));
-    return clamp(pow(max(col, vec3(0.0)), gam_exp), 0.0, 1.0);
+    return clamp(pow(max(col, vec3(0.0001)), gam_exp), 0.0, 1.0);
 }
 
 mediump vec3 apply_lut(mediump vec3 col, int lut_id) {
@@ -172,18 +172,25 @@ void main() {
             mediump vec3 wp = sample_prev_sharp(uv_p, pc.uv_crop.xy, step_uv, interp_sharp);
             mediump vec3 wc = sample_curr_sharp(uv_c, pc.uv_crop.xy, step_uv, interp_sharp);
 
-            // Disocclusion-aware synthesis: when both agree -> smooth bilateral warp;
-            // when one side is occluded -> automatically favor the unoccluded warped source!
+            // Photometric + Disocclusion Integrity Gate:
+            // ONLY accept warped pixels when u_prev(uv_p) and u_curr(uv_c) genuinely agree!
+            // On popping text ("100"/"10K"), fast arms crossing text, or missed cuts -> clean UNWARPED fallback!
             mediump float warp_err = length(wp - wc);
             mediump float w0 = (1.0 - bt) * conf_p;
             mediump float w1 = bt * conf_c;
             mediump vec3 warped = (wp * w0 + wc * w1) / max(w0 + w1, 0.0001);
 
-            // Only soften extreme local occlusion mismatch (never copy-paste snap!)
-            if (warp_err > 0.35) {
-                mediump vec3 best_side = (conf_p > conf_c + 0.12) ? wp
-                                       : ((conf_c > conf_p + 0.12) ? wc : ((bt < 0.5) ? wp : wc));
-                col = mix(warped, best_side, smoothstep(0.35, 0.65, warp_err));
+            mediump float mv_conf = max(conf_p, conf_c);
+            mediump float good_warp = (1.0 - smoothstep(0.11, 0.24, warp_err)) * smoothstep(0.15, 0.50, mv_conf);
+
+            if (good_warp < 0.99) {
+                mediump vec3 p_raw = sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+                mediump vec3 c_raw = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+                mediump float raw_diff = length(p_raw - c_raw);
+                // Hard edge / overlay pop / scene cut -> crisp nearest true frame (ZERO ghosting, ZERO torn text!)
+                mediump float snap = smoothstep(0.18, 0.34, raw_diff);
+                mediump vec3 unwarped = mix(mix(p_raw, c_raw, bt), (bt < 0.5) ? p_raw : c_raw, snap);
+                col = mix(unwarped, warped, good_warp);
             } else {
                 col = warped;
             }
