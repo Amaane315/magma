@@ -670,6 +670,7 @@ fn run_export_job(
         let mut aud_eos = aext_ptr.is_null();
         let mut aud_seg_idx: usize = 0;
         let mut aud_tl_off: i64 = 0;
+        let mut aud_pkts: u64 = 0;
         let mut aud_buf = vec![0u8; 64 * 1024];
         let mut pts_fifo: VecDeque<i64> = VecDeque::with_capacity(64);
         let mut last_v_pts: i64 = 0;
@@ -765,6 +766,7 @@ fn run_export_job(
                                         let _ = (api.muxer_write_sample_data)(mux_ptr, at, aud_buf.as_ptr(), &ai);
                                         let _ = (api.extractor_advance)(aext_ptr);
                                     }
+                                    aud_pkts += 1;
                                 }
                             }
                         }
@@ -965,6 +967,7 @@ fn run_export_job(
             }
         }
         drop(vk);
+        klog::log(KLevel::Info, "EXPORT", &format!("Mux summary: video={enc_frames}f audio={aud_pkts}pkts"));
         match render_err {
             Some(e) => (Err(e), mux_started, enc_frames),
             None => (Ok(()), mux_started, enc_frames),

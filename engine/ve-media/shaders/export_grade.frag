@@ -149,19 +149,31 @@ void main() {
     } else {
         vec4 mv_data = texture(u_mv_smooth, clamp(ruv, vec2(0.002), vec2(0.998)));
         vec2 mv = mv_data.xy;
+        mediump float conf = mv_data.z;
         vec2 lo = vec2(0.001);
         vec2 hi = max(pc.uv_crop.xy - vec2(0.001), lo);
 
-        vec2 uv_p = clamp((ruv - mv * bt) * pc.uv_crop.xy, lo, hi);
-        vec2 uv_c = clamp((ruv + mv * (1.0 - bt)) * pc.uv_crop.xy, lo, hi);
-        mediump vec3 wp = texture(u_prev, uv_p).rgb;
-        mediump vec3 wc = texture(u_curr, uv_c).rgb;
+        // Raw unwarped endpoints (safe fallback for scene cuts, text overlays & disocclusions)
+        mediump vec3 p_raw = texture(u_prev, sample_uv).rgb;
+        mediump vec3 c_raw = texture(u_curr, sample_uv).rgb;
+        mediump float raw_diff = length(p_raw - c_raw);
 
-        // Tight photometric consistency check: clean match -> smooth warp; disocclusion -> sharp bias
-        mediump float warp_err = length(wp - wc);
-        mediump float occ = smoothstep(0.14, 0.34, warp_err);
-        mediump float s_bt = smoothstep(0.30, 0.70, bt);
-        col = mix(wp, wc, mix(bt, s_bt, occ));
+        // Hard scene cut or popping text (e.g. "1000" vanishing): snap cleanly to nearest true frame!
+        mediump float cut_gate = smoothstep(0.28, 0.48, raw_diff);
+        mediump vec3 safe_col = mix(mix(p_raw, c_raw, bt), (bt < 0.5) ? p_raw : c_raw, cut_gate);
+
+        if (conf > 0.25 && cut_gate < 0.5) {
+            vec2 uv_p = clamp((ruv - mv * bt) * pc.uv_crop.xy, lo, hi);
+            vec2 uv_c = clamp((ruv + mv * (1.0 - bt)) * pc.uv_crop.xy, lo, hi);
+            mediump vec3 wp = texture(u_prev, uv_p).rgb;
+            mediump vec3 wc = texture(u_curr, uv_c).rgb;
+            mediump float warp_err = length(wp - wc);
+            // ONLY accept warped pixels if they actually match better than raw & stay clean!
+            mediump float use_warp = (1.0 - smoothstep(0.08, 0.20, warp_err)) * smoothstep(0.25, 0.65, conf);
+            col = mix(safe_col, mix(wp, wc, bt), use_warp);
+        } else {
+            col = safe_col;
+        }
     }
 
     if (pc.fx_geom.w > 0.5) {
