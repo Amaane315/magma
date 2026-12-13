@@ -142,10 +142,10 @@ public final class StudioWidgets {
             c.drawRoundRect(Math.min(midX, curX), barTop, Math.max(midX, curX), barTop + barH, 3f, 3f, barFgPaint);
             c.drawCircle(curX, barRect.centerY(), barH * 0.72f, puckPaint);
 
-            // Numeric RGBY readout
+            // Compact non-clipping numeric RGBY readout
             textPaint.setColor(Color.parseColor("#9AA0AE"));
-            textPaint.setTextSize(Math.max(13f, h * 0.062f));
-            String num = String.format("R%+.2f G%+.2f B%+.2f Y%+.2f", rVal, gVal, bVal, lumY);
+            textPaint.setTextSize(Math.max(10.5f, Math.min(13.5f, w * 0.056f)));
+            String num = String.format("%.1f %.1f %.1f | Y%+.1f", rVal, gVal, bVal, lumY);
             c.drawText(num, cx, h - 4f, textPaint);
         }
 
@@ -459,6 +459,111 @@ public final class StudioWidgets {
                 segP.setColor(rLvl >= frac ? litCol : offCol);
                 c.drawRect(w - 4f - colW, y0, w - 4f, y1, segP);
             }
+        }
+    }
+
+    /** DaVinci Fusion 3D/FX Pipeline Node Graph. */
+    public static final class FusionNodeView extends View {
+        private final Paint lineP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint boxP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint strokeP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint txtP = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        public FusionNodeView(Context ctx) {
+            super(ctx);
+            lineP.setColor(Color.parseColor("#6E788A"));
+            lineP.setStrokeWidth(2.6f);
+            boxP.setStyle(Paint.Style.FILL);
+            strokeP.setStyle(Paint.Style.STROKE);
+            strokeP.setStrokeWidth(2.2f);
+            txtP.setTypeface(Typeface.MONOSPACE);
+            txtP.setTextAlign(Paint.Align.CENTER);
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight();
+            if (w < 60 || h < 40) return;
+            c.drawColor(Color.parseColor("#111218"));
+            txtP.setColor(Color.parseColor("#9DA4B2"));
+            txtP.setTextSize(16f);
+            c.drawText("FUSION NODE FLOW  (GPU ZERO-COPY PIPELINE)", w * 0.5f, 20f, txtP);
+
+            String[] nodes = {"MediaIn1", "Xform2D", "DVE_3D", "ColorGrade", "MediaOut1"};
+            String[] colors = {"#3080D8", "#E88824", "#984EE8", "#26C87A", "#E84838"};
+            float cy = h * 0.58f;
+            float nw = (w - 84f) / 5f;
+            float nh = Math.min(48f, h * 0.42f);
+            c.drawLine(18f, cy, w - 18f, cy, lineP);
+            for (int i = 0; i < 5; i++) {
+                float x0 = 14f + i * (nw + 14f);
+                RectF r = new RectF(x0, cy - nh * 0.5f, x0 + nw, cy + nh * 0.5f);
+                boxP.setColor(Color.parseColor("#191C26"));
+                strokeP.setColor(Color.parseColor(colors[i]));
+                c.drawRoundRect(r, 8f, 8f, boxP);
+                c.drawRoundRect(r, 8f, 8f, strokeP);
+                txtP.setColor(Color.parseColor("#EDE7E0"));
+                txtP.setTextSize(15f);
+                c.drawText(nodes[i], r.centerX(), r.centerY() + 5f, txtP);
+            }
+        }
+    }
+
+    /** DaVinci Fairlight Parametric EQ + Gain Curve Display. */
+    public static final class FairlightEqView extends View {
+        private final Paint gridP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint curveP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint txtP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path p = new Path();
+        private float gain = 1.0f;
+        private boolean muted = false;
+
+        public FairlightEqView(Context ctx) {
+            super(ctx);
+            gridP.setColor(Color.parseColor("#232834"));
+            gridP.setStrokeWidth(1.2f);
+            curveP.setColor(Color.parseColor("#30D88A"));
+            curveP.setStyle(Paint.Style.STROKE);
+            curveP.setStrokeWidth(3f);
+            fillP.setColor(Color.parseColor("#3330D88A"));
+            fillP.setStyle(Paint.Style.FILL);
+            txtP.setColor(Color.parseColor("#9DA4B2"));
+            txtP.setTypeface(Typeface.MONOSPACE);
+            txtP.setTextSize(15f);
+        }
+
+        public void setGain(float g, boolean m) {
+            if (Math.abs(g - gain) < 0.01f && m == muted) return;
+            gain = g; muted = m;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight();
+            if (w < 40 || h < 40) return;
+            c.drawColor(Color.parseColor("#111318"));
+            c.drawText(muted ? "FAIRLIGHT EQ [MUTED]" : String.format("FAIRLIGHT EQ | %.0f%%", gain * 100f), 10f, 18f, txtP);
+            float pt = 26f, pb = 14f, gh = h - pt - pb;
+            for (int i = 0; i <= 4; i++) {
+                float gy = pt + gh * i / 4f;
+                c.drawLine(8f, gy, w - 8f, gy, gridP);
+            }
+            float baseY = pt + gh * (muted ? 0.92f : (0.75f - (gain * 0.25f)));
+            p.reset();
+            p.moveTo(8f, pt + gh);
+            for (int i = 0; i <= 24; i++) {
+                float u = i / 24f;
+                float bump = muted ? 0f : (float) (Math.sin(u * Math.PI) * 14f * (gain - 0.5f));
+                float y = Math.max(pt + 4f, Math.min(pt + gh - 2f, baseY - bump));
+                p.lineTo(8f + u * (w - 16f), y);
+            }
+            p.lineTo(w - 8f, pt + gh);
+            p.close();
+            c.drawPath(p, fillP);
+            curveP.setColor(Color.parseColor(muted ? "#884444" : "#30D88A"));
+            c.drawLine(8f, Math.max(pt + 4f, Math.min(pt + gh - 2f, baseY)), w - 8f, Math.max(pt + 4f, Math.min(pt + gh - 2f, baseY)), curveP);
         }
     }
 }

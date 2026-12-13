@@ -425,6 +425,57 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeExecKernelCmd<'l
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeStartExport<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    src_vid_fd: i32,
+    src_aud_fd: i32,
+    out_fd: i32,
+    codec_hevc: i32,
+    short_side: i32,
+    target_fps: i32,
+    bitrate_mbps: i32,
+    include_audio: i32,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            let msg = timeline().start_export(
+                src_vid_fd,
+                src_aud_fd,
+                out_fd,
+                codec_hevc != 0,
+                short_side.max(480) as u32,
+                target_fps.max(24) as u32,
+                bitrate_mbps.max(2) as u32,
+                include_audio != 0,
+            );
+            JString::from_str(env, &msg)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeCancelExport<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    timeline().cancel_export();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeGetExportStatus<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            let s = timeline().format_export_status();
+            JString::from_str(env, &s)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeOnTrimMemory<'local>(
     _unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,

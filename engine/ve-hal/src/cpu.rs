@@ -124,8 +124,8 @@ pub fn pin_current_thread_cores(cores: &[usize]) -> bool {
 /// so a single-core preemption never stalls VSync.
 pub fn pin_big_cluster(fastest_core_id: usize) -> bool {
     let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize;
-    if n >= 6 && fastest_core_id >= 1 {
-        pin_current_thread_cores(&[fastest_core_id - 1, fastest_core_id])
+    if n >= 6 {
+        pin_current_thread_cores(&[n - 2, n - 1])
     } else {
         pin_current_thread(fastest_core_id)
     }

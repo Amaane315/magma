@@ -1,7 +1,10 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use ve_diag::{KLevel, klog};
-use ve_media::{AudioPlayer, AudioStats, DecodedVideoFrame, VideoPlayer, VpuStats};
+use ve_media::{
+    AudioPlayer, AudioStats, DecodedVideoFrame, ExportFxParams, ExportManager, ExportRequest,
+    VideoPlayer, VpuStats,
+};
 
 pub const MAX_UI_QUADS: usize = 512;
 
@@ -361,6 +364,7 @@ pub struct TimelineState {
     pub last_height: AtomicU32,
     video_player: OnceLock<Arc<VideoPlayer>>,
     audio_player: OnceLock<Arc<AudioPlayer>>,
+    export_mgr: OnceLock<Arc<ExportManager>>,
     doc: Mutex<EditorDoc>,
 }
 
@@ -379,6 +383,7 @@ impl TimelineState {
             last_height: AtomicU32::new(1080),
             video_player: OnceLock::new(),
             audio_player: OnceLock::new(),
+            export_mgr: OnceLock::new(),
             doc: Mutex::new(EditorDoc::empty_project()),
         }
     }
@@ -608,6 +613,71 @@ impl TimelineState {
 
     pub fn ensure_audio_player(&self) -> Arc<AudioPlayer> {
         Arc::clone(self.audio_player.get_or_init(|| Arc::new(AudioPlayer::spawn())))
+    }
+
+    pub fn ensure_export_mgr(&self) -> Arc<ExportManager> {
+        Arc::clone(self.export_mgr.get_or_init(|| Arc::new(ExportManager::new())))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_export(
+        &self,
+        src_vid_fd: i32,
+        src_aud_fd: i32,
+        out_fd: i32,
+        codec_hevc: bool,
+        short_side: u32,
+        target_fps: u32,
+        bitrate_mbps: u32,
+        include_audio: bool,
+    ) -> String {
+        let fx = self.fx_snapshot();
+        let req = ExportRequest {
+            codec_hevc,
+            short_side,
+            target_fps,
+            bitrate_mbps,
+            include_audio,
+            fx: ExportFxParams {
+                exposure: fx.exposure,
+                contrast: fx.contrast,
+                saturation: fx.saturation,
+                vignette: fx.vignette,
+                sharpness: fx.sharpness,
+                temp: fx.temp,
+                lut_id: fx.lut_id,
+                zoom: fx.zoom,
+                tilt_x: fx.tilt_x,
+                tilt_y: fx.tilt_y,
+                pan_x: fx.pan_x,
+                pan_y: fx.pan_y,
+                rot_rad: fx.rot_rad,
+                uv_mode: fx.uv_mode,
+                packed_wheels: fx.packed_wheels(),
+            },
+        };
+        match self.ensure_export_mgr().start(src_vid_fd, src_aud_fd, out_fd, req) {
+            Ok(m) => m,
+            Err(e) => format!("Export error: {e}"),
+        }
+    }
+
+    pub fn cancel_export(&self) {
+        if let Some(m) = self.export_mgr.get() {
+            m.cancel();
+        }
+    }
+
+    pub fn format_export_status(&self) -> String {
+        let s = self
+            .export_mgr
+            .get()
+            .map(|m| m.status())
+            .unwrap_or_default();
+        format!(
+            "{}|{}|{}|{}|{:.1}|{:.1}|{:.2}|{}",
+            s.state, s.pct, s.frames_done, s.total_frames, s.render_fps, s.elapsed_sec, s.out_mb, s.message
+        )
     }
 
     pub fn ensure_video_player(&self, little_core_id: usize) -> Arc<VideoPlayer> {
@@ -1078,6 +1148,18 @@ impl TimelineState {
                         fx.gain[2],
                         if prim_on { 1 } else { 0 }
                     );
+                }
+                51 => {
+                    // Fusion 3D/FX Studio Presets
+                    match value as i32 {
+                        0 => { g.fx.zoom = 1.25; g.fx.tilt_x = 0.0; g.fx.tilt_y = 0.0; g.fx.rot_rad = 0.0; msg = "Preset: Cinema Push-In".into(); }
+                        1 => { g.fx.zoom = 0.92; g.fx.tilt_y = -0.28; g.fx.tilt_x = 0.06; msg = "Preset: 3D Card Left".into(); }
+                        2 => { g.fx.zoom = 0.92; g.fx.tilt_y = 0.28; g.fx.tilt_x = 0.06; msg = "Preset: 3D Card Right".into(); }
+                        3 => { g.fx.zoom = 1.15; g.fx.rot_rad = 0.14; msg = "Preset: Dutch Angle".into(); }
+                        4 => { g.fx.zoom = 1.45; g.fx.pan_y = -0.06; msg = "Preset: Punch-In 145%".into(); }
+                        _ => {}
+                    }
+                    klog::log(KLevel::Info, "3D/FX", &msg);
                 }
                 _ => {}
             }
