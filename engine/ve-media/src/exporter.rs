@@ -3,13 +3,14 @@ use crate::ndk_media::{
     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, AIMAGE_FORMAT_PRIVATE,
     AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
     AMEDIACODEC_CONFIGURE_FLAG_ENCODE, AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED,
-    AMEDIACODEC_INFO_TRY_AGAIN_LATER, AMediaCodecBufferInfo, COLOR_FORMAT_SURFACE, media_api,
+    AMEDIACODEC_INFO_TRY_AGAIN_LATER, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC, AMediaCodecBufferInfo,
+    COLOR_FORMAT_SURFACE, MediaNdkApi, media_api,
 };
 use crate::vk_exporter::VulkanExportRenderer;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use ve_diag::{KLevel, klog};
 use ve_hal::timer::{read_ticks, ticks_to_ns};
 
@@ -35,10 +36,12 @@ pub struct ExportFxParams {
 #[derive(Clone, Debug)]
 pub struct ExportRequest {
     pub codec_hevc: bool,
-    pub short_side: u32, // 720, 1080, 1440, 2160 (4K), 4320 (8K)
-    pub target_fps: u32, // 24, 30, 60, 120
+    pub short_side: u32,
+    pub target_fps: u32,
     pub bitrate_mbps: u32,
     pub include_audio: bool,
+    pub trim_in_sec: f32,
+    pub clip_dur_sec: f32,
     pub fx: ExportFxParams,
 }
 
@@ -64,7 +67,7 @@ impl Default for ExportStatus {
             render_fps: 0.0,
             elapsed_sec: 0.0,
             out_mb: 0.0,
-            message: "Ready to export".to_string(),
+            message: "Ready to export directly to Gallery (Movies/Magma)".to_string(),
         }
     }
 }
@@ -145,7 +148,7 @@ impl ExportManager {
                 elapsed_sec: 0.0,
                 out_mb: 0.0,
                 message: format!(
-                    "Initializing {} {}p{} @ {}Mbps...",
+                    "Opening {} {}p{} @ {}Mbps (HW + SW fallback)...",
                     if req.codec_hevc { "H.265" } else { "H.264" },
                     req.short_side,
                     req.target_fps,
@@ -160,7 +163,7 @@ impl ExportManager {
         let vid_size = st_v.st_size as i64;
 
         std::thread::spawn(move || {
-            klog::set_thread_name("magma-exp");
+            klog::set_thread_name("magma-exd");
             let _ = ve_hal::cpu::unpin_current_thread_all_cores();
             let res = run_export_job(
                 src_v,
@@ -174,9 +177,7 @@ impl ExportManager {
             );
             unsafe {
                 libc::close(src_v);
-                if src_a >= 0 {
-                    libc::close(src_a);
-                }
+                if src_a >= 0 { libc::close(src_a); }
                 libc::close(out_fd);
             }
             if let Err(e) = res {
@@ -194,7 +195,7 @@ impl ExportManager {
             running.store(false, Ordering::Release);
         });
 
-        Ok("Export job started in Render Queue".to_string())
+        Ok("Export started -> auto-saves to Gallery (Movies/Magma)".to_string())
     }
 }
 
@@ -221,15 +222,138 @@ fn compute_export_dims(src_w: u32, src_h: u32, rot_deg: i32, short_side: u32) ->
     let s_target = short_side.clamp(480, 4320) as f64;
     if disp_w >= disp_h {
         let ar = disp_w as f64 / disp_h as f64;
-        let dh = align8(s_target.round() as u32);
-        let dw = align8((s_target * ar).round() as u32);
-        (dw, dh)
+        (align8((s_target * ar).round() as u32), align8(s_target.round() as u32))
     } else {
         let ar = disp_h as f64 / disp_w as f64;
-        let dw = align8(s_target.round() as u32);
-        let dh = align8((s_target * ar).round() as u32);
-        (dw, dh)
+        (align8(s_target.round() as u32), align8((s_target * ar).round() as u32))
     }
+}
+
+/// Multi-Tier Encoder Opener:
+/// Tier 1: Hardware VPU Surface Encoder (requested codec + FPS)
+/// Tier 2: Hardware VPU Surface Encoder (30/60fps header, real target_fps PTS)
+/// Tier 3: Software Codec2 Surface Encoder (c2.android.hevc.encoder / c2.android.avc.encoder -> unlocks 4K/2K/120fps on SD695!)
+fn open_best_surface_encoder(
+    api: &'static MediaNdkApi,
+    codec_hevc: bool,
+    dst_w: u32,
+    dst_h: u32,
+    target_fps: u32,
+    bitrate_mbps: u32,
+) -> Result<(*mut c_void, *mut c_void, String), String> {
+    let create_surf = api
+        .codec_create_input_surface
+        .ok_or_else(|| "AMediaCodec_createInputSurface unavailable".to_string())?;
+
+    let mut attempts: Vec<(Option<&str>, &str, u32, i32, &str)> = Vec::new();
+    let pref_mime = if codec_hevc { "video/hevc" } else { "video/avc" };
+    let alt_mime = if codec_hevc { "video/avc" } else { "video/hevc" };
+
+    // Tier 1: HW requested codec + exact FPS (CBR=2, then VBR=1)
+    attempts.push((None, pref_mime, target_fps, 2, "HW-CBR"));
+    attempts.push((None, pref_mime, target_fps, 1, "HW-VBR"));
+    if target_fps > 60 {
+        attempts.push((None, pref_mime, 60, 1, "HW-120PTS"));
+    }
+    // Tier 2: SW Codec2 Surface Fallback (enables 4K/2K/120fps even when HW VPU rejects!)
+    if codec_hevc {
+        attempts.push((Some("c2.android.hevc.encoder"), "video/hevc", target_fps.min(60), 1, "SW-HEVC"));
+        attempts.push((Some("c2.android.hevc.encoder"), "video/hevc", 30, 1, "SW-HEVC-30H"));
+        attempts.push((Some("c2.android.avc.encoder"), "video/avc", target_fps.min(60), 1, "SW-AVC"));
+        attempts.push((Some("c2.android.avc.encoder"), "video/avc", 30, 1, "SW-AVC-30H"));
+    } else {
+        attempts.push((Some("c2.android.avc.encoder"), "video/avc", target_fps.min(60), 1, "SW-AVC"));
+        attempts.push((Some("c2.android.avc.encoder"), "video/avc", 30, 1, "SW-AVC-30H"));
+        attempts.push((Some("c2.android.hevc.encoder"), "video/hevc", target_fps.min(60), 1, "SW-HEVC"));
+        attempts.push((Some("c2.android.hevc.encoder"), "video/hevc", 30, 1, "SW-HEVC-30H"));
+    }
+    attempts.push((None, alt_mime, target_fps.min(60), 1, "HW-ALT"));
+
+    let mut last_err = 0i32;
+    for (explicit_name, mime, cfg_fps, br_mode, tag) in attempts {
+        let enc = match explicit_name {
+            Some(nm) => {
+                if let (Some(cfn), Ok(cn)) = (api.codec_create_by_name, CString::new(nm)) {
+                    unsafe { cfn(cn.as_ptr()) }
+                } else {
+                    core::ptr::null_mut()
+                }
+            }
+            None => {
+                if let Ok(cm) = CString::new(mime) {
+                    unsafe { (api.codec_create_encoder_by_type)(cm.as_ptr()) }
+                } else {
+                    core::ptr::null_mut()
+                }
+            }
+        };
+        if enc.is_null() {
+            continue;
+        }
+
+        // Clamp bitrate to safe Codec2 range for SW encoders
+        let is_sw = explicit_name.is_some();
+        let cap_mbps = if is_sw { bitrate_mbps.clamp(4, 48) } else { bitrate_mbps.clamp(4, 200) };
+        let bps = ((cap_mbps as i64) * 1_000_000).min(i32::MAX as i64) as i32;
+
+        let efmt = unsafe { (api.format_new)() };
+        if let Ok(cm) = CString::new(mime) {
+            unsafe {
+                (api.format_set_string)(efmt, c"mime".as_ptr(), cm.as_ptr());
+                (api.format_set_int32)(efmt, c"width".as_ptr(), dst_w as i32);
+                (api.format_set_int32)(efmt, c"height".as_ptr(), dst_h as i32);
+                (api.format_set_int32)(efmt, c"color-format".as_ptr(), COLOR_FORMAT_SURFACE);
+                (api.format_set_int32)(efmt, c"bitrate".as_ptr(), bps);
+                (api.format_set_int32)(efmt, c"bitrate-mode".as_ptr(), br_mode);
+                (api.format_set_int32)(efmt, c"frame-rate".as_ptr(), cfg_fps as i32);
+                (api.format_set_int32)(efmt, c"i-frame-interval".as_ptr(), 1);
+                (api.format_set_int32)(efmt, c"max-bframes".as_ptr(), 0);
+                (api.format_set_int32)(efmt, c"operating-rate".as_ptr(), 1000);
+                (api.format_set_int32)(efmt, c"priority".as_ptr(), 0);
+            }
+        }
+        let cst = unsafe {
+            (api.codec_configure)(
+                enc,
+                efmt,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                AMEDIACODEC_CONFIGURE_FLAG_ENCODE,
+            )
+        };
+        unsafe { (api.format_delete)(efmt) };
+        if cst != 0 {
+            last_err = cst;
+            unsafe { (api.codec_delete)(enc) };
+            continue;
+        }
+
+        let mut win: *mut c_void = core::ptr::null_mut();
+        if unsafe { create_surf(enc, &mut win) } != 0 || win.is_null() {
+            unsafe { (api.codec_delete)(enc) };
+            continue;
+        }
+        if unsafe { (api.codec_start)(enc) } != 0 {
+            unsafe {
+                if let Some(rel) = api.native_window_release { rel(win); }
+                (api.codec_delete)(enc);
+            }
+            continue;
+        }
+
+        let label = format!("{tag}({})", explicit_name.unwrap_or(mime));
+        klog::log(
+            KLevel::Info,
+            "EXPORT",
+            &format!("Encoder ACTIVE: {label} {}x{} @ {}fps ({}Mbps)", dst_w, dst_h, target_fps, cap_mbps),
+        );
+        return Ok((enc, win, label));
+    }
+
+    Err(format!(
+        "Both HW & Android SW Codec2 rejected {}x{} @ {}fps (last err={last_err}). Check HW+SW Max Probe.",
+        dst_w, dst_h, target_fps
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -245,14 +369,11 @@ fn run_export_job(
 ) -> Result<(), String> {
     let t0 = read_ticks();
     let api = media_api().map_err(|e| format!("media_api: {e}"))?;
-    let create_surf = api
-        .codec_create_input_surface
-        .ok_or_else(|| "AMediaCodec_createInputSurface unavailable".to_string())?;
     let sig_eos = api
         .codec_signal_end_of_input_stream
         .ok_or_else(|| "AMediaCodec_signalEndOfInputStream unavailable".to_string())?;
 
-    // 1. Open Source Video Extractor
+    // 1. Open Source Original Video Extractor
     let v_ext = unsafe { (api.extractor_new)() };
     if v_ext.is_null() {
         return Err("extractor_new failed".to_string());
@@ -288,99 +409,66 @@ fn run_export_job(
     let mut src_w = 1920i32;
     let mut src_h = 1080i32;
     let mut rot_deg = 0i32;
-    let mut dur_us = 10_000_000i64;
+    let mut file_dur_us = 10_000_000i64;
     unsafe {
         let _ = (api.format_get_int32)(v_fmt, c"width".as_ptr(), &mut src_w);
         let _ = (api.format_get_int32)(v_fmt, c"height".as_ptr(), &mut src_h);
         let _ = (api.format_get_int32)(v_fmt, c"rotation-degrees".as_ptr(), &mut rot_deg);
-        let _ = (api.format_get_int64)(v_fmt, c"durationUs".as_ptr(), &mut dur_us);
+        let _ = (api.format_get_int64)(v_fmt, c"durationUs".as_ptr(), &mut file_dur_us);
         let _ = (api.extractor_select_track)(v_ext, tidx);
         (api.format_set_int32)(v_fmt, c"operating-rate".as_ptr(), 1000);
         (api.format_set_int32)(v_fmt, c"priority".as_ptr(), 0);
     }
 
+    // Apply timeline Trim/Split range on ORIGINAL source video!
+    let trim_start_us = (req.trim_in_sec.max(0.0) * 1_000_000.0) as i64;
+    let clip_dur_us = if req.clip_dur_sec > 0.25 {
+        ((req.clip_dur_sec * 1_000_000.0) as i64).min(file_dur_us.saturating_sub(trim_start_us).max(100_000))
+    } else {
+        file_dur_us.saturating_sub(trim_start_us).max(100_000)
+    };
+    let trim_end_us = trim_start_us + clip_dur_us;
+    if trim_start_us > 0 {
+        unsafe {
+            let _ = (api.extractor_seek_to)(v_ext, trim_start_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+        }
+    }
+
     let (dst_w, dst_h) = compute_export_dims(src_w as u32, src_h as u32, rot_deg, req.short_side);
     let target_fps = req.target_fps.clamp(24, 120);
-    let enc_mime_c = if req.codec_hevc { c"video/hevc" } else { c"video/avc" };
-    let enc_label = if req.codec_hevc { "H.265/HEVC" } else { "H.264/AVC" };
-    let bitrate_bps = ((req.bitrate_mbps.clamp(2, 200) as i64) * 1_000_000).min(i32::MAX as i64) as i32;
-    let est_total = ((dur_us.max(100_000) as f64 / 1e6) * target_fps as f64).round().max(1.0) as u64;
+    let est_total = ((clip_dur_us as f64 / 1e6) * target_fps as f64).round().max(1.0) as u64;
 
     klog::log(
         KLevel::Info,
         "EXPORT",
         &format!(
-            "START {enc_label} {}x{} @ {}fps {}Mbps (src {}x{} rot={})",
-            dst_w, dst_h, target_fps, req.bitrate_mbps, src_w, src_h, rot_deg
+            "START Original {}x{} -> {}x{} @ {}fps {}Mbps (trim={:.2}s..{:.2}s)",
+            src_w, src_h, dst_w, dst_h, target_fps, req.bitrate_mbps,
+            trim_start_us as f64 / 1e6, trim_end_us as f64 / 1e6
         ),
     );
 
-    // 2. Open Hardware Surface Encoder (checks device silicon limits honestly!)
-    let enc = unsafe { (api.codec_create_encoder_by_type)(enc_mime_c.as_ptr()) };
-    if enc.is_null() {
-        unsafe {
-            (api.format_delete)(v_fmt);
-            (api.extractor_delete)(v_ext);
+    // 2. Open Best Encoder (HW Surface -> SW Codec2 Surface Fallback!)
+    let (enc, enc_win, enc_label) = match open_best_surface_encoder(
+        api,
+        req.codec_hevc,
+        dst_w,
+        dst_h,
+        target_fps,
+        req.bitrate_mbps,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            unsafe {
+                (api.format_delete)(v_fmt);
+                (api.extractor_delete)(v_ext);
+            }
+            return Err(e);
         }
-        return Err(format!("Device has no {enc_label} encoder"));
-    }
-    let efmt = unsafe { (api.format_new)() };
-    unsafe {
-        (api.format_set_string)(efmt, c"mime".as_ptr(), enc_mime_c.as_ptr());
-        (api.format_set_int32)(efmt, c"width".as_ptr(), dst_w as i32);
-        (api.format_set_int32)(efmt, c"height".as_ptr(), dst_h as i32);
-        (api.format_set_int32)(efmt, c"color-format".as_ptr(), COLOR_FORMAT_SURFACE);
-        (api.format_set_int32)(efmt, c"bitrate".as_ptr(), bitrate_bps);
-        (api.format_set_int32)(efmt, c"bitrate-mode".as_ptr(), 1); // VBR
-        (api.format_set_int32)(efmt, c"frame-rate".as_ptr(), target_fps as i32);
-        (api.format_set_int32)(efmt, c"i-frame-interval".as_ptr(), 1);
-        (api.format_set_int32)(efmt, c"max-bframes".as_ptr(), 0);
-        (api.format_set_int32)(efmt, c"operating-rate".as_ptr(), 1000);
-        (api.format_set_int32)(efmt, c"priority".as_ptr(), 0);
-    }
-    let cfg_st = unsafe {
-        (api.codec_configure)(
-            enc,
-            efmt,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            AMEDIACODEC_CONFIGURE_FLAG_ENCODE,
-        )
     };
-    unsafe { (api.format_delete)(efmt) };
-    if cfg_st != 0 {
-        unsafe {
-            (api.codec_delete)(enc);
-            (api.format_delete)(v_fmt);
-            (api.extractor_delete)(v_ext);
-        }
-        return Err(format!(
-            "SoC VPU rejected {enc_label} {}x{} @ {}fps (err={cfg_st}). Check Device Max Probe & try 1080p60.",
-            dst_w, dst_h, target_fps
-        ));
-    }
 
-    let mut enc_win: *mut c_void = core::ptr::null_mut();
-    if unsafe { create_surf(enc, &mut enc_win) } != 0 || enc_win.is_null() {
-        unsafe {
-            (api.codec_delete)(enc);
-            (api.format_delete)(v_fmt);
-            (api.extractor_delete)(v_ext);
-        }
-        return Err("Encoder createInputSurface failed".to_string());
-    }
-    if unsafe { (api.codec_start)(enc) } != 0 {
-        unsafe {
-            if let Some(rel) = api.native_window_release { rel(enc_win); }
-            (api.codec_delete)(enc);
-            (api.format_delete)(v_fmt);
-            (api.extractor_delete)(v_ext);
-        }
-        return Err("Encoder start failed".to_string());
-    }
-
-    // 3. Create Vulkan Export Renderer on Encoder Surface
-    let mut vk_exp = match VulkanExportRenderer::new(enc_win, dst_w, dst_h) {
+    // 3. Create Vulkan Export Renderer (Optical Flow + Bicubic/CAS + DaVinci Wheels + LUT + 3D)
+    let vk_exp = match VulkanExportRenderer::new(enc_win, dst_w, dst_h) {
         Ok(v) => v,
         Err(e) => {
             unsafe {
@@ -394,7 +482,7 @@ fn run_export_job(
         }
     };
 
-    // 4. Open Source Decoder (HW VPU first, SW c2.android fallback for 4K) -> AImageReader
+    // 4. Open Original Source Decoder -> 8-slot AImageReader (prev + curr + 2 in-flight safe!)
     let mut reader: *mut c_void = core::ptr::null_mut();
     if unsafe {
         (api.image_reader_new_with_usage)(
@@ -402,7 +490,7 @@ fn run_export_job(
             src_h.max(64),
             AIMAGE_FORMAT_PRIVATE,
             AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-            6,
+            8,
             &mut reader,
         )
     } != 0
@@ -467,7 +555,7 @@ fn run_export_job(
         return Err("Export source decoder open failed".to_string());
     }
 
-    // 5. Optional Audio Passthrough Extractor
+    // 5. Optional Audio Passthrough Extractor (aligned to trim_start_us!)
     let mut a_ext: *mut c_void = core::ptr::null_mut();
     let mut a_fmt: *mut c_void = core::ptr::null_mut();
     if req.include_audio && src_aud_fd >= 0 && aud_size > 0 {
@@ -481,7 +569,12 @@ fn run_export_job(
                 if unsafe { (api.format_get_string)(f, c"mime".as_ptr(), &mut mp) } && !mp.is_null() {
                     let m = unsafe { CStr::from_ptr(mp) }.to_string_lossy();
                     if m.starts_with("audio/") {
-                        unsafe { let _ = (api.extractor_select_track)(ae, i); }
+                        unsafe {
+                            let _ = (api.extractor_select_track)(ae, i);
+                            if trim_start_us > 0 {
+                                let _ = (api.extractor_seek_to)(ae, trim_start_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+                            }
+                        }
                         a_ext = ae;
                         a_fmt = f;
                         break;
@@ -515,126 +608,247 @@ fn run_export_job(
         return Err("AMediaMuxer_new failed on output FD".to_string());
     }
 
-    let mut mux_started = false;
-    let mut v_mux_track: usize = 0;
-    let mut a_mux_track: Option<usize> = None;
-    let mut aud_eos = a_ext.is_null();
-    let mut aud_buf = vec![0u8; 64 * 1024];
-    let mut pts_fifo: VecDeque<i64> = VecDeque::with_capacity(64);
-    let mut last_v_pts: i64 = 0;
-    let mut enc_frames: u64 = 0;
+    // 7. Spawn Dedicated GPU Grade + Optical-Flow + Encoder + Muxer Thread (2-Thread Pipelined Export!)
+    let (tx, rx) = mpsc::sync_channel::<Arc<DecodedVideoFrame>>(3);
+    let enc_addr = enc as usize;
+    let mux_addr = muxer as usize;
+    let aext_addr = a_ext as usize;
+    let afmt_addr = a_fmt as usize;
+    let cancel_g = Arc::clone(&cancel);
+    let status_g = Arc::clone(&status);
+    let enc_lbl_g = enc_label.clone();
+    let fx_copy = req.fx;
     let frame_step_us: i64 = (1_000_000 / target_fps as i64).max(8_333);
-    let mut next_out_pts_us: i64 = 0;
 
-    let mut drain_encoder = |mux_started: &mut bool,
-                             v_mux_track: &mut usize,
-                             a_mux_track: &mut Option<usize>,
-                             aud_eos: &mut bool,
-                             pts_fifo: &mut VecDeque<i64>,
-                             last_v_pts: &mut i64,
-                             timeout_us: i64|
-     -> bool {
-        let mut e_info = AMediaCodecBufferInfo::default();
-        loop {
-            let eout = unsafe { (api.codec_dequeue_output_buffer)(enc, &mut e_info, timeout_us) };
-            if eout == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED {
-                let of = unsafe { (api.codec_get_output_format)(enc) };
-                if !of.is_null() && !*mux_started {
-                    let vt = unsafe { (api.muxer_add_track)(muxer, of) };
-                    unsafe { (api.format_delete)(of); }
-                    if vt >= 0 {
-                        *v_mux_track = vt as usize;
-                        if !a_fmt.is_null() {
-                            let at = unsafe { (api.muxer_add_track)(muxer, a_fmt) };
-                            if at >= 0 {
-                                *a_mux_track = Some(at as usize);
+    let gpu_thread = std::thread::spawn(move || -> (Result<(), String>, bool, u64) {
+        klog::set_thread_name("magma-exg");
+        let _ = ve_hal::cpu::unpin_current_thread_all_cores();
+        let enc_ptr = enc_addr as *mut c_void;
+        let mux_ptr = mux_addr as *mut c_void;
+        let aext_ptr = aext_addr as *mut c_void;
+        let afmt_ptr = afmt_addr as *mut c_void;
+        let mut vk = vk_exp;
+
+        let mut mux_started = false;
+        let mut v_mux_track: usize = 0;
+        let mut a_mux_track: Option<usize> = None;
+        let mut aud_eos = aext_ptr.is_null();
+        let mut aud_buf = vec![0u8; 64 * 1024];
+        let mut pts_fifo: VecDeque<i64> = VecDeque::with_capacity(64);
+        let mut last_v_pts: i64 = 0;
+        let mut enc_frames: u64 = 0;
+        let mut next_out_pts_us: i64 = 0;
+        let mut prev_frame: Option<Arc<DecodedVideoFrame>> = None;
+        let mut render_err: Option<String> = None;
+
+        let mut drain_encoder = |mux_started: &mut bool,
+                                 v_mux_track: &mut usize,
+                                 a_mux_track: &mut Option<usize>,
+                                 aud_eos: &mut bool,
+                                 pts_fifo: &mut VecDeque<i64>,
+                                 last_v_pts: &mut i64,
+                                 timeout_us: i64|
+         -> bool {
+            let mut e_info = AMediaCodecBufferInfo::default();
+            loop {
+                let eout = unsafe { (api.codec_dequeue_output_buffer)(enc_ptr, &mut e_info, timeout_us) };
+                if eout == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED {
+                    let of = unsafe { (api.codec_get_output_format)(enc_ptr) };
+                    if !of.is_null() && !*mux_started {
+                        let vt = unsafe { (api.muxer_add_track)(mux_ptr, of) };
+                        unsafe { (api.format_delete)(of); }
+                        if vt >= 0 {
+                            *v_mux_track = vt as usize;
+                            if !afmt_ptr.is_null() {
+                                let at = unsafe { (api.muxer_add_track)(mux_ptr, afmt_ptr) };
+                                if at >= 0 { *a_mux_track = Some(at as usize); }
                             }
-                        }
-                        if unsafe { (api.muxer_start)(muxer) } == 0 {
-                            *mux_started = true;
-                        }
-                    }
-                }
-            } else if eout >= 0 {
-                let is_cfg = (e_info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG) != 0;
-                let is_eos = (e_info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
-                if *mux_started && !is_cfg && e_info.size > 0 {
-                    let mut cap = 0usize;
-                    let ptr = unsafe { (api.codec_get_output_buffer)(enc, eout as usize, &mut cap) };
-                    let off = e_info.offset.max(0) as usize;
-                    let sz = (e_info.size as usize).min(cap.saturating_sub(off));
-                    if !ptr.is_null() && sz > 0 {
-                        let pts = pts_fifo.pop_front().unwrap_or(*last_v_pts + frame_step_us);
-                        *last_v_pts = pts;
-                        let wi = AMediaCodecBufferInfo {
-                            offset: 0,
-                            size: sz as i32,
-                            presentation_time_us: pts,
-                            flags: e_info.flags & !AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
-                        };
-                        unsafe {
-                            let _ = (api.muxer_write_sample_data)(muxer, *v_mux_track, ptr.add(off), &wi);
-                        }
-                        // Interleave lossless audio samples up to current video PTS
-                        if let Some(at) = *a_mux_track {
-                            while !*aud_eos {
-                                let apts = unsafe { (api.extractor_get_sample_time)(a_ext) };
-                                if apts < 0 || apts > dur_us + 250_000 {
-                                    *aud_eos = true;
-                                    break;
-                                }
-                                if apts > pts + 100_000 {
-                                    break;
-                                }
-                                let asz = unsafe {
-                                    (api.extractor_read_sample_data)(a_ext, aud_buf.as_mut_ptr(), aud_buf.len())
-                                };
-                                if asz < 0 {
-                                    *aud_eos = true;
-                                    break;
-                                }
-                                let ai = AMediaCodecBufferInfo {
-                                    offset: 0,
-                                    size: asz as i32,
-                                    presentation_time_us: apts,
-                                    flags: 0,
-                                };
-                                unsafe {
-                                    let _ = (api.muxer_write_sample_data)(muxer, at, aud_buf.as_ptr(), &ai);
-                                    let _ = (api.extractor_advance)(a_ext);
-                                }
+                            if unsafe { (api.muxer_start)(mux_ptr) } == 0 {
+                                *mux_started = true;
                             }
                         }
                     }
+                } else if eout >= 0 {
+                    let is_cfg = (e_info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG) != 0;
+                    let is_eos = (e_info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+                    if *mux_started && !is_cfg && e_info.size > 0 {
+                        let mut cap = 0usize;
+                        let ptr = unsafe { (api.codec_get_output_buffer)(enc_ptr, eout as usize, &mut cap) };
+                        let off = e_info.offset.max(0) as usize;
+                        let sz = (e_info.size as usize).min(cap.saturating_sub(off));
+                        if !ptr.is_null() && sz > 0 {
+                            let pts = pts_fifo.pop_front().unwrap_or(*last_v_pts + frame_step_us);
+                            *last_v_pts = pts;
+                            let wi = AMediaCodecBufferInfo {
+                                offset: 0,
+                                size: sz as i32,
+                                presentation_time_us: pts,
+                                flags: e_info.flags & !AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
+                            };
+                            unsafe {
+                                let _ = (api.muxer_write_sample_data)(mux_ptr, *v_mux_track, ptr.add(off), &wi);
+                            }
+                            if let Some(at) = *a_mux_track {
+                                while !*aud_eos {
+                                    let raw_apts = unsafe { (api.extractor_get_sample_time)(aext_ptr) };
+                                    if raw_apts < 0 || raw_apts > trim_end_us + 200_000 {
+                                        *aud_eos = true;
+                                        break;
+                                    }
+                                    if raw_apts < trim_start_us {
+                                        unsafe { let _ = (api.extractor_advance)(aext_ptr); }
+                                        continue;
+                                    }
+                                    let rel_apts = raw_apts - trim_start_us;
+                                    if rel_apts > pts + 100_000 {
+                                        break;
+                                    }
+                                    let asz = unsafe {
+                                        (api.extractor_read_sample_data)(aext_ptr, aud_buf.as_mut_ptr(), aud_buf.len())
+                                    };
+                                    if asz < 0 {
+                                        *aud_eos = true;
+                                        break;
+                                    }
+                                    let ai = AMediaCodecBufferInfo {
+                                        offset: 0,
+                                        size: asz as i32,
+                                        presentation_time_us: rel_apts,
+                                        flags: 0,
+                                    };
+                                    unsafe {
+                                        let _ = (api.muxer_write_sample_data)(mux_ptr, at, aud_buf.as_ptr(), &ai);
+                                        let _ = (api.extractor_advance)(aext_ptr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    unsafe {
+                        let _ = (api.codec_release_output_buffer)(enc_ptr, eout as usize, false);
+                    }
+                    if is_eos { return true; }
+                } else {
+                    break;
                 }
-                unsafe {
-                    let _ = (api.codec_release_output_buffer)(enc, eout as usize, false);
-                }
-                if is_eos {
-                    return true;
-                }
-            } else {
+            }
+            false
+        };
+
+        while let Ok(curr) = rx.recv() {
+            if cancel_g.load(Ordering::Relaxed) || render_err.is_some() {
                 break;
             }
-        }
-        false
-    };
+            let curr_rel_pts = (curr.pts_us - trim_start_us).max(0);
+            if let Some(ref prev) = prev_frame {
+                let prev_rel_pts = (prev.pts_us - trim_start_us).max(0);
+                let span = (curr_rel_pts - prev_rel_pts).max(1);
+                let mut emitted = 0u32;
+                while next_out_pts_us <= curr_rel_pts + (frame_step_us / 3) && emitted < 6 {
+                    let t = ((next_out_pts_us - prev_rel_pts) as f32 / span as f32).clamp(0.0, 1.0);
+                    if let Err(e) = vk.render_and_present(Arc::clone(prev), Arc::clone(&curr), t, &fx_copy) {
+                        render_err = Some(e);
+                        break;
+                    }
+                    pts_fifo.push_back(next_out_pts_us);
+                    next_out_pts_us += frame_step_us;
+                    enc_frames += 1;
+                    emitted += 1;
+                    let _ = drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, &mut pts_fifo, &mut last_v_pts, 0);
+                }
+            } else {
+                // First frame -> exact native frame (blend_t = 1.0)
+                if let Err(e) = vk.render_and_present(Arc::clone(&curr), Arc::clone(&curr), 1.0, &fx_copy) {
+                    render_err = Some(e);
+                    break;
+                }
+                pts_fifo.push_back(0);
+                next_out_pts_us = frame_step_us;
+                enc_frames += 1;
+                let _ = drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, &mut pts_fifo, &mut last_v_pts, 0);
+            }
+            prev_frame = Some(curr);
 
-    // 7. Main Transcode / Render Loop: Decode -> Vulkan Grade/3D/LUT/Wheels -> Encoder Surface -> Muxer
+            if enc_frames % 10 == 0 || enc_frames == 1 {
+                let elapsed = ticks_to_ns(read_ticks().saturating_sub(t0)) as f32 / 1e9;
+                let pct = ((curr_rel_pts * 100) / clip_dur_us.max(1)).clamp(1, 99) as u8;
+                if let Ok(mut g) = status_g.lock() {
+                    g.pct = pct;
+                    g.frames_done = enc_frames;
+                    g.total_frames = est_total;
+                    g.elapsed_sec = elapsed;
+                    g.render_fps = enc_frames as f32 / elapsed.max(0.05);
+                    g.message = format!(
+                        "{enc_lbl_g} {}x{}@{}fps | {}% ({:.1} fps)",
+                        dst_w, dst_h, target_fps, pct, g.render_fps
+                    );
+                }
+            }
+        }
+
+        // Flush GPU & release all prev/curr AImages BEFORE returning!
+        drop(prev_frame);
+        vk.wait_idle_and_release_frames();
+        if render_err.is_none() && !cancel_g.load(Ordering::Relaxed) {
+            unsafe { let _ = sig_eos(enc_ptr); }
+            for _ in 0..160 {
+                if drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, &mut pts_fifo, &mut last_v_pts, 5_000) {
+                    break;
+                }
+            }
+            if mux_started {
+                if let Some(at) = a_mux_track {
+                    while !aud_eos {
+                        let raw_apts = unsafe { (api.extractor_get_sample_time)(aext_ptr) };
+                        if raw_apts < 0 || raw_apts > trim_end_us + 200_000 { break; }
+                        if raw_apts < trim_start_us {
+                            unsafe { let _ = (api.extractor_advance)(aext_ptr); }
+                            continue;
+                        }
+                        let asz = unsafe { (api.extractor_read_sample_data)(aext_ptr, aud_buf.as_mut_ptr(), aud_buf.len()) };
+                        if asz < 0 { break; }
+                        let ai = AMediaCodecBufferInfo {
+                            offset: 0,
+                            size: asz as i32,
+                            presentation_time_us: raw_apts - trim_start_us,
+                            flags: 0,
+                        };
+                        unsafe {
+                            let _ = (api.muxer_write_sample_data)(mux_ptr, at, aud_buf.as_ptr(), &ai);
+                            let _ = (api.extractor_advance)(aext_ptr);
+                        }
+                    }
+                }
+            }
+        }
+        drop(vk);
+        match render_err {
+            Some(e) => (Err(e), mux_started, enc_frames),
+            None => (Ok(()), mux_started, enc_frames),
+        }
+    });
+
+    // 8. Main Export Thread: Dedicated Fast Source Decoder Loop -> sends Arc<DecodedVideoFrame> to gpu_thread
     let mut dec_in_eos = false;
     let mut dec_out_eos = false;
     let mut d_info = AMediaCodecBufferInfo::default();
-    let mut render_err: Option<String> = None;
+    let mut last_sent_pts: i64 = -100_000;
+    let min_src_step_us: i64 = if target_fps < 45 { (frame_step_us * 7) / 10 } else { 0 };
 
-    while !dec_out_eos && !cancel.load(Ordering::Relaxed) && render_err.is_none() {
-        for _ in 0..8 {
+    while !dec_out_eos && !cancel.load(Ordering::Relaxed) {
+        for _ in 0..10 {
             if dec_in_eos { break; }
             let in_idx = unsafe { (api.codec_dequeue_input_buffer)(dec, 0) };
             if in_idx < 0 { break; }
             let mut cap = 0usize;
             let ptr = unsafe { (api.codec_get_input_buffer)(dec, in_idx as usize, &mut cap) };
             if ptr.is_null() || cap == 0 { break; }
-            let sz = unsafe { (api.extractor_read_sample_data)(v_ext, ptr, cap) };
+            let sample_pts = unsafe { (api.extractor_get_sample_time)(v_ext) };
+            let sz = if sample_pts > trim_end_us + 200_000 {
+                -1
+            } else {
+                unsafe { (api.extractor_read_sample_data)(v_ext, ptr, cap) }
+            };
             if sz < 0 {
                 dec_in_eos = true;
                 unsafe {
@@ -649,23 +863,24 @@ fn run_export_job(
                 }
                 break;
             }
-            let pts = unsafe { (api.extractor_get_sample_time)(v_ext) }.max(0) as u64;
             unsafe {
-                let _ = (api.codec_queue_input_buffer)(dec, in_idx as usize, 0, sz as usize, pts, 0);
+                let _ = (api.codec_queue_input_buffer)(dec, in_idx as usize, 0, sz as usize, sample_pts.max(0) as u64, 0);
                 let _ = (api.extractor_advance)(v_ext);
             }
         }
 
-        let out_idx = unsafe { (api.codec_dequeue_output_buffer)(dec, &mut d_info, 3_000) };
+        let out_idx = unsafe { (api.codec_dequeue_output_buffer)(dec, &mut d_info, 1_500) };
         if out_idx >= 0 {
             let is_eos = (d_info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
             let pts = d_info.presentation_time_us;
-            // Exact cadence control: skip excess frames (e.g. 60->24/30) or repeat for higher FPS (60->120)
-            let keep = d_info.size > 0 && (pts + (frame_step_us / 2) >= next_out_pts_us || enc_frames == 0);
+            let in_trim = pts + 16_000 >= trim_start_us && pts <= trim_end_us + 16_000;
+            let keep = in_trim
+                && d_info.size > 0
+                && (min_src_step_us == 0 || pts - last_sent_pts >= min_src_step_us || last_sent_pts < 0);
+
             unsafe {
                 let _ = (api.codec_release_output_buffer)(dec, out_idx as usize, keep);
             }
-
             if keep {
                 let mut img: *mut c_void = core::ptr::null_mut();
                 for spin in 0..20 {
@@ -686,52 +901,16 @@ fn run_export_job(
                         rot_deg,
                         dec_is_sw,
                     ) {
-                        let arc_df = Arc::new(df);
-                        let mut emitted_here = 0u32;
-                        while next_out_pts_us <= pts + (frame_step_us / 2) || emitted_here == 0 {
-                            if let Err(e) = vk_exp.render_and_present(Arc::clone(&arc_df), &req.fx) {
-                                render_err = Some(e);
-                                break;
-                            }
-                            pts_fifo.push_back(next_out_pts_us);
-                            next_out_pts_us += frame_step_us;
-                            enc_frames += 1;
-                            emitted_here += 1;
-                            let _ = drain_encoder(
-                                &mut mux_started,
-                                &mut v_mux_track,
-                                &mut a_mux_track,
-                                &mut aud_eos,
-                                &mut pts_fifo,
-                                &mut last_v_pts,
-                                0,
-                            );
-                            if emitted_here >= 5 {
-                                break; // safety cap on cadence repeat
-                            }
-                        }
-
-                        if enc_frames % 10 == 0 || enc_frames == 1 {
-                            let elapsed = ticks_to_ns(read_ticks().saturating_sub(t0)) as f32 / 1e9;
-                            let pct = ((pts.max(0) * 100) / dur_us.max(1)).clamp(1, 99) as u8;
-                            if let Ok(mut g) = status.lock() {
-                                g.pct = pct;
-                                g.frames_done = enc_frames;
-                                g.total_frames = est_total;
-                                g.elapsed_sec = elapsed;
-                                g.render_fps = enc_frames as f32 / elapsed.max(0.05);
-                                g.message = format!(
-                                    "Rendering {enc_label} {}x{} @ {}fps | {}% ({:.1} fps)",
-                                    dst_w, dst_h, target_fps, pct, g.render_fps
-                                );
-                            }
+                        last_sent_pts = pts;
+                        if tx.send(Arc::new(df)).is_err() {
+                            break;
                         }
                     } else {
                         unsafe { (api.image_delete)(img) };
                     }
                 }
             }
-            if is_eos {
+            if is_eos || pts > trim_end_us + 50_000 {
                 dec_out_eos = true;
             }
         } else if out_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER && dec_in_eos {
@@ -739,50 +918,12 @@ fn run_export_job(
         }
     }
 
-    // 8. Flush Vulkan -> Signal Encoder EOS -> Drain Video & Remaining Audio -> Stop Muxer
-    vk_exp.wait_idle_and_release_frames();
-    if render_err.is_none() && !cancel.load(Ordering::Relaxed) {
-        unsafe { let _ = sig_eos(enc); }
-        for _ in 0..150 {
-            if drain_encoder(
-                &mut mux_started,
-                &mut v_mux_track,
-                &mut a_mux_track,
-                &mut aud_eos,
-                &mut pts_fifo,
-                &mut last_v_pts,
-                5_000,
-            ) {
-                break;
-            }
-        }
-        // Flush tail audio samples
-        if mux_started {
-            if let Some(at) = a_mux_track {
-                while !aud_eos {
-                    let apts = unsafe { (api.extractor_get_sample_time)(a_ext) };
-                    if apts < 0 || apts > dur_us + 250_000 { break; }
-                    let asz = unsafe {
-                        (api.extractor_read_sample_data)(a_ext, aud_buf.as_mut_ptr(), aud_buf.len())
-                    };
-                    if asz < 0 { break; }
-                    let ai = AMediaCodecBufferInfo {
-                        offset: 0,
-                        size: asz as i32,
-                        presentation_time_us: apts,
-                        flags: 0,
-                    };
-                    unsafe {
-                        let _ = (api.muxer_write_sample_data)(muxer, at, aud_buf.as_ptr(), &ai);
-                        let _ = (api.extractor_advance)(a_ext);
-                    }
-                }
-            }
-        }
-    }
+    drop(tx);
+    let (gpu_res, mux_started, enc_frames) = gpu_thread
+        .join()
+        .unwrap_or((Err("GPU export thread panicked".to_string()), false, 0));
 
-    // Strict RAII cleanup order: drop VulkanExportRenderer BEFORE deleting AImageReader & Encoder Surface!
-    drop(vk_exp);
+    // Safe cleanup: gpu_thread has already dropped VulkanExportRenderer and all AImages!
     unsafe {
         if mux_started {
             let _ = (api.muxer_stop)(muxer);
@@ -799,9 +940,7 @@ fn run_export_job(
         let _ = (api.extractor_delete)(v_ext);
     }
 
-    if let Some(e) = render_err {
-        return Err(e);
-    }
+    gpu_res?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Export cancelled by user".to_string());
     }

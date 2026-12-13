@@ -3,6 +3,7 @@ package com.amaane.magma;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
@@ -14,15 +15,18 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
-import android.util.Range;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -39,6 +43,11 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+
 public final class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     static {
@@ -46,7 +55,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private static final int REQ_IMPORT_VIDEO = 1001;
-    private static final int REQ_EXPORT_VIDEO = 1002;
 
     public static native String nativeInitEngine(String cacheDir);
     public static native void nativeStartVulkan(Surface surface);
@@ -77,12 +85,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private Uri lastImportedUri = null;
     private String lastImportedName = "magma_clip.mp4";
+    private File activeExportTmp = null;
+    private String activeExportName = "";
+    private volatile String lastPublishedMsg = "";
+    private SurfaceView mainSurfaceView;
+    private int lastDisplayRot = -1;
 
     // Export Settings (Deliver Page)
-    private boolean expHevc = false; // false = H.264, true = H.265
-    private int expShortSide = 1080; // 720, 1080, 1440, 2160, 4320
-    private int expFps = 60;         // 24, 30, 60, 120
-    private int expBitrateMbps = 24; // 8..200
+    private boolean expHevc = false;
+    private int expShortSide = 1080;
+    private int expFps = 60;
+    private int expBitrateMbps = 24;
     private boolean expIncludeAudio = true;
 
     private TextView statusBarView, hudView, consoleView;
@@ -122,6 +135,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private int lastSurfH = -1;
 
     private String lastStatusText = "", lastRulerText = "", lastSideText = "", lastMediaText = "", lastScopeText = "";
+
+    private int getCurrentDisplayRotation() {
+        try {
+            if (Build.VERSION.SDK_INT >= 30 && getDisplay() != null) {
+                return getDisplay().getRotation();
+            }
+            return getWindowManager().getDefaultDisplay().getRotation();
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable ticker = new Runnable() {
@@ -177,6 +201,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 updateExportUi();
             }
 
+            if (activePage != 5 && activeExportTmp != null) {
+                updateExportUi();
+            }
+
+            // Detect ROTATE_90 <-> ROTATE_270 flip on sensorLandscape (eliminates SUBOPTIMAL_KHR!)
+            int curRot = getCurrentDisplayRotation();
+            if (lastDisplayRot != -1 && curRot != lastDisplayRot && mainSurfaceView != null) {
+                Surface s = mainSurfaceView.getHolder().getSurface();
+                if (s != null && s.isValid()) {
+                    lastDisplayRot = curRot;
+                    nativeStopVulkan();
+                    nativeStartVulkan(s);
+                }
+            }
+
             if (hudOpen) hudView.setText(nativeGetFpsHud());
             if (klogOpen && !shellMode) {
                 long seq = nativeGetKernelSeq();
@@ -187,10 +226,63 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 }
             }
             boolean playing = "1".equals(nativeEditorAction(30, 0f));
-            long nextDelay = (playing && !hudOpen && !klogOpen && activePage != 1 && activePage != 5) ? 750L : 280L;
+            long nextDelay = (playing && !hudOpen && !klogOpen && activePage != 1 && activePage != 5 && activeExportTmp == null) ? 750L : 280L;
             handler.postDelayed(this, nextDelay);
         }
     };
+
+    private void publishToGalleryAsync(final File srcTmp, final String displayName) {
+        new Thread(() -> {
+            String savedLoc = null;
+            try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.MediaColumns.DISPLAY_NAME, displayName);
+                    cv.put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4");
+                    cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/Magma");
+                    cv.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                    Uri uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv);
+                    if (uri != null) {
+                        try (FileInputStream in = new FileInputStream(srcTmp);
+                             OutputStream out = getContentResolver().openOutputStream(uri)) {
+                            if (out != null) {
+                                byte[] buf = new byte[128 * 1024];
+                                int n;
+                                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                                out.flush();
+                            }
+                        }
+                        ContentValues doneCv = new ContentValues();
+                        doneCv.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                        getContentResolver().update(uri, doneCv, null, null);
+                        savedLoc = "SAVED: Gallery -> Movies/Magma/" + displayName;
+                    }
+                } else {
+                    File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "Magma");
+                    dir.mkdirs();
+                    File dst = new File(dir, displayName);
+                    try (FileInputStream in = new FileInputStream(srcTmp);
+                         FileOutputStream out = new FileOutputStream(dst)) {
+                        byte[] buf = new byte[128 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                    MediaScannerConnection.scanFile(this, new String[]{dst.getAbsolutePath()}, new String[]{"video/mp4"}, null);
+                    savedLoc = "SAVED: Gallery -> " + dst.getAbsolutePath();
+                }
+            } catch (Throwable e) {
+                savedLoc = "Gallery save err: " + e.getMessage();
+            } finally {
+                srcTmp.delete();
+            }
+            final String msg = savedLoc != null ? savedLoc : "Export save failed";
+            lastPublishedMsg = msg;
+            runOnUiThread(() -> {
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                updateExportUi();
+            });
+        }, "magma-pub").start();
+    }
 
     private void updateExportUi() {
         String raw = nativeGetExportStatus();
@@ -200,8 +292,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             try { state = Integer.parseInt(f[0]); pct = Integer.parseInt(f[1]); } catch (Throwable ignored) {}
             exportProgressBar.setProgress(pct);
             String stLbl = state == 1 ? "RENDERING" : (state == 2 ? "COMPLETE" : (state == 3 ? "HW-LIMIT/ERR" : (state == 4 ? "CANCELLED" : "IDLE")));
+            String pubLine = (state == 2 && !lastPublishedMsg.isEmpty()) ? ("\n" + lastPublishedMsg) : "";
             deliverQueueText.setText("QUEUE [" + stLbl + "] " + pct + "%\n" + f[7]
-                    + "\nFrames: " + f[2] + "/" + f[3] + " | Speed: " + f[4] + " fps | Elapsed: " + f[5] + "s | Size: " + f[6] + " MB");
+                    + "\nFrames: " + f[2] + "/" + f[3] + " | Speed: " + f[4] + " fps | Elapsed: " + f[5] + "s | Size: " + f[6] + " MB"
+                    + pubLine);
+
+            if (activeExportTmp != null) {
+                if (state == 2) {
+                    File doneFile = activeExportTmp;
+                    String pubName = activeExportName;
+                    activeExportTmp = null;
+                    if (doneFile.exists() && doneFile.length() > 1024) {
+                        publishToGalleryAsync(doneFile, pubName);
+                    } else {
+                        doneFile.delete();
+                    }
+                } else if (state == 3 || state == 4) {
+                    activeExportTmp.delete();
+                    activeExportTmp = null;
+                }
+            }
         }
     }
 
@@ -217,41 +327,39 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private String probeDeviceEncoders() {
-        StringBuilder sb = new StringBuilder("DEVICE HW ENCODER PROBE:\n");
+        StringBuilder sb = new StringBuilder("HW + SW ENCODER CAPS:\n");
         String[] mimes = {"video/avc", "video/hevc"};
         String[] tags = {"H.264", "H.265"};
         try {
             MediaCodecList mcl = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
             MediaCodecInfo[] infos = mcl.getCodecInfos();
             for (int m = 0; m < mimes.length; m++) {
-                boolean found = false;
+                String hwLine = null, swLine = null;
                 for (MediaCodecInfo info : infos) {
                     if (!info.isEncoder()) continue;
                     String nm = info.getName().toLowerCase();
-                    if (nm.startsWith("c2.android.") || nm.startsWith("omx.google.")) continue;
+                    boolean isSw = nm.startsWith("c2.android.") || nm.startsWith("omx.google.");
                     for (String t : info.getSupportedTypes()) {
                         if (t.equalsIgnoreCase(mimes[m])) {
                             MediaCodecInfo.VideoCapabilities vc = info.getCapabilitiesForType(t).getVideoCapabilities();
                             if (vc != null) {
-                                Range<Integer> wr = vc.getSupportedWidths();
-                                Range<Integer> hr = vc.getSupportedHeights();
-                                Range<Integer> fr = vc.getSupportedFrameRates();
-                                Range<Integer> br = vc.getBitrateRange();
-                                sb.append(String.format("  %s HW (%s)\n    Max %dx%d | %dfps | %dMbps\n",
-                                        tags[m], info.getName(),
-                                        wr.getUpper(), hr.getUpper(),
-                                        fr.getUpper(), br.getUpper() / 1_000_000));
-                                found = true;
-                                break;
+                                String line = String.format("%s %s: %dx%d %dfps %dM",
+                                        tags[m], isSw ? "SW" : "HW",
+                                        vc.getSupportedWidths().getUpper(),
+                                        vc.getSupportedHeights().getUpper(),
+                                        vc.getSupportedFrameRates().getUpper(),
+                                        vc.getBitrateRange().getUpper() / 1_000_000);
+                                if (!isSw && hwLine == null) hwLine = line;
+                                if (isSw && swLine == null) swLine = line;
                             }
                         }
                     }
-                    if (found) break;
                 }
-                if (!found) sb.append("  ").append(tags[m]).append(" HW: Not exposed\n");
+                if (hwLine != null) sb.append(" ").append(hwLine).append("\n");
+                if (swLine != null) sb.append(" ").append(swLine).append("\n");
             }
         } catch (Throwable e) {
-            sb.append("  Probe err: ").append(e.getMessage());
+            sb.append(" Probe err: ").append(e.getMessage());
         }
         return sb.toString();
     }
@@ -394,18 +502,54 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         startActivityForResult(i, REQ_IMPORT_VIDEO);
     }
 
-    private void launchExportPicker() {
+    private void launchDirectExport() {
         if (lastImportedUri == null) {
             Toast.makeText(this, "Import a video first (+IMP) before exporting!", Toast.LENGTH_SHORT).show();
             return;
         }
+        if (activeExportTmp != null) {
+            Toast.makeText(this, "Export already running!", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // Direct one-tap export -> temp file -> auto-publishes to Gallery/Movies/Magma (NO picker, NO 0-byte files!)
+        lastPublishedMsg = "";
+        File tmpDir = new File(getCacheDir(), "magma_tmp");
+        tmpDir.mkdirs();
         String codecTag = expHevc ? "HEVC" : "H264";
-        String suggested = "Magma_" + expShortSide + "p" + expFps + "_" + codecTag + ".mp4";
-        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("video/mp4");
-        i.putExtra(Intent.EXTRA_TITLE, suggested);
-        startActivityForResult(i, REQ_EXPORT_VIDEO);
+        activeExportName = "Magma_" + expShortSide + "p" + expFps + "_" + codecTag + "_" + (System.currentTimeMillis() / 1000L) + ".mp4";
+        File outTmp = new File(tmpDir, "export_active.mp4");
+        if (outTmp.exists()) outTmp.delete();
+
+        try (ParcelFileDescriptor pSrcV = getContentResolver().openFileDescriptor(lastImportedUri, "r");
+             ParcelFileDescriptor pSrcA = getContentResolver().openFileDescriptor(lastImportedUri, "r");
+             ParcelFileDescriptor pOut = ParcelFileDescriptor.open(outTmp,
+                     ParcelFileDescriptor.MODE_CREATE | ParcelFileDescriptor.MODE_TRUNCATE | ParcelFileDescriptor.MODE_READ_WRITE)) {
+            if (pSrcV != null && pOut != null) {
+                String msg = nativeStartExport(
+                        pSrcV.getFd(),
+                        pSrcA != null ? pSrcA.getFd() : -1,
+                        pOut.getFd(),
+                        expHevc ? 1 : 0,
+                        expShortSide,
+                        expFps,
+                        expBitrateMbps,
+                        expIncludeAudio ? 1 : 0);
+                if (msg != null && msg.startsWith("Export error:")) {
+                    outTmp.delete();
+                    activeExportTmp = null;
+                } else {
+                    activeExportTmp = outTmp;
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                updateExportUi();
+            } else {
+                outTmp.delete();
+            }
+        } catch (Throwable e) {
+            outTmp.delete();
+            activeExportTmp = null;
+            Toast.makeText(this, "Export launch error: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void switchPage(int pageIdx) {
@@ -465,6 +609,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         FrameLayout root = new FrameLayout(this);
         SurfaceView surfaceView = new SurfaceView(this);
+        mainSurfaceView = surfaceView;
         surfaceView.getHolder().addCallback(this);
         surfaceView.setOnTouchListener((v, ev) -> {
             int cnt = ev.getPointerCount();
@@ -514,9 +659,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         root.addView(topBar, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP));
 
-        // =========================================================================
-        // === PAGE 0: DAVINCI MEDIA STORAGE STUDIO
-        // =========================================================================
+        // === PAGE 0: DAVINCI MEDIA STORAGE STUDIO ===
         FrameLayout mediaPage = new FrameLayout(this);
         LinearLayout mLeft = new LinearLayout(this);
         mLeft.setOrientation(LinearLayout.VERTICAL);
@@ -568,9 +711,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         pageGroups[0] = mediaPage;
         root.addView(mediaPage);
 
-        // =========================================================================
-        // === PAGE 1: PREMIERE PRO EDIT STUDIO
-        // =========================================================================
+        // === PAGE 1: PREMIERE PRO EDIT STUDIO ===
         FrameLayout editPage = new FrameLayout(this);
         LinearLayout projBin = new LinearLayout(this);
         projBin.setOrientation(LinearLayout.VERTICAL);
@@ -709,9 +850,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         pageGroups[1] = editPage;
         root.addView(editPage);
 
-        // =========================================================================
-        // === PAGE 2: DAVINCI RESOLVE COLOR STUDIO
-        // =========================================================================
+        // === PAGE 2: DAVINCI RESOLVE COLOR STUDIO ===
         FrameLayout colorPage = new FrameLayout(this);
         LinearLayout lutGallery = new LinearLayout(this);
         lutGallery.setOrientation(LinearLayout.VERTICAL);
@@ -811,9 +950,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         pageGroups[2] = colorPage;
         root.addView(colorPage);
 
-        // =========================================================================
-        // === PAGE 3: DAVINCI FUSION 3D/FX STUDIO
-        // =========================================================================
+        // === PAGE 3: DAVINCI FUSION 3D/FX STUDIO ===
         FrameLayout fx3dPage = new FrameLayout(this);
         LinearLayout fLeft = new LinearLayout(this);
         fLeft.setOrientation(LinearLayout.VERTICAL);
@@ -873,9 +1010,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         pageGroups[3] = fx3dPage;
         root.addView(fx3dPage);
 
-        // =========================================================================
-        // === PAGE 4: DAVINCI FAIRLIGHT AUDIO STUDIO
-        // =========================================================================
+        // === PAGE 4: DAVINCI FAIRLIGHT AUDIO STUDIO ===
         FrameLayout audioPage = new FrameLayout(this);
         LinearLayout aLeft = new LinearLayout(this);
         aLeft.setOrientation(LinearLayout.VERTICAL);
@@ -935,7 +1070,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         LinearLayout.LayoutParams fvmLp = new LinearLayout.LayoutParams(Math.round(W * 0.045f), LinearLayout.LayoutParams.MATCH_PARENT);
         fvmLp.setMargins(8, 0, 0, 0);
         aBot.addView(fairlightVuM, fvmLp);
-
         FrameLayout.LayoutParams abLp = new FrameLayout.LayoutParams(
                 Math.round(W * 0.990f), botDockH, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         abLp.setMargins(0, 0, 0, bottomNavH + 2);
@@ -943,9 +1077,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         pageGroups[4] = audioPage;
         root.addView(audioPage);
 
-        // =========================================================================
-        // === PAGE 5: DAVINCI DELIVER EXPORT STUDIO (REAL VULKAN + MEDIACODEC)
-        // =========================================================================
+        // === PAGE 5: DAVINCI DELIVER EXPORT STUDIO (DIRECT GALLERY + HW/SW FALLBACK + OPTICAL FLOW) ===
         FrameLayout deliverPage = new FrameLayout(this);
         LinearLayout dLeft = new LinearLayout(this);
         dLeft.setOrientation(LinearLayout.VERTICAL);
@@ -1000,13 +1132,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         dRight.setOrientation(LinearLayout.VERTICAL);
         dRight.setBackground(makePanelBg("#EC14151B", "#2D303C", 6f));
         dRight.setPadding(8, 6, 8, 6);
-        dRight.addView(makeHdr("RENDER QUEUE & HW PROBE", "#7AD4F0"));
+        dRight.addView(makeHdr("RENDER QUEUE & HW/SW CAPS", "#7AD4F0"));
         deliverProbeText = new TextView(this);
         deliverProbeText.setText(probeDeviceEncoders());
         deliverProbeText.setTextColor(Color.parseColor("#B6E6D0"));
         deliverProbeText.setTypeface(Typeface.MONOSPACE);
-        deliverProbeText.setTextSize(7.1f);
-        deliverProbeText.setPadding(2, 4, 2, 4);
+        deliverProbeText.setTextSize(6.9f);
+        deliverProbeText.setPadding(2, 3, 2, 3);
         dRight.addView(deliverProbeText);
 
         exportProgressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -1017,8 +1149,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         deliverQueueText = new TextView(this);
         deliverQueueText.setTextColor(Color.parseColor("#F0E4D8"));
         deliverQueueText.setTypeface(Typeface.MONOSPACE);
-        deliverQueueText.setTextSize(7.4f);
-        deliverQueueText.setPadding(2, 4, 2, 2);
+        deliverQueueText.setTextSize(7.2f);
+        deliverQueueText.setPadding(2, 3, 2, 2);
         dRight.addView(deliverQueueText);
         FrameLayout.LayoutParams drLp = new FrameLayout.LayoutParams(sideW, sideH, Gravity.TOP | Gravity.END);
         drLp.setMargins(0, topSafe + 4, Math.round(W * 0.005f), 0);
@@ -1035,15 +1167,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         presetRow.setOrientation(LinearLayout.HORIZONTAL);
         presetRow.setPadding(0, 6, 0, 6);
         presetRow.addView(makeFlexBtn("YT 1080p60", "#CC243044", v -> { expHevc = false; expShortSide = 1080; expFps = 60; expBitrateMbps = 24; refreshDeliverConfigLabel(); }));
-        presetRow.addView(makeFlexBtn("REELS 1080p60", "#CC243044", v -> { expHevc = false; expShortSide = 1080; expFps = 60; expBitrateMbps = 18; refreshDeliverConfigLabel(); }));
-        presetRow.addView(makeFlexBtn("4K 60 HEVC", "#CC3A281A", v -> { expHevc = true; expShortSide = 2160; expFps = 60; expBitrateMbps = 65; refreshDeliverConfigLabel(); }));
-        presetRow.addView(makeFlexBtn("4K 120 ULTRA", "#CC44241A", v -> { expHevc = true; expShortSide = 2160; expFps = 120; expBitrateMbps = 120; refreshDeliverConfigLabel(); }));
-        presetRow.addView(makeFlexBtn("8K MASTER", "#CC521E18", v -> { expHevc = true; expShortSide = 4320; expFps = 30; expBitrateMbps = 200; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("1080p 120 OPTFLOW", "#CC243844", v -> { expHevc = false; expShortSide = 1080; expFps = 120; expBitrateMbps = 40; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("4K 60 HEVC", "#CC3A281A", v -> { expHevc = true; expShortSide = 2160; expFps = 60; expBitrateMbps = 48; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("4K 120 OPTFLOW", "#CC44241A", v -> { expHevc = true; expShortSide = 2160; expFps = 120; expBitrateMbps = 60; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("8K MASTER", "#CC521E18", v -> { expHevc = true; expShortSide = 4320; expFps = 30; expBitrateMbps = 120; refreshDeliverConfigLabel(); }));
         dBot.addView(presetRow);
 
         LinearLayout actionRow = new LinearLayout(this);
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
-        actionRow.addView(makeFlexBtn("RENDER & EXPORT MP4", "#E6D94816", v -> launchExportPicker()));
+        actionRow.addView(makeFlexBtn("EXPORT TO GALLERY", "#E6D94816", v -> launchDirectExport()));
         actionRow.addView(makeFlexBtn("CANCEL EXPORT", "#CC5A1C1C", v -> {
             nativeCancelExport();
             Toast.makeText(this, "Cancelling export...", Toast.LENGTH_SHORT).show();
@@ -1211,26 +1343,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             } catch (Throwable e) {
                 Toast.makeText(this, "Import error: " + e.getMessage(), Toast.LENGTH_SHORT).show();
             }
-        } else if (requestCode == REQ_EXPORT_VIDEO && lastImportedUri != null) {
-            try (ParcelFileDescriptor pSrcV = getContentResolver().openFileDescriptor(lastImportedUri, "r");
-                 ParcelFileDescriptor pSrcA = getContentResolver().openFileDescriptor(lastImportedUri, "r");
-                 ParcelFileDescriptor pOut = getContentResolver().openFileDescriptor(uri, "rw")) {
-                if (pSrcV != null && pOut != null) {
-                    String msg = nativeStartExport(
-                            pSrcV.getFd(),
-                            pSrcA != null ? pSrcA.getFd() : -1,
-                            pOut.getFd(),
-                            expHevc ? 1 : 0,
-                            expShortSide,
-                            expFps,
-                            expBitrateMbps,
-                            expIncludeAudio ? 1 : 0);
-                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
-                    updateExportUi();
-                }
-            } catch (Throwable e) {
-                Toast.makeText(this, "Export launch error: " + e.getMessage(), Toast.LENGTH_LONG).show();
-            }
         }
     }
 
@@ -1238,9 +1350,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-        if (width > 0 && height > 0 && (width != lastSurfW || height != lastSurfH)) {
+        int curRot = getCurrentDisplayRotation();
+        if (width > 0 && height > 0 && (width != lastSurfW || height != lastSurfH || curRot != lastDisplayRot)) {
             lastSurfW = width;
             lastSurfH = height;
+            lastDisplayRot = curRot;
             nativeStartVulkan(holder.getSurface());
             handler.removeCallbacks(ticker);
             handler.post(ticker);

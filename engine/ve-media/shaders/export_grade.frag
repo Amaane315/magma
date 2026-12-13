@@ -2,14 +2,15 @@
 precision highp float;
 precision mediump int;
 
-layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 0) uniform sampler2D u_prev;
+layout(set = 0, binding = 1) uniform sampler2D u_curr;
 
 layout(push_constant) uniform ExportPush {
     vec4 uv_crop;    // u_scale, v_scale, fit_x, fit_y
     vec4 fx_color;   // exposure, contrast, saturation, vignette
     vec4 fx_geom;    // zoom, tilt_x, video_rot_mode, uv_swap_flag
     vec4 fx_extra;   // cas_sharpness, temp_warmth, tilt_y, lut_id
-    vec4 fx_xform;   // pan_x, pan_y, rot_rad, pad
+    vec4 fx_xform;   // pan_x, pan_y, rot_rad, blend_t (0..1; 0/1 = native frame, 0.02..0.98 = Optical Flow!)
     uvec4 fx_wheels; // snorm4x8: x=lift, y=gamma, z=gain, w=offset
 } pc;
 
@@ -31,25 +32,74 @@ mediump vec3 fix_bt709_uv_swap(mediump vec3 c) {
     ), 0.0, 1.0);
 }
 
-mediump vec3 sample_cas(vec2 uv, vec2 max_uv, mediump float sharpness) {
+mediump vec3 sample_curr_sharp(vec2 uv, vec2 max_uv, vec2 step_uv, mediump float sharpness) {
     vec2 lo = vec2(0.001);
     vec2 hi = max(max_uv - vec2(0.001), lo);
-    mediump vec3 c = texture(u_src, clamp(uv, lo, hi)).rgb;
+    mediump vec3 c = texture(u_curr, clamp(uv, lo, hi)).rgb;
     if (sharpness <= 0.02) {
         return c;
     }
-    vec2 step_uv = clamp(max(abs(dFdx(uv)), abs(dFdy(uv))), vec2(0.0002), vec2(0.003));
-    mediump vec3 n = texture(u_src, clamp(uv + vec2(0.0, -step_uv.y), lo, hi)).rgb;
-    mediump vec3 s = texture(u_src, clamp(uv + vec2(0.0,  step_uv.y), lo, hi)).rgb;
-    mediump vec3 w = texture(u_src, clamp(uv + vec2(-step_uv.x, 0.0), lo, hi)).rgb;
-    mediump vec3 e = texture(u_src, clamp(uv + vec2( step_uv.x, 0.0), lo, hi)).rgb;
+    mediump vec3 n = texture(u_curr, clamp(uv + vec2(0.0, -step_uv.y), lo, hi)).rgb;
+    mediump vec3 s = texture(u_curr, clamp(uv + vec2(0.0,  step_uv.y), lo, hi)).rgb;
+    mediump vec3 w = texture(u_curr, clamp(uv + vec2(-step_uv.x, 0.0), lo, hi)).rgb;
+    mediump vec3 e = texture(u_curr, clamp(uv + vec2( step_uv.x, 0.0), lo, hi)).rgb;
 
     mediump float lc = luma709(c);
     mediump float mn = min(lc, min(min(luma709(n), luma709(s)), min(luma709(w), luma709(e))));
     mediump float mx = max(lc, max(max(luma709(n), luma709(s)), max(luma709(w), luma709(e))));
     mediump float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 0.001), 0.0, 1.0));
-    mediump float wt = amp * (-1.0 / mix(8.0, 5.0, sharpness));
+    mediump float wt = amp * (-1.0 / mix(8.0, 4.6, sharpness));
     return clamp((c + (n + s + w + e) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);
+}
+
+// 2-Level Coarse-to-Fine Bidirectional Optical Flow Motion Compensation (Adreno 619 FP16)
+mediump vec3 sample_optical_flow(vec2 uv, vec2 max_uv, mediump float t) {
+    vec2 lo = vec2(0.001);
+    vec2 hi = max(max_uv - vec2(0.001), lo);
+
+    const vec2 DIRS[8] = vec2[](
+        vec2( 1.0,  0.0), vec2(-1.0,  0.0), vec2( 0.0,  1.0), vec2( 0.0, -1.0),
+        vec2( 0.707,  0.707), vec2(-0.707,  0.707), vec2( 0.707, -0.707), vec2(-0.707, -0.707)
+    );
+
+    vec2 best_mv = vec2(0.0);
+    mediump vec3 p0 = texture(u_prev, clamp(uv, lo, hi)).rgb;
+    mediump vec3 c0 = texture(u_curr, clamp(uv, lo, hi)).rgb;
+    mediump float best_err = abs(luma709(p0) - luma709(c0));
+
+    // Coarse search (radius = 1.2% of frame)
+    vec2 r_coarse = max_uv * 0.012;
+    for (int i = 0; i < 8; i++) {
+        vec2 mv = DIRS[i] * r_coarse;
+        mediump float lp = luma709(texture(u_prev, clamp(uv - mv * 0.5, lo, hi)).rgb);
+        mediump float lc = luma709(texture(u_curr, clamp(uv + mv * 0.5, lo, hi)).rgb);
+        mediump float err = abs(lp - lc) + 0.004;
+        if (err < best_err) {
+            best_err = err;
+            best_mv = mv;
+        }
+    }
+
+    // Fine refinement around best coarse vector (radius = 0.4% of frame)
+    vec2 r_fine = max_uv * 0.004;
+    vec2 base_mv = best_mv;
+    for (int i = 0; i < 8; i++) {
+        vec2 mv = base_mv + DIRS[i] * r_fine;
+        mediump float lp = luma709(texture(u_prev, clamp(uv - mv * 0.5, lo, hi)).rgb);
+        mediump float lc = luma709(texture(u_curr, clamp(uv + mv * 0.5, lo, hi)).rgb);
+        mediump float err = abs(lp - lc) + 0.002;
+        if (err < best_err) {
+            best_err = err;
+            best_mv = mv;
+        }
+    }
+
+    // Occlusion confidence damping: if match error is high (disocclusion/scene cut), damp warp to avoid tearing
+    mediump float conf = 1.0 - smoothstep(0.08, 0.28, best_err);
+    vec2 mv_final = best_mv * conf;
+    mediump vec3 wp = texture(u_prev, clamp(uv - mv_final * t, lo, hi)).rgb;
+    mediump vec3 wc = texture(u_curr, clamp(uv + mv_final * (1.0 - t), lo, hi)).rgb;
+    return mix(wp, wc, t);
 }
 
 mediump vec3 aces_filmic(mediump vec3 x) {
@@ -109,11 +159,6 @@ void main() {
     suv /= max(pc.uv_crop.zw, vec2(0.01));
     suv += 0.5;
 
-    if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
-        out_color = vec4(0.0, 0.0, 0.0, 1.0);
-        return;
-    }
-
     int vrot = int(pc.fx_geom.z + 0.5);
     vec2 ruv = suv;
     if (vrot == 1) ruv = vec2(suv.y, 1.0 - suv.x);
@@ -121,7 +166,21 @@ void main() {
     else if (vrot == 3) ruv = vec2(1.0 - suv.y, suv.x);
 
     vec2 sample_uv = clamp(ruv, vec2(0.001), vec2(0.999)) * pc.uv_crop.xy;
-    mediump vec3 col = sample_cas(sample_uv, pc.uv_crop.xy, pc.fx_extra.x);
+    vec2 step_uv = clamp(max(abs(dFdx(sample_uv)), abs(dFdy(sample_uv))), vec2(0.0002), vec2(0.003));
+
+    if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
+        out_color = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    mediump float bt = pc.fx_xform.w;
+    mediump vec3 col;
+    if (bt > 0.02 && bt < 0.98) {
+        col = sample_optical_flow(sample_uv, pc.uv_crop.xy, bt);
+    } else {
+        col = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+    }
+
     if (pc.fx_geom.w > 0.5) {
         col = fix_bt709_uv_swap(col);
     }

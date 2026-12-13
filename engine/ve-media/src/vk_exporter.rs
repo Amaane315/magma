@@ -51,7 +51,6 @@ struct CachedAhb {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
-    desc_set: vk::DescriptorSet,
     initialized: bool,
     last_frame: u64,
 }
@@ -78,7 +77,7 @@ pub struct VulkanExportRenderer {
     cmds: Vec<vk::CommandBuffer>,
     img_avail_sems: Vec<vk::Semaphore>,
     fences: Vec<vk::Fence>,
-    in_flight_frames: [Option<Arc<DecodedVideoFrame>>; MAX_IN_FLIGHT],
+    in_flight_frames: [(Option<Arc<DecodedVideoFrame>>, Option<Arc<DecodedVideoFrame>>); MAX_IN_FLIGHT],
     slot: usize,
     frame_seq: u64,
 
@@ -91,8 +90,11 @@ pub struct VulkanExportRenderer {
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     desc_pool: vk::DescriptorPool,
+    desc_sets: [vk::DescriptorSet; MAX_IN_FLIGHT],
     cache: Vec<CachedAhb>,
 }
+
+unsafe impl Send for VulkanExportRenderer {}
 
 impl VulkanExportRenderer {
     pub fn new(encoder_window: *mut c_void, dst_w: u32, dst_h: u32) -> Result<Self, String> {
@@ -419,7 +421,7 @@ impl VulkanExportRenderer {
             cmds,
             img_avail_sems,
             fences,
-            in_flight_frames: [None, None],
+            in_flight_frames: [(None, None), (None, None)],
             slot: 0,
             frame_seq: 0,
             cur_format: vk::Format::UNDEFINED,
@@ -431,6 +433,7 @@ impl VulkanExportRenderer {
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
             desc_pool: vk::DescriptorPool::null(),
+            desc_sets: [vk::DescriptorSet::null(); MAX_IN_FLIGHT],
             cache: Vec::with_capacity(MAX_AHB_CACHE),
         })
     }
@@ -442,12 +445,6 @@ impl VulkanExportRenderer {
                 self.device.destroy_image(e.image, None);
                 self.device.free_memory(e.memory, None);
             }
-            if self.desc_pool != vk::DescriptorPool::null() {
-                let _ = self.device.reset_descriptor_pool(
-                    self.desc_pool,
-                    vk::DescriptorPoolResetFlags::empty(),
-                );
-            }
         }
     }
 
@@ -457,6 +454,7 @@ impl VulkanExportRenderer {
             if self.desc_pool != vk::DescriptorPool::null() {
                 self.device.destroy_descriptor_pool(self.desc_pool, None);
                 self.desc_pool = vk::DescriptorPool::null();
+                self.desc_sets = [vk::DescriptorSet::null(); MAX_IN_FLIGHT];
             }
             if self.pipeline != vk::Pipeline::null() {
                 self.device.destroy_pipeline(self.pipeline, None);
@@ -513,7 +511,7 @@ impl VulkanExportRenderer {
                 .ycbcr_range(fmt_props.suggested_ycbcr_range)
                 .components(fmt_props.sampler_ycbcr_conversion_components)
                 .x_chroma_offset(fmt_props.suggested_x_chroma_offset)
-                .y_chroma_offset(fmt_props.suggested_ycbcr_offset())
+                .y_chroma_offset(fmt_props.suggested_y_chroma_offset)
                 .chroma_filter(filter)
                 .force_explicit_reconstruction(false);
             if use_ext {
@@ -545,12 +543,20 @@ impl VulkanExportRenderer {
                 .map_err(|e| format!("exp sampler err={}", e.as_raw()))?
         };
         let immut = [sampler];
-        let bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-            .immutable_samplers(&immut)];
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .immutable_samplers(&immut),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .immutable_samplers(&immut),
+        ];
         let dsl = unsafe {
             self.device
                 .create_descriptor_set_layout(
@@ -651,18 +657,27 @@ impl VulkanExportRenderer {
 
         let ps = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: (MAX_AHB_CACHE as u32) + 4,
+            descriptor_count: (MAX_IN_FLIGHT as u32) * 2 + 2,
         }];
         let dp = unsafe {
             self.device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
-                        .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-                        .max_sets((MAX_AHB_CACHE as u32) + 4)
+                        .max_sets((MAX_IN_FLIGHT as u32) + 1)
                         .pool_sizes(&ps),
                     None,
                 )
                 .map_err(|e| format!("exp dp err={}", e.as_raw()))?
+        };
+        let dsl_arr = [dsl; MAX_IN_FLIGHT];
+        let allocated = unsafe {
+            self.device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(dp)
+                        .set_layouts(&dsl_arr),
+                )
+                .map_err(|e| format!("exp alloc_ds err={}", e.as_raw()))?
         };
 
         self.ycbcr_conv = ycbcr_conv;
@@ -671,6 +686,7 @@ impl VulkanExportRenderer {
         self.pipeline_layout = pl;
         self.pipeline = pipe;
         self.desc_pool = dp;
+        self.desc_sets = [allocated[0], allocated[1]];
         self.cur_format = fmt_props.format;
         self.cur_ext_format = fmt_props.external_format;
         self.use_ycbcr = need_ycbcr;
@@ -679,20 +695,20 @@ impl VulkanExportRenderer {
             KLevel::Info,
             "EXPORT-VK",
             &format!(
-                "Vulkan Graded Export Pipeline ready ({}x{} | ext=0x{:x} lin={})",
+                "Vulkan Optical-Flow+Grade Pipeline ready ({}x{} | ext=0x{:x} lin={})",
                 self.extent.width, self.extent.height, fmt_props.external_format, lin_ok
             ),
         );
         Ok(())
     }
 
-    fn prepare_ahb(&mut self, frame: &DecodedVideoFrame) -> Result<(vk::Image, vk::DescriptorSet, bool), String> {
+    fn prepare_ahb(&mut self, frame: &DecodedVideoFrame) -> Result<(vk::Image, vk::ImageView, bool), String> {
         let key = frame.ahb_key();
         if let Some(e) = self.cache.iter_mut().find(|x| x.key == key) {
             e.last_frame = self.frame_seq;
             let was_init = e.initialized;
             e.initialized = true;
-            return Ok((e.image, e.desc_set, was_init));
+            return Ok((e.image, e.view, was_init));
         }
 
         let mut fmt_props = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
@@ -728,7 +744,6 @@ impl VulkanExportRenderer {
             if let Some(idx) = oldest {
                 let old = self.cache.swap_remove(idx);
                 unsafe {
-                    let _ = self.device.free_descriptor_sets(self.desc_pool, &[old.desc_set]);
                     self.device.destroy_image_view(old.view, None);
                     self.device.destroy_image(old.image, None);
                     self.device.free_memory(old.memory, None);
@@ -814,45 +829,23 @@ impl VulkanExportRenderer {
                 .create_image_view(&v_ci, None)
                 .map_err(|e| format!("exp view err={}", e.as_raw()))?
         };
-        let layouts = [self.desc_set_layout];
-        let desc_set = unsafe {
-            self.device
-                .allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(self.desc_pool)
-                        .set_layouts(&layouts),
-                )
-                .map_err(|e| format!("exp ds err={}", e.as_raw()))?[0]
-        };
-        let di = [vk::DescriptorImageInfo::default()
-            .image_view(view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        unsafe {
-            self.device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(desc_set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&di)],
-                &[],
-            );
-        }
 
         self.cache.push(CachedAhb {
             key,
             image,
             memory,
             view,
-            desc_set,
             initialized: true,
             last_frame: self.frame_seq,
         });
-        Ok((image, desc_set, false))
+        Ok((image, view, false))
     }
 
     pub fn render_and_present(
         &mut self,
-        frame: Arc<DecodedVideoFrame>,
+        prev_frame: Arc<DecodedVideoFrame>,
+        curr_frame: Arc<DecodedVideoFrame>,
+        blend_t: f32,
         fx: &ExportFxParams,
     ) -> Result<(), String> {
         let t0 = read_ticks();
@@ -866,9 +859,36 @@ impl VulkanExportRenderer {
             let _ = self.device.wait_for_fences(&[fence], true, u64::MAX);
             let _ = self.device.reset_fences(&[fence]);
         }
-        self.in_flight_frames[slot] = None;
+        self.in_flight_frames[slot] = (None, None);
 
-        let (src_img, desc_set, already_init) = self.prepare_ahb(&frame)?;
+        let (prev_img, prev_view, prev_init) = self.prepare_ahb(&prev_frame)?;
+        let (curr_img, curr_view, curr_init) = self.prepare_ahb(&curr_frame)?;
+        let desc_set = self.desc_sets[slot];
+
+        let di_prev = [vk::DescriptorImageInfo::default()
+            .image_view(prev_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let di_curr = [vk::DescriptorImageInfo::default()
+            .image_view(curr_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        unsafe {
+            self.device.update_descriptor_sets(
+                &[
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(desc_set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&di_prev),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(desc_set)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&di_curr),
+                ],
+                &[],
+            );
+        }
+
         let (sc_idx, _) = unsafe {
             self.swapchain_loader
                 .acquire_next_image(self.swapchain, u64::MAX, img_avail, vk::Fence::null())
@@ -876,19 +896,20 @@ impl VulkanExportRenderer {
         };
         let render_done = self.render_done_sems[sc_idx as usize];
 
-        let u_scale = (frame.width as f32 / frame.ahb_width.max(1) as f32).clamp(0.01, 1.0);
-        let v_scale = (frame.height as f32 / frame.ahb_height.max(1) as f32).clamp(0.01, 1.0);
-        let vrot_mode = match frame.rotation_deg.rem_euclid(360) {
+        let u_scale = (curr_frame.width as f32 / curr_frame.ahb_width.max(1) as f32).clamp(0.01, 1.0);
+        let v_scale = (curr_frame.height as f32 / curr_frame.ahb_height.max(1) as f32).clamp(0.01, 1.0);
+        let vrot_mode = match curr_frame.rotation_deg.rem_euclid(360) {
             90 => 1.0,
             180 => 2.0,
             270 => 3.0,
             _ => 0.0,
         };
-        let (disp_w, disp_h) = if frame.rotation_deg.rem_euclid(360) == 90 || frame.rotation_deg.rem_euclid(360) == 270 {
-            (frame.height as f32, frame.width as f32)
-        } else {
-            (frame.width as f32, frame.height as f32)
-        };
+        let (disp_w, disp_h) =
+            if curr_frame.rotation_deg.rem_euclid(360) == 90 || curr_frame.rotation_deg.rem_euclid(360) == 270 {
+                (curr_frame.height as f32, curr_frame.width as f32)
+            } else {
+                (curr_frame.width as f32, curr_frame.height as f32)
+            };
         let src_ar = disp_w / disp_h.max(1.0);
         let dst_ar = self.extent.width as f32 / self.extent.height.max(1) as f32;
         let (fit_x, fit_y) = if src_ar > dst_ar {
@@ -897,20 +918,24 @@ impl VulkanExportRenderer {
             (src_ar / dst_ar, 1.0)
         };
 
-        let auto_uv = frame.is_sw_decoder
-            && (self.cur_ext_format == 0x268 || frame.ahb_format == 0x23 || frame.ahb_format == 0x11);
+        let auto_uv = curr_frame.is_sw_decoder
+            && (self.cur_ext_format == 0x268 || curr_frame.ahb_format == 0x23 || curr_frame.ahb_format == 0x11);
         let uv_flag = match fx.uv_mode {
             1 => 1.0,
             2 => 0.0,
             _ => if auto_uv { 1.0 } else { 0.0 },
         };
 
+        // Auto boost CAS sharpness slightly when upscaling (e.g. 1080p -> 4K)
+        let upscaling = self.extent.width > curr_frame.width || self.extent.height > curr_frame.height;
+        let eff_sharp = if upscaling { fx.sharpness.max(0.45) } else { fx.sharpness };
+
         let pc = ExportPushConstants {
             uv_crop: [u_scale, v_scale, fit_x, fit_y],
             fx_color: [fx.exposure, fx.contrast, fx.saturation, fx.vignette],
             fx_geom: [fx.zoom, fx.tilt_x, vrot_mode, uv_flag],
-            fx_extra: [fx.sharpness, fx.temp, fx.tilt_y, fx.lut_id as f32],
-            fx_xform: [fx.pan_x, fx.pan_y, fx.rot_rad, 0.0],
+            fx_extra: [eff_sharp, fx.temp, fx.tilt_y, fx.lut_id as f32],
+            fx_xform: [fx.pan_x, fx.pan_y, fx.rot_rad, blend_t.clamp(0.0, 1.0)],
             fx_wheels: fx.packed_wheels,
         };
         let pc_bytes = unsafe {
@@ -927,34 +952,52 @@ impl VulkanExportRenderer {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             );
-            let barrier = [vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::empty())
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                .old_layout(if already_init {
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                } else {
-                    vk::ImageLayout::UNDEFINED
-                })
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(src_img)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })];
-            self.device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &barrier,
-            );
+
+            let mk_bar = |img: vk::Image, init: bool| {
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .old_layout(if init {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::UNDEFINED
+                    })
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(img)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+            };
+            if prev_img == curr_img {
+                let b = [mk_bar(curr_img, curr_init)];
+                self.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &b,
+                );
+            } else {
+                let b = [mk_bar(prev_img, prev_init), mk_bar(curr_img, curr_init)];
+                self.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &b,
+                );
+            }
+
             self.device.cmd_begin_render_pass(
                 cmd,
                 &vk::RenderPassBeginInfo::default()
@@ -1015,7 +1058,7 @@ impl VulkanExportRenderer {
                 .map_err(|e| format!("exp present err={}", e.as_raw()))?;
         }
 
-        self.in_flight_frames[slot] = Some(frame);
+        self.in_flight_frames[slot] = (Some(prev_frame), Some(curr_frame));
         self.slot = (slot + 1) % MAX_IN_FLIGHT;
         let dt_us = ticks_to_ns(read_ticks().saturating_sub(t0)) / 1_000;
         klog::record_stage_us("EXP_GPU", dt_us);
@@ -1027,18 +1070,8 @@ impl VulkanExportRenderer {
             let _ = self.device.device_wait_idle();
         }
         for f in &mut self.in_flight_frames {
-            *f = None;
+            *f = (None, None);
         }
-    }
-}
-
-trait YCbCrExtCompat {
-    fn suggested_ycbcr_offset(&self) -> vk::ChromaLocation;
-}
-impl<'a> YCbCrExtCompat for vk::AndroidHardwareBufferFormatPropertiesANDROID<'a> {
-    #[inline]
-    fn suggested_ycbcr_offset(&self) -> vk::ChromaLocation {
-        self.suggested_y_chroma_offset
     }
 }
 

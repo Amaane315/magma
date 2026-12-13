@@ -160,11 +160,13 @@ impl FpsMonitor {
             let f = g.total_frames;
             let fl = g.flickers;
             drop(g);
-            klog::log(
-                KLevel::Warn,
-                "SWAPCHN",
-                &format!("FLICKER/ANOMALY #{fl} at frame={f}: {reason}"),
-            );
+            if fl <= 3 || fl % 120 == 0 {
+                klog::log(
+                    KLevel::Warn,
+                    "SWAPCHN",
+                    &format!("FLICKER/ANOMALY #{fl} at frame={f}: {reason}"),
+                );
+            }
         }
     }
 

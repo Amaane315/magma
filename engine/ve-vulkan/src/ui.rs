@@ -631,13 +631,26 @@ impl TimelineState {
         bitrate_mbps: u32,
         include_audio: bool,
     ) -> String {
-        let fx = self.fx_snapshot();
+        let (fx, trim_in_sec, clip_dur_sec) = if let Ok(g) = self.doc.lock() {
+            let sel = g
+                .selected_id
+                .and_then(|sid| g.clips.iter().find(|c| c.id == sid))
+                .or_else(|| g.clips.first());
+            match sel {
+                Some(c) => (g.fx, c.trim_in_sec, c.duration_sec),
+                None => (g.fx, 0.0, 0.0),
+            }
+        } else {
+            (FxParams::default(), 0.0, 0.0)
+        };
         let req = ExportRequest {
             codec_hevc,
             short_side,
             target_fps,
             bitrate_mbps,
             include_audio,
+            trim_in_sec,
+            clip_dur_sec,
             fx: ExportFxParams {
                 exposure: fx.exposure,
                 contrast: fx.contrast,
