@@ -14,8 +14,6 @@ const OF_SMOOTH_SPV: &[u8] = include_bytes!("../shaders/of_smooth_frag.spv");
 const NV12_Y_SPV: &[u8] = include_bytes!("../shaders/rgb_to_nv12_y_frag.spv");
 const NV12_UV_SPV: &[u8] = include_bytes!("../shaders/rgb_to_nv12_uv_frag.spv");
 
-const MV_W: u32 = 160;
-const MV_H: u32 = 90;
 const MAX_AHB_CACHE: usize = 16;
 
 #[repr(C)]
@@ -82,6 +80,8 @@ pub struct VulkanExportRenderer {
 
     dst_w: u32,
     dst_h: u32,
+    mv_w: u32,
+    mv_h: u32,
     cmd_pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -358,7 +358,8 @@ fn create_quad_pipeline(
 }
 
 impl VulkanExportRenderer {
-    pub fn new_headless(dst_w: u32, dst_h: u32) -> Result<Self, String> {
+    pub fn new_headless(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Result<Self, String> {
+        let (mv_w, mv_h) = if src_w >= src_h { (160u32, 90u32) } else { (90u32, 160u32) };
         let entry = unsafe { ash::Entry::load().map_err(|e| format!("vk Entry: {e}"))? };
         let app_info = vk::ApplicationInfo::default()
             .application_name(c"MagmaExportHeadless")
@@ -482,10 +483,10 @@ impl VulkanExportRenderer {
 
         let cs = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
         let cx = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
-        let luma_prev = create_target(&device, &mem_props, MV_W, MV_H, vk::Format::R8_UNORM, cs, rp_r8)?;
-        let luma_curr = create_target(&device, &mem_props, MV_W, MV_H, vk::Format::R8_UNORM, cs, rp_r8)?;
-        let mv_raw = create_target(&device, &mem_props, MV_W, MV_H, vk::Format::R16G16B16A16_SFLOAT, cs, rp_rgba16f)?;
-        let mv_smooth = create_target(&device, &mem_props, MV_W, MV_H, vk::Format::R16G16B16A16_SFLOAT, cs, rp_rgba16f)?;
+        let luma_prev = create_target(&device, &mem_props, mv_w, mv_h, vk::Format::R8_UNORM, cs, rp_r8)?;
+        let luma_curr = create_target(&device, &mem_props, mv_w, mv_h, vk::Format::R8_UNORM, cs, rp_r8)?;
+        let mv_raw = create_target(&device, &mem_props, mv_w, mv_h, vk::Format::R16G16B16A16_SFLOAT, cs, rp_rgba16f)?;
+        let mv_smooth = create_target(&device, &mem_props, mv_w, mv_h, vk::Format::R16G16B16A16_SFLOAT, cs, rp_rgba16f)?;
         let graded_rgb = create_target(&device, &mem_props, dst_w, dst_h, vk::Format::R8G8B8A8_UNORM, cs, rp_rgba8)?;
         let nv12_y = create_target(&device, &mem_props, dst_w, dst_h, vk::Format::R8_UNORM, cx, rp_r8_xfer)?;
         let nv12_uv = create_target(&device, &mem_props, dst_w / 2, dst_h / 2, vk::Format::R8G8_UNORM, cx, rp_rg8_xfer)?;
@@ -544,7 +545,7 @@ impl VulkanExportRenderer {
             device
                 .create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
-                        .set_layouts(&[dsl_1tex])
+                        .set_layouts(&[dsl_2tex])
                         .push_constant_ranges(&pc16),
                     None,
                 )
@@ -554,7 +555,12 @@ impl VulkanExportRenderer {
 
         let pl_nv12 = unsafe {
             device
-                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl_1tex]), None)
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&[dsl_1tex])
+                        .push_constant_ranges(&pc16),
+                    None,
+                )
                 .map_err(|e| format!("pl_nv12 err={}", e.as_raw()))?
         };
         let pipe_nv12_y = create_quad_pipeline(&device, EXP_VERT_SPV, NV12_Y_SPV, pl_nv12, rp_r8_xfer, nv12_y.extent)?;
@@ -562,7 +568,7 @@ impl VulkanExportRenderer {
 
         let fixed_ps = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 6,
+            descriptor_count: 8,
         }];
         let fixed_dp = unsafe {
             device
@@ -577,7 +583,7 @@ impl VulkanExportRenderer {
                 .allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
                         .descriptor_pool(fixed_dp)
-                        .set_layouts(&[dsl_2tex, dsl_1tex, dsl_1tex]),
+                        .set_layouts(&[dsl_2tex, dsl_2tex, dsl_1tex]),
                 )
                 .map_err(|e| format!("f_sets err={}", e.as_raw()))?
         };
@@ -593,6 +599,7 @@ impl VulkanExportRenderer {
                     vk::WriteDescriptorSet::default().dst_set(ds_flow).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_lp),
                     vk::WriteDescriptorSet::default().dst_set(ds_flow).dst_binding(1).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_lc),
                     vk::WriteDescriptorSet::default().dst_set(ds_smooth).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_mr),
+                    vk::WriteDescriptorSet::default().dst_set(ds_smooth).dst_binding(1).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_lc),
                     vk::WriteDescriptorSet::default().dst_set(ds_nv12).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&di_rgb),
                 ],
                 &[],
@@ -653,6 +660,8 @@ impl VulkanExportRenderer {
             mem_props,
             dst_w,
             dst_h,
+            mv_w,
+            mv_h,
             cmd_pool,
             cmd,
             fence,
@@ -923,8 +932,8 @@ impl VulkanExportRenderer {
             KLevel::Info,
             "EXPORT-VK",
             &format!(
-                "4-Pass Vulkan Optical-Flow+NV12 Ready ({}x{}, MV={}x{} | ext=0x{:x} coh={})",
-                self.dst_w, self.dst_h, MV_W, MV_H, fmt_props.external_format, self.staging_coherent
+                "Bilateral 4-Pass Vulkan Optical-Flow+NV12 Ready ({}x{}, MV={}x{} | ext=0x{:x} coh={})",
+                self.dst_w, self.dst_h, self.mv_w, self.mv_h, fmt_props.external_format, self.staging_coherent
             ),
         );
         Ok(())
@@ -1121,14 +1130,18 @@ impl VulkanExportRenderer {
         let upscaling = self.dst_w > curr_frame.width || self.dst_h > curr_frame.height;
         let eff_sharp = if upscaling { fx.sharpness.max(0.45) } else { fx.sharpness };
 
-        let luma_pc: [f32; 4] = [u_scale, v_scale, 0.25 * u_scale / MV_W as f32, 0.25 * v_scale / MV_H as f32];
-        let inv_mv_pc: [f32; 4] = [1.0 / MV_W as f32, 1.0 / MV_H as f32, 0.0, 0.0];
+        let luma_pc: [f32; 4] = [u_scale, v_scale, 0.25 * u_scale / self.mv_w as f32, 0.25 * v_scale / self.mv_h as f32];
+        let inv_mv_pc: [f32; 4] = [1.0 / self.mv_w as f32, 1.0 / self.mv_h as f32, 0.0, 0.0];
+        let y_sharp_boost = if need_flow { 0.24f32 } else { 0.0f32 };
+        let y_push_pc: [f32; 4] = [1.0 / self.dst_w as f32, 1.0 / self.dst_h as f32, y_sharp_boost, 0.0];
+        // Pass exact blend_t (0.0 -> u_prev, 1.0 -> u_curr, 0.03..0.97 -> Optical Flow!)
+        let eff_bt = if prev_frame.ahb_key() == curr_frame.ahb_key() { 1.0 } else { blend_t.clamp(0.0, 1.0) };
         let grade_pc = ExportPushConstants {
             uv_crop: [u_scale, v_scale, fit_x, fit_y],
             fx_color: [fx.exposure, fx.contrast, fx.saturation, fx.vignette],
             fx_geom: [fx.zoom, fx.tilt_x, vrot_mode, uv_flag],
             fx_extra: [eff_sharp, fx.temp, fx.tilt_y, fx.lut_id as f32],
-            fx_xform: [fx.pan_x, fx.pan_y, fx.rot_rad, if need_flow { blend_t } else { 1.0 }],
+            fx_xform: [fx.pan_x, fx.pan_y, fx.rot_rad, eff_bt],
             fx_wheels: fx.packed_wheels,
         };
 
@@ -1264,8 +1277,10 @@ impl VulkanExportRenderer {
                     .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: self.nv12_y.extent }),
                 vk::SubpassContents::INLINE,
             );
+            let ypc_b = as_bytes(y_push_pc.as_ptr() as *const u8, 16);
             self.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_nv12_y);
             self.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pl_nv12, 0, &[self.ds_nv12], &[]);
+            self.device.cmd_push_constants(self.cmd, self.pl_nv12, vk::ShaderStageFlags::FRAGMENT, 0, ypc_b);
             self.device.cmd_draw(self.cmd, 6, 1, 0, 0);
             self.device.cmd_end_render_pass(self.cmd);
 

@@ -6,11 +6,11 @@ layout(set = 0, binding = 0) uniform sampler2D u_luma_prev;
 layout(set = 0, binding = 1) uniform sampler2D u_luma_curr;
 
 layout(push_constant) uniform FlowPush {
-    vec4 inv_size; // 1.0/160.0, 1.0/90.0, 0, 0
+    vec4 inv_size; // 1.0/mv_w, 1.0/mv_h, 0, 0
 } pc;
 
 layout(location = 0) in vec2 v_uv;
-layout(location = 0) out vec4 out_mv; // (mv_x, mv_y, confidence, zero_sad)
+layout(location = 0) out vec4 out_mv; // (mv_x, mv_y, best_err, zero_err)
 
 float patch_sad(vec2 uv, vec2 mv) {
     vec2 px = pc.inv_size.xy;
@@ -19,12 +19,17 @@ float patch_sad(vec2 uv, vec2 mv) {
     vec2 lo = vec2(0.002);
     vec2 hi = vec2(0.998);
     float s = 0.0;
-    s += abs(texture(u_luma_prev, clamp(p, lo, hi)).r - texture(u_luma_curr, clamp(c, lo, hi)).r) * 1.5;
+    s += abs(texture(u_luma_prev, clamp(p, lo, hi)).r - texture(u_luma_curr, clamp(c, lo, hi)).r) * 2.0;
     s += abs(texture(u_luma_prev, clamp(p + vec2( px.x, 0.0), lo, hi)).r - texture(u_luma_curr, clamp(c + vec2( px.x, 0.0), lo, hi)).r);
     s += abs(texture(u_luma_prev, clamp(p + vec2(-px.x, 0.0), lo, hi)).r - texture(u_luma_curr, clamp(c + vec2(-px.x, 0.0), lo, hi)).r);
     s += abs(texture(u_luma_prev, clamp(p + vec2(0.0,  px.y), lo, hi)).r - texture(u_luma_curr, clamp(c + vec2(0.0,  px.y), lo, hi)).r);
     s += abs(texture(u_luma_prev, clamp(p + vec2(0.0, -px.y), lo, hi)).r - texture(u_luma_curr, clamp(c + vec2(0.0, -px.y), lo, hi)).r);
-    return s * 0.1818;
+    vec2 d = px * 1.5;
+    s += abs(texture(u_luma_prev, clamp(p + vec2( d.x,  d.y), lo, hi)).r - texture(u_luma_curr, clamp(c + vec2( d.x,  d.y), lo, hi)).r) * 0.75;
+    s += abs(texture(u_luma_prev, clamp(p + vec2(-d.x,  d.y), lo, hi)).r - texture(u_luma_curr, clamp(c + vec2(-d.x,  d.y), lo, hi)).r) * 0.75;
+    s += abs(texture(u_luma_prev, clamp(p + vec2( d.x, -d.y), lo, hi)).r - texture(u_luma_curr, clamp(c + vec2( d.x, -d.y), lo, hi)).r) * 0.75;
+    s += abs(texture(u_luma_prev, clamp(p + vec2(-d.x, -d.y), lo, hi)).r - texture(u_luma_curr, clamp(c + vec2(-d.x, -d.y), lo, hi)).r) * 0.75;
+    return s * 0.111111;
 }
 
 void main() {
@@ -35,40 +40,40 @@ void main() {
 
     vec2 px = pc.inv_size.xy;
     float zero_err = patch_sad(v_uv, vec2(0.0));
-    if (zero_err < 0.012) {
-        out_mv = vec4(0.0, 0.0, 1.0, zero_err);
+    if (zero_err < 0.010) {
+        out_mv = vec4(0.0, 0.0, zero_err, zero_err);
         return;
     }
 
     vec2 best_mv = vec2(0.0);
     float best_err = zero_err;
 
-    // Level 1: Coarse search (+/- 4.5 texels of 160x90 ~= +/- 54px on 1080p)
-    vec2 r1 = px * 4.5;
-    for (int i = 0; i < 8; i++) {
-        vec2 mv = DIRS[i] * r1;
-        float e = patch_sad(v_uv, mv) + 0.008;
-        if (e < best_err) { best_err = e; best_mv = mv; }
+    // 4-Level Coarse-to-Fine Search (covers up to +/-96px fast handheld motion on 1080p!)
+    const float RADII[4] = float[](8.0, 4.0, 2.0, 0.8);
+    const float BIAS[4]  = float[](0.006, 0.004, 0.002, 0.001);
+    for (int lvl = 0; lvl < 4; lvl++) {
+        vec2 base = best_mv;
+        vec2 r = px * RADII[lvl];
+        for (int i = 0; i < 8; i++) {
+            vec2 mv = base + DIRS[i] * r;
+            float e = patch_sad(v_uv, mv) + BIAS[lvl];
+            if (e < best_err) {
+                best_err = e;
+                best_mv = mv;
+            }
+        }
     }
 
-    // Level 2: Medium refinement (+/- 2.0 texels)
-    vec2 base2 = best_mv;
-    vec2 r2 = px * 2.0;
-    for (int i = 0; i < 8; i++) {
-        vec2 mv = base2 + DIRS[i] * r2;
-        float e = patch_sad(v_uv, mv) + 0.004;
-        if (e < best_err) { best_err = e; best_mv = mv; }
-    }
+    // Parabolic sub-pixel refinement (0.1-texel precision -> silky smooth motion!)
+    vec2 sub = px * 0.5;
+    float ex_neg = patch_sad(v_uv, best_mv - vec2(sub.x, 0.0));
+    float ex_pos = patch_sad(v_uv, best_mv + vec2(sub.x, 0.0));
+    float ey_neg = patch_sad(v_uv, best_mv - vec2(0.0, sub.y));
+    float ey_pos = patch_sad(v_uv, best_mv + vec2(0.0, sub.y));
+    float dx = clamp(0.5 * (ex_neg - ex_pos) / max(ex_neg - 2.0 * best_err + ex_pos, 0.002), -0.5, 0.5);
+    float dy = clamp(0.5 * (ey_neg - ey_pos) / max(ey_neg - 2.0 * best_err + ey_pos, 0.002), -0.5, 0.5);
+    best_mv += vec2(dx * sub.x, dy * sub.y);
 
-    // Level 3: Sub-block refinement (+/- 0.75 texels)
-    vec2 base3 = best_mv;
-    vec2 r3 = px * 0.75;
-    for (int i = 0; i < 8; i++) {
-        vec2 mv = base3 + DIRS[i] * r3;
-        float e = patch_sad(v_uv, mv) + 0.001;
-        if (e < best_err) { best_err = e; best_mv = mv; }
-    }
-
-    float conf = clamp(1.0 - smoothstep(0.06, 0.28, best_err), 0.0, 1.0);
-    out_mv = vec4(best_mv * conf, conf, zero_err);
+    // NEVER damp/scale best_mv by confidence (half-scaling MVs causes double-vision ghosting!)
+    out_mv = vec4(best_mv, best_err, zero_err);
 }

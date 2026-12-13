@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use ve_diag::{KLevel, klog};
 use ve_media::{
     AudioPlayer, AudioStats, DecodedVideoFrame, ExportFxParams, ExportManager, ExportRequest,
-    VideoPlayer, VpuStats,
+    ExportSegment, VideoPlayer, VpuStats,
 };
 
 pub const MAX_UI_QUADS: usize = 512;
@@ -631,19 +631,42 @@ impl TimelineState {
         bitrate_mbps: u32,
         include_audio: bool,
     ) -> String {
-        let (fx, trim_in_sec, clip_dur_sec) = if let Ok(mut g) = self.doc.lock() {
-            // Pause live timeline preview during export so VPU & GPU have 0% preview contention
+        let (fx, segments) = if let Ok(mut g) = self.doc.lock() {
             g.playing = false;
-            let sel = g
-                .selected_id
-                .and_then(|sid| g.clips.iter().find(|c| c.id == sid))
-                .or_else(|| g.clips.first());
-            match sel {
-                Some(c) => (g.fx, c.trim_in_sec, c.duration_sec),
-                None => (g.fx, 0.0, 0.0),
+            // Collect ALL non-muted video clips across the entire timeline in chronological order!
+            let mut vclips: Vec<&TimelineClip> = g
+                .clips
+                .iter()
+                .filter(|c| {
+                    g.tracks
+                        .iter()
+                        .find(|t| t.id == c.track_id)
+                        .is_some_and(|t| t.kind == TrackKind::Video && !t.muted)
+                })
+                .collect();
+            vclips.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+
+            let mut segs: Vec<ExportSegment> = Vec::new();
+            for c in &vclips {
+                let s_in = (c.trim_in_sec.max(0.0) * 1_000_000.0).round() as i64;
+                let s_out = ((c.trim_in_sec + c.duration_sec).max(0.05) * 1_000_000.0).round() as i64;
+                if let Some(last) = segs.last_mut() {
+                    // Coalesce contiguous splits into 1 seamless segment (zero seek overhead!)
+                    if (s_in - last.src_out_us).abs() <= 50_000 && s_out > last.src_out_us {
+                        last.src_out_us = s_out;
+                        continue;
+                    }
+                }
+                segs.push(ExportSegment { src_in_us: s_in, src_out_us: s_out });
             }
+            klog::log(
+                KLevel::Info,
+                "EXPORT",
+                &format!("Sequence Export Plan: {} timeline clips -> {} merged segments", vclips.len(), segs.len()),
+            );
+            (g.fx, segs)
         } else {
-            (FxParams::default(), 0.0, 0.0)
+            (FxParams::default(), Vec::new())
         };
         let req = ExportRequest {
             codec_hevc,
@@ -651,8 +674,7 @@ impl TimelineState {
             target_fps,
             bitrate_mbps,
             include_audio,
-            trim_in_sec,
-            clip_dur_sec,
+            segments,
             fx: ExportFxParams {
                 exposure: fx.exposure,
                 contrast: fx.contrast,

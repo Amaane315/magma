@@ -33,6 +33,18 @@ pub struct ExportFxParams {
     pub packed_wheels: [u32; 4],
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ExportSegment {
+    pub src_in_us: i64,
+    pub src_out_us: i64,
+}
+
+struct ExportFrameItem {
+    frame: Arc<DecodedVideoFrame>,
+    tl_pts_us: i64,
+    is_cut: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExportRequest {
     pub codec_hevc: bool,
@@ -40,8 +52,7 @@ pub struct ExportRequest {
     pub target_fps: u32,
     pub bitrate_mbps: u32,
     pub include_audio: bool,
-    pub trim_in_sec: f32,
-    pub clip_dur_sec: f32,
+    pub segments: Vec<ExportSegment>,
     pub fx: ExportFxParams,
 }
 
@@ -441,30 +452,31 @@ fn run_export_job(
         (api.format_set_int32)(v_fmt, c"priority".as_ptr(), 0);
     }
 
-    let trim_start_us = (req.trim_in_sec.max(0.0) * 1_000_000.0) as i64;
-    let clip_dur_us = if req.clip_dur_sec > 0.25 {
-        ((req.clip_dur_sec * 1_000_000.0) as i64).min(file_dur_us.saturating_sub(trim_start_us).max(100_000))
-    } else {
-        file_dur_us.saturating_sub(trim_start_us).max(100_000)
-    };
-    let trim_end_us = trim_start_us + clip_dur_us;
-    if trim_start_us > 0 {
-        unsafe {
-            let _ = (api.extractor_seek_to)(v_ext, trim_start_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+    // Build clamped full-sequence segment list (exports ENTIRE edited timeline, NEVER just last split clip!)
+    let mut segments: Vec<ExportSegment> = Vec::new();
+    for s in &req.segments {
+        let s_in = s.src_in_us.clamp(0, file_dur_us.saturating_sub(50_000));
+        let s_out = s.src_out_us.clamp(s_in + 50_000, file_dur_us);
+        if s_out > s_in + 30_000 {
+            segments.push(ExportSegment { src_in_us: s_in, src_out_us: s_out });
         }
     }
+    if segments.is_empty() {
+        segments.push(ExportSegment { src_in_us: 0, src_out_us: file_dur_us.max(100_000) });
+    }
+    let total_tl_dur_us: i64 = segments.iter().map(|s| (s.src_out_us - s.src_in_us).max(0)).sum::<i64>().max(100_000);
 
     let (dst_w, dst_h) = compute_export_dims(src_w as u32, src_h as u32, rot_deg, req.short_side);
     let target_fps = req.target_fps.clamp(24, 120);
-    let est_total = ((clip_dur_us as f64 / 1e6) * target_fps as f64).round().max(1.0) as u64;
+    let est_total = ((total_tl_dur_us as f64 / 1e6) * target_fps as f64).round().max(1.0) as u64;
 
     klog::log(
         KLevel::Info,
         "EXPORT",
         &format!(
-            "START Exact-PTS {}x{} -> {}x{} @ {}fps {}Mbps (trim={:.2}s..{:.2}s)",
+            "START Full-Sequence {}x{} -> {}x{} @ {}fps {}Mbps ({} segs, dur={:.2}s)",
             src_w, src_h, dst_w, dst_h, target_fps, req.bitrate_mbps,
-            trim_start_us as f64 / 1e6, trim_end_us as f64 / 1e6
+            segments.len(), total_tl_dur_us as f64 / 1e6
         ),
     );
 
@@ -494,7 +506,7 @@ fn run_export_job(
     let enc_label = opened.label;
 
     // 3. Create Headless 4-Pass Vulkan Optical-Flow + Grade + NV12 Renderer
-    let vk_exp = match VulkanExportRenderer::new_headless(dst_w, dst_h) {
+    let vk_exp = match VulkanExportRenderer::new_headless(src_w.max(64) as u32, src_h.max(64) as u32, dst_w, dst_h) {
         Ok(v) => v,
         Err(e) => {
             unsafe {
@@ -594,8 +606,8 @@ fn run_export_job(
                     if m.starts_with("audio/") {
                         unsafe {
                             let _ = (api.extractor_select_track)(ae, i);
-                            if trim_start_us > 0 {
-                                let _ = (api.extractor_seek_to)(ae, trim_start_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+                            if segments[0].src_in_us > 0 {
+                                let _ = (api.extractor_seek_to)(ae, segments[0].src_in_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
                             }
                         }
                         a_ext = ae;
@@ -629,7 +641,7 @@ fn run_export_job(
     }
 
     // 7. Spawn Dedicated GPU Optical-Flow + NV12 + Encoder + Muxer Thread (Pinned Big C6|C7!)
-    let (tx, rx) = mpsc::sync_channel::<Arc<DecodedVideoFrame>>(3);
+    let (tx, rx) = mpsc::sync_channel::<ExportFrameItem>(3);
     let enc_addr = enc as usize;
     let mux_addr = muxer as usize;
     let aext_addr = a_ext as usize;
@@ -638,6 +650,7 @@ fn run_export_job(
     let status_g = Arc::clone(&status);
     let enc_lbl_g = enc_label.clone();
     let fx_copy = req.fx;
+    let aud_segs = segments.clone();
     let frame_step_us: i64 = (1_000_000 / target_fps as i64).max(8_333);
     let enc_pts_step_us: u64 = (1_000_000 / enc_cfg_fps.max(1) as u64).max(16_666);
     let frame_bytes = (enc_stride * enc_slice_h * 3) / 2;
@@ -655,6 +668,8 @@ fn run_export_job(
         let mut v_mux_track: usize = 0;
         let mut a_mux_track: Option<usize> = None;
         let mut aud_eos = aext_ptr.is_null();
+        let mut aud_seg_idx: usize = 0;
+        let mut aud_tl_off: i64 = 0;
         let mut aud_buf = vec![0u8; 64 * 1024];
         let mut pts_fifo: VecDeque<i64> = VecDeque::with_capacity(64);
         let mut last_v_pts: i64 = 0;
@@ -662,7 +677,7 @@ fn run_export_job(
         let mut written_bytes: u64 = 0;
         let mut next_out_pts_us: i64 = 0;
         let mut last_ui_ticks: u64 = 0;
-        let mut prev_frame: Option<Arc<DecodedVideoFrame>> = None;
+        let mut prev_item: Option<(Arc<DecodedVideoFrame>, i64)> = None;
         let mut render_err: Option<String> = None;
 
         let mut drain_encoder = |mux_started: &mut bool,
@@ -715,18 +730,27 @@ fn run_export_job(
                             }
                             *written_bytes = written_bytes.saturating_add(sz as u64);
                             if let Some(at) = *a_mux_track {
-                                while !*aud_eos {
+                                while !*aud_eos && aud_seg_idx < aud_segs.len() {
+                                    let aseg = aud_segs[aud_seg_idx];
                                     let raw_apts = unsafe { (api.extractor_get_sample_time)(aext_ptr) };
-                                    if raw_apts < 0 || raw_apts > trim_end_us + 200_000 {
-                                        *aud_eos = true;
-                                        break;
+                                    if raw_apts < 0 || raw_apts >= aseg.src_out_us {
+                                        aud_tl_off += (aseg.src_out_us - aseg.src_in_us).max(0);
+                                        aud_seg_idx += 1;
+                                        if aud_seg_idx >= aud_segs.len() {
+                                            *aud_eos = true;
+                                            break;
+                                        }
+                                        unsafe {
+                                            let _ = (api.extractor_seek_to)(aext_ptr, aud_segs[aud_seg_idx].src_in_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+                                        }
+                                        continue;
                                     }
-                                    if raw_apts < trim_start_us {
+                                    if raw_apts < aseg.src_in_us {
                                         unsafe { let _ = (api.extractor_advance)(aext_ptr); }
                                         continue;
                                     }
-                                    let rel_apts = raw_apts - trim_start_us;
-                                    if rel_apts > pts + 100_000 { break; }
+                                    let tl_apts = aud_tl_off + (raw_apts - aseg.src_in_us);
+                                    if tl_apts > pts + 100_000 { break; }
                                     let asz = unsafe {
                                         (api.extractor_read_sample_data)(aext_ptr, aud_buf.as_mut_ptr(), aud_buf.len())
                                     };
@@ -734,7 +758,7 @@ fn run_export_job(
                                     let ai = AMediaCodecBufferInfo {
                                         offset: 0,
                                         size: asz as i32,
-                                        presentation_time_us: rel_apts,
+                                        presentation_time_us: tl_apts,
                                         flags: 0,
                                     };
                                     unsafe {
@@ -801,17 +825,21 @@ fn run_export_job(
             Ok(())
         };
 
-        while let Ok(curr) = rx.recv() {
+        while let Ok(item) = rx.recv() {
             if cancel_g.load(Ordering::Relaxed) || render_err.is_some() {
                 break;
             }
-            let curr_rel_pts = (curr.pts_us - trim_start_us).max(0);
-            if let Some(ref prev) = prev_frame {
-                let prev_rel_pts = (prev.pts_us - trim_start_us).max(0);
-                let span = (curr_rel_pts - prev_rel_pts).max(1);
+            let curr = item.frame;
+            let curr_tl_pts = item.tl_pts_us;
+            if item.is_cut {
+                // Never Optical-Flow across a hard edit cut!
+                prev_item = None;
+            }
+            if let Some((ref prev, prev_tl_pts)) = prev_item {
+                let span = (curr_tl_pts - prev_tl_pts).max(1);
                 let mut emitted = 0u32;
-                while next_out_pts_us <= curr_rel_pts + (frame_step_us / 3) && emitted < 6 {
-                    let t = ((next_out_pts_us - prev_rel_pts) as f32 / span as f32).clamp(0.0, 1.0);
+                while next_out_pts_us <= curr_tl_pts + (frame_step_us / 3) && emitted < 6 {
+                    let t = ((next_out_pts_us - prev_tl_pts) as f32 / span as f32).clamp(0.0, 1.0);
                     let res = submit_one(
                         &mut vk,
                         prev,
@@ -834,12 +862,13 @@ fn run_export_job(
                     if cancel_g.load(Ordering::Relaxed) { break; }
                 }
             } else {
+                let out_pts = next_out_pts_us.max(curr_tl_pts);
                 let res = submit_one(
                     &mut vk,
                     &curr,
                     &curr,
                     1.0,
-                    0,
+                    out_pts,
                     enc_frames,
                     &mut pts_fifo,
                     &mut |pf, to| {
@@ -850,16 +879,16 @@ fn run_export_job(
                     render_err = Some(e);
                     break;
                 }
-                next_out_pts_us = frame_step_us;
+                next_out_pts_us = out_pts + frame_step_us;
                 enc_frames += 1;
             }
-            prev_frame = Some(curr);
+            prev_item = Some((curr, curr_tl_pts));
 
             let now_t = read_ticks();
             if enc_frames == 1 || ticks_to_ns(now_t.saturating_sub(last_ui_ticks)) >= 200_000_000 {
                 last_ui_ticks = now_t;
                 let elapsed = ticks_to_ns(now_t.saturating_sub(t0)) as f32 / 1e9;
-                let pct = ((curr_rel_pts * 100) / clip_dur_us.max(1)).clamp(1, 99) as u8;
+                let pct = ((curr_tl_pts * 100) / total_tl_dur_us.max(1)).clamp(1, 99) as u8;
                 if let Ok(mut g) = status_g.lock() {
                     g.pct = pct;
                     g.frames_done = enc_frames;
@@ -875,7 +904,7 @@ fn run_export_job(
             }
         }
 
-        drop(prev_frame);
+        drop(prev_item);
         if render_err.is_none() && !cancel_g.load(Ordering::Relaxed) {
             for _ in 0..30 {
                 let ein = unsafe { (api.codec_dequeue_input_buffer)(enc_ptr, 10_000) };
@@ -903,10 +932,19 @@ fn run_export_job(
             }
             if mux_started {
                 if let Some(at) = a_mux_track {
-                    while !aud_eos {
+                    while !aud_eos && aud_seg_idx < aud_segs.len() {
+                        let aseg = aud_segs[aud_seg_idx];
                         let raw_apts = unsafe { (api.extractor_get_sample_time)(aext_ptr) };
-                        if raw_apts < 0 || raw_apts > trim_end_us + 200_000 { break; }
-                        if raw_apts < trim_start_us {
+                        if raw_apts < 0 || raw_apts >= aseg.src_out_us {
+                            aud_tl_off += (aseg.src_out_us - aseg.src_in_us).max(0);
+                            aud_seg_idx += 1;
+                            if aud_seg_idx >= aud_segs.len() { break; }
+                            unsafe {
+                                let _ = (api.extractor_seek_to)(aext_ptr, aud_segs[aud_seg_idx].src_in_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+                            }
+                            continue;
+                        }
+                        if raw_apts < aseg.src_in_us {
                             unsafe { let _ = (api.extractor_advance)(aext_ptr); }
                             continue;
                         }
@@ -915,7 +953,7 @@ fn run_export_job(
                         let ai = AMediaCodecBufferInfo {
                             offset: 0,
                             size: asz as i32,
-                            presentation_time_us: raw_apts - trim_start_us,
+                            presentation_time_us: aud_tl_off + (raw_apts - aseg.src_in_us),
                             flags: 0,
                         };
                         unsafe {
@@ -933,82 +971,102 @@ fn run_export_job(
         }
     });
 
-    // 8. Dedicated Fast Source Decoder Thread (All-8 CPU cores)
-    let mut dec_in_eos = false;
-    let mut dec_out_eos = false;
+    // 8. Dedicated Fast Multi-Segment Sequence Decoder Loop (All-8 CPU cores)
     let mut d_info = AMediaCodecBufferInfo::default();
-    let mut last_sent_pts: i64 = -100_000;
     let min_src_step_us: i64 = if target_fps < 45 { (frame_step_us * 7) / 10 } else { 0 };
+    let mut tl_offset_us: i64 = 0;
 
-    while !dec_out_eos && !cancel.load(Ordering::Relaxed) {
-        for _ in 0..10 {
-            if dec_in_eos { break; }
-            let in_idx = unsafe { (api.codec_dequeue_input_buffer)(dec, 0) };
-            if in_idx < 0 { break; }
-            let mut cap = 0usize;
-            let ptr = unsafe { (api.codec_get_input_buffer)(dec, in_idx as usize, &mut cap) };
-            if ptr.is_null() || cap == 0 { break; }
-            let sample_pts = unsafe { (api.extractor_get_sample_time)(v_ext) };
-            let sz = if sample_pts > trim_end_us + 200_000 {
-                -1
-            } else {
-                unsafe { (api.extractor_read_sample_data)(v_ext, ptr, cap) }
-            };
-            if sz < 0 {
-                dec_in_eos = true;
-                unsafe {
-                    let _ = (api.codec_queue_input_buffer)(
-                        dec,
-                        in_idx as usize,
-                        0,
-                        0,
-                        0,
-                        AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
-                    );
-                }
-                break;
-            }
+    'seg_loop: for (seg_idx, seg) in segments.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) { break; }
+        if seg_idx > 0 || seg.src_in_us > 0 {
             unsafe {
-                let _ = (api.codec_queue_input_buffer)(dec, in_idx as usize, 0, sz as usize, sample_pts.max(0) as u64, 0);
-                let _ = (api.extractor_advance)(v_ext);
+                let _ = (api.codec_flush)(dec);
+                let _ = (api.extractor_seek_to)(v_ext, seg.src_in_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
             }
         }
+        let mut dec_in_eos = false;
+        let mut dec_out_eos = false;
+        let mut last_sent_pts: i64 = -100_000;
+        let mut first_in_seg = true;
 
-        let out_idx = unsafe { (api.codec_dequeue_output_buffer)(dec, &mut d_info, 1_500) };
-        if out_idx >= 0 {
-            let is_eos = (d_info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
-            let pts = d_info.presentation_time_us;
-            let in_trim = pts + 16_000 >= trim_start_us && pts <= trim_end_us + 16_000;
-            let keep = in_trim
-                && d_info.size > 0
-                && (min_src_step_us == 0 || pts - last_sent_pts >= min_src_step_us || last_sent_pts < 0);
-
-            unsafe { let _ = (api.codec_release_output_buffer)(dec, out_idx as usize, keep); }
-            if keep {
-                let mut img: *mut c_void = core::ptr::null_mut();
-                for spin in 0..20 {
-                    if cancel.load(Ordering::Relaxed) { break; }
-                    if unsafe { (api.image_reader_acquire_next_image)(reader, &mut img) } == 0 && !img.is_null() {
-                        break;
+        while !dec_out_eos && !cancel.load(Ordering::Relaxed) {
+            for _ in 0..10 {
+                if dec_in_eos { break; }
+                let in_idx = unsafe { (api.codec_dequeue_input_buffer)(dec, 0) };
+                if in_idx < 0 { break; }
+                let mut cap = 0usize;
+                let ptr = unsafe { (api.codec_get_input_buffer)(dec, in_idx as usize, &mut cap) };
+                if ptr.is_null() || cap == 0 { break; }
+                let sample_pts = unsafe { (api.extractor_get_sample_time)(v_ext) };
+                let sz = if sample_pts > seg.src_out_us + 200_000 {
+                    -1
+                } else {
+                    unsafe { (api.extractor_read_sample_data)(v_ext, ptr, cap) }
+                };
+                if sz < 0 {
+                    dec_in_eos = true;
+                    unsafe {
+                        let _ = (api.codec_queue_input_buffer)(
+                            dec,
+                            in_idx as usize,
+                            0,
+                            0,
+                            0,
+                            AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
+                        );
                     }
-                    if spin < 3 { std::hint::spin_loop(); }
-                    else { std::thread::sleep(std::time::Duration::from_micros(250)); }
+                    break;
                 }
-                if !img.is_null() {
-                    if let Some(df) = DecodedVideoFrame::from_aimage(
-                        api, img, 1, pts, src_w.max(64) as u32, src_h.max(64) as u32, rot_deg, dec_is_sw,
-                    ) {
-                        last_sent_pts = pts;
-                        if tx.send(Arc::new(df)).is_err() { break; }
-                    } else {
-                        unsafe { (api.image_delete)(img) };
-                    }
+                unsafe {
+                    let _ = (api.codec_queue_input_buffer)(dec, in_idx as usize, 0, sz as usize, sample_pts.max(0) as u64, 0);
+                    let _ = (api.extractor_advance)(v_ext);
                 }
             }
-            if is_eos || pts > trim_end_us + 50_000 { dec_out_eos = true; }
-        } else if out_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER && dec_in_eos {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+
+            let out_idx = unsafe { (api.codec_dequeue_output_buffer)(dec, &mut d_info, 1_500) };
+            if out_idx >= 0 {
+                let is_eos = (d_info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+                let pts = d_info.presentation_time_us;
+                let in_seg = pts + 12_000 >= seg.src_in_us && pts <= seg.src_out_us + 12_000;
+                let keep = in_seg
+                    && d_info.size > 0
+                    && (min_src_step_us == 0 || pts - last_sent_pts >= min_src_step_us || last_sent_pts < 0);
+
+                unsafe { let _ = (api.codec_release_output_buffer)(dec, out_idx as usize, keep); }
+                if keep {
+                    let mut img: *mut c_void = core::ptr::null_mut();
+                    for spin in 0..20 {
+                        if cancel.load(Ordering::Relaxed) { break; }
+                        if unsafe { (api.image_reader_acquire_next_image)(reader, &mut img) } == 0 && !img.is_null() {
+                            break;
+                        }
+                        if spin < 3 { std::hint::spin_loop(); }
+                        else { std::thread::sleep(std::time::Duration::from_micros(250)); }
+                    }
+                    if !img.is_null() {
+                        if let Some(df) = DecodedVideoFrame::from_aimage(
+                            api, img, 1, pts, src_w.max(64) as u32, src_h.max(64) as u32, rot_deg, dec_is_sw,
+                        ) {
+                            last_sent_pts = pts;
+                            let tl_pts = tl_offset_us + (pts - seg.src_in_us).max(0);
+                            let item = ExportFrameItem {
+                                frame: Arc::new(df),
+                                tl_pts_us: tl_pts,
+                                is_cut: first_in_seg && seg_idx > 0,
+                            };
+                            first_in_seg = false;
+                            if tx.send(item).is_err() { break 'seg_loop; }
+                        } else {
+                            unsafe { (api.image_delete)(img) };
+                        }
+                    }
+                }
+                if is_eos || pts > seg.src_out_us + 40_000 { dec_out_eos = true; }
+            } else if out_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER && dec_in_eos {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
         }
+        tl_offset_us += (seg.src_out_us - seg.src_in_us).max(0);
     }
 
     drop(tx);

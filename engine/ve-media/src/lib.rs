@@ -8,4 +8,4 @@ pub mod vk_scaler;
 
 pub use audio::{AudioPlayer, AudioStats};
 pub use decoder::{DecodedVideoFrame, VideoPlayer, VpuStats};
-pub use exporter::{ExportFxParams, ExportManager, ExportRequest, ExportStatus};
+pub use exporter::{ExportFxParams, ExportManager, ExportRequest, ExportSegment, ExportStatus};

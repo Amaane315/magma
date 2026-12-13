@@ -33,18 +33,7 @@ mediump vec3 fix_bt709_uv_swap(mediump vec3 c) {
     ), 0.0, 1.0);
 }
 
-mediump vec3 sample_curr_sharp(vec2 uv, vec2 max_uv, vec2 step_uv, mediump float sharpness) {
-    vec2 lo = vec2(0.001);
-    vec2 hi = max(max_uv - vec2(0.001), lo);
-    mediump vec3 c = texture(u_curr, clamp(uv, lo, hi)).rgb;
-    if (sharpness <= 0.02) {
-        return c;
-    }
-    mediump vec3 n = texture(u_curr, clamp(uv + vec2(0.0, -step_uv.y), lo, hi)).rgb;
-    mediump vec3 s = texture(u_curr, clamp(uv + vec2(0.0,  step_uv.y), lo, hi)).rgb;
-    mediump vec3 w = texture(u_curr, clamp(uv + vec2(-step_uv.x, 0.0), lo, hi)).rgb;
-    mediump vec3 e = texture(u_curr, clamp(uv + vec2( step_uv.x, 0.0), lo, hi)).rgb;
-
+mediump vec3 cas_filter(mediump vec3 c, mediump vec3 n, mediump vec3 s, mediump vec3 w, mediump vec3 e, mediump float sharpness) {
     mediump float lc = luma709(c);
     mediump float mn = min(lc, min(min(luma709(n), luma709(s)), min(luma709(w), luma709(e))));
     mediump float mx = max(lc, max(max(luma709(n), luma709(s)), max(luma709(w), luma709(e))));
@@ -53,27 +42,53 @@ mediump vec3 sample_curr_sharp(vec2 uv, vec2 max_uv, vec2 step_uv, mediump float
     return clamp((c + (n + s + w + e) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);
 }
 
+mediump vec3 sample_prev_sharp(vec2 uv, vec2 max_uv, vec2 step_uv, mediump float sharpness) {
+    vec2 lo = vec2(0.001);
+    vec2 hi = max(max_uv - vec2(0.001), lo);
+    mediump vec3 c = texture(u_prev, clamp(uv, lo, hi)).rgb;
+    if (sharpness <= 0.02) return c;
+    return cas_filter(
+        c,
+        texture(u_prev, clamp(uv + vec2(0.0, -step_uv.y), lo, hi)).rgb,
+        texture(u_prev, clamp(uv + vec2(0.0,  step_uv.y), lo, hi)).rgb,
+        texture(u_prev, clamp(uv + vec2(-step_uv.x, 0.0), lo, hi)).rgb,
+        texture(u_prev, clamp(uv + vec2( step_uv.x, 0.0), lo, hi)).rgb,
+        sharpness
+    );
+}
+
+mediump vec3 sample_curr_sharp(vec2 uv, vec2 max_uv, vec2 step_uv, mediump float sharpness) {
+    vec2 lo = vec2(0.001);
+    vec2 hi = max(max_uv - vec2(0.001), lo);
+    mediump vec3 c = texture(u_curr, clamp(uv, lo, hi)).rgb;
+    if (sharpness <= 0.02) return c;
+    return cas_filter(
+        c,
+        texture(u_curr, clamp(uv + vec2(0.0, -step_uv.y), lo, hi)).rgb,
+        texture(u_curr, clamp(uv + vec2(0.0,  step_uv.y), lo, hi)).rgb,
+        texture(u_curr, clamp(uv + vec2(-step_uv.x, 0.0), lo, hi)).rgb,
+        texture(u_curr, clamp(uv + vec2( step_uv.x, 0.0), lo, hi)).rgb,
+        sharpness
+    );
+}
+
 mediump vec3 aces_filmic(mediump vec3 x) {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
 mediump vec3 apply_davinci_primaries(mediump vec3 col, uvec4 wheels) {
-    if ((wheels.x | wheels.y | wheels.z | wheels.w) == 0u) {
-        return col;
-    }
+    if ((wheels.x | wheels.y | wheels.z | wheels.w) == 0u) return col;
     mediump vec4 lift = unpackSnorm4x8(wheels.x);
     mediump vec4 gamma = unpackSnorm4x8(wheels.y);
     mediump vec4 gain = unpackSnorm4x8(wheels.z);
     mediump vec4 offset = unpackSnorm4x8(wheels.w);
 
-    mediump vec3 g_mul = max(vec3(1.0) + gain.rgb * 0.65 + vec3(gain.w * 0.65), vec3(0.10));
-    col *= g_mul;
+    col *= max(vec3(1.0) + gain.rgb * 0.65 + vec3(gain.w * 0.65), vec3(0.10));
     mediump vec3 l_val = lift.rgb * 0.32 + vec3(lift.w * 0.32);
     col = col * (vec3(1.0) - l_val) + l_val;
     col += offset.rgb * 0.28 + vec3(offset.w * 0.28);
     mediump vec3 gam_exp = clamp(vec3(1.0) - (gamma.rgb * 0.55 + vec3(gamma.w * 0.55)), vec3(0.25), vec3(3.0));
-    col = pow(max(col, vec3(0.0)), gam_exp);
-    return clamp(col, 0.0, 1.0);
+    return clamp(pow(max(col, vec3(0.0)), gam_exp), 0.0, 1.0);
 }
 
 mediump vec3 apply_lut(mediump vec3 col, int lut_id) {
@@ -126,8 +141,12 @@ void main() {
 
     mediump float bt = pc.fx_xform.w;
     mediump vec3 col;
-    if (bt > 0.03 && bt < 0.97) {
-        // Coherent bilinearly-interpolated Motion Vector from 160x90 smoothed MV pyramid!
+    if (bt <= 0.03) {
+        // EXACT FIX: bt near 0 MUST sample u_prev (fixes forward-backward stutter!)
+        col = sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+    } else if (bt >= 0.97) {
+        col = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+    } else {
         vec4 mv_data = texture(u_mv_smooth, clamp(ruv, vec2(0.002), vec2(0.998)));
         vec2 mv = mv_data.xy;
         vec2 lo = vec2(0.001);
@@ -138,13 +157,11 @@ void main() {
         mediump vec3 wp = texture(u_prev, uv_p).rgb;
         mediump vec3 wc = texture(u_curr, uv_c).rgb;
 
-        // Only snap on hard scene cuts (>0.42); normal motion uses clean smooth bidirectional warp!
-        mediump float diff = dot(abs(wp - wc), vec3(0.3333));
-        mediump float cut = smoothstep(0.36, 0.56, diff);
-        mediump float w_mix = mix(bt, (bt < 0.5) ? 0.0 : 1.0, cut);
-        col = mix(wp, wc, w_mix);
-    } else {
-        col = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+        // Tight photometric consistency check: clean match -> smooth warp; disocclusion -> sharp bias
+        mediump float warp_err = length(wp - wc);
+        mediump float occ = smoothstep(0.14, 0.34, warp_err);
+        mediump float s_bt = smoothstep(0.30, 0.70, bt);
+        col = mix(wp, wc, mix(bt, s_bt, occ));
     }
 
     if (pc.fx_geom.w > 0.5) {
