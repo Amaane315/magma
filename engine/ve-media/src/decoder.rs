@@ -572,8 +572,9 @@ impl ActivePipeline {
                 if has_data {
                     self.last_pts_us = pts;
                 }
+                // Tight 14ms tolerance keeps true 60fps cadence (prevents 30fps frame-skipping!)
                 let render = has_data
-                    && (pts + 28_000 >= clamped || eos || (self.is_sw_fallback && dropped >= 3));
+                    && (pts + 14_000 >= clamped || eos || (self.is_sw_fallback && dropped >= 3));
                 unsafe {
                     let _ = (self.api.codec_release_output_buffer)(
                         self.codec,
@@ -787,7 +788,7 @@ impl VideoPlayer {
                             st.last_decode_ms = seek_ms;
                         }
                     }
-                } else if delta_us >= 12_000 {
+                } else if delta_us >= 6_000 {
                     let (frame, dec_ms, dropped) = pipe.step_forward(target_us);
                     if let Some(f) = frame {
                         if let Ok(mut lf) = sh.latest_frame.lock() {
@@ -804,7 +805,7 @@ impl VideoPlayer {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                 } else {
-                    std::thread::sleep(std::time::Duration::from_millis(3));
+                    std::thread::sleep(std::time::Duration::from_millis(if playing { 1 } else { 4 }));
                 }
 
                 let now = read_ticks();
@@ -892,7 +893,7 @@ impl VideoPlayer {
                 }
                 let cached_path = PathBuf::from(dir)
                     .join("magma_tmp")
-                    .join(format!("pxy_{}_{:08x}.mp4", st.st_size, h & 0xffff_ffff));
+                    .join(format!("pxy60_{}_{:08x}.mp4", st.st_size, h & 0xffff_ffff));
 
                 if let Ok(meta) = std::fs::metadata(&cached_path) {
                     if meta.len() > 16_384 {

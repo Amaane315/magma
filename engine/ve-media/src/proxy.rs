@@ -305,10 +305,10 @@ fn try_open_surface_encoder(
         (api.format_set_int32)(efmt, c"width".as_ptr(), dst_w as i32);
         (api.format_set_int32)(efmt, c"height".as_ptr(), dst_h as i32);
         (api.format_set_int32)(efmt, c"color-format".as_ptr(), COLOR_FORMAT_SURFACE);
-        // Compensate wall-clock surface interval (~3x slower than 30fps on 4K SW) + CBR mode -> ~6-8MB proxy
-        (api.format_set_int32)(efmt, c"bitrate".as_ptr(), 1_400_000);
+        // Native 60fps 540p HW Proxy (same CPU decode cost, 2x smoother 60fps editor playback!)
+        (api.format_set_int32)(efmt, c"bitrate".as_ptr(), 2_200_000);
         (api.format_set_int32)(efmt, c"bitrate-mode".as_ptr(), 2);
-        (api.format_set_int32)(efmt, c"frame-rate".as_ptr(), 30);
+        (api.format_set_int32)(efmt, c"frame-rate".as_ptr(), 60);
         (api.format_set_int32)(efmt, c"i-frame-interval".as_ptr(), 1);
         (api.format_set_int32)(efmt, c"max-bframes".as_ptr(), 0);
         (api.format_set_int32)(efmt, c"operating-rate".as_ptr(), 1000);
@@ -916,9 +916,10 @@ fn encode_segment_to_pkt_file(
             let is_eos = (d_info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
             let pts = d_info.presentation_time_us;
             let in_window = pts >= start_us && (end_us <= 0 || pts < end_us);
+            // Preserve up to 60fps natively (~15ms threshold instead of dropping to 30fps!)
             let keep = in_window
                 && d_info.size > 0
-                && (pts - last_kept_pts >= 31_000 || kept_count == 0);
+                && (pts - last_kept_pts >= 15_000 || kept_count == 0);
 
             unsafe {
                 let _ = (api.codec_release_output_buffer)(dec, out_idx as usize, keep);
@@ -1269,7 +1270,7 @@ where
     let (src_w, src_h, rot_deg, dur_us, chunk0_end, mid_split) =
         find_progressive_splits_us(api, src_fd0, file_size);
     let (dst_w, dst_h) = compute_turbo_proxy_dims(src_w as u32, src_h as u32);
-    let est_frames = ((dur_us as f64 / 1e6) * 30.0).max(10.0) as u64;
+    let est_frames = ((dur_us as f64 / 1e6) * 60.0).max(10.0) as u64;
     let shared_done = Arc::new(AtomicU64::new(0));
     progress_pct.store(1, Ordering::Relaxed);
 

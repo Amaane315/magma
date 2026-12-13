@@ -4,6 +4,7 @@ precision mediump int;
 
 layout(set = 0, binding = 0) uniform sampler2D u_prev;
 layout(set = 0, binding = 1) uniform sampler2D u_curr;
+layout(set = 0, binding = 2) uniform sampler2D u_mv_smooth;
 
 layout(push_constant) uniform ExportPush {
     vec4 uv_crop;    // u_scale, v_scale, fit_x, fit_y
@@ -50,71 +51,6 @@ mediump vec3 sample_curr_sharp(vec2 uv, vec2 max_uv, vec2 step_uv, mediump float
     mediump float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 0.001), 0.0, 1.0));
     mediump float wt = amp * (-1.0 / mix(8.0, 4.6, sharpness));
     return clamp((c + (n + s + w + e) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);
-}
-
-// Fast 2-Level Bidirectional Optical Flow + Occlusion Rejection (Adreno 619 FP16 Optimized)
-// Uses full RGB SAD + 8 coarse + 4 fine directional candidates + photometric disocclusion gate
-mediump vec3 sample_optical_flow(vec2 uv, vec2 max_uv, mediump float t) {
-    vec2 lo = vec2(0.001);
-    vec2 hi = max(max_uv - vec2(0.001), lo);
-
-    const vec2 COARSE[8] = vec2[](
-        vec2( 1.0,  0.0), vec2(-1.0,  0.0), vec2( 0.0,  1.0), vec2( 0.0, -1.0),
-        vec2( 0.707,  0.707), vec2(-0.707,  0.707), vec2( 0.707, -0.707), vec2(-0.707, -0.707)
-    );
-    const vec2 FINE[4] = vec2[](
-        vec2( 1.0,  0.0), vec2(-1.0,  0.0), vec2( 0.0,  1.0), vec2( 0.0, -1.0)
-    );
-
-    mediump vec3 p0 = texture(u_prev, clamp(uv, lo, hi)).rgb;
-    mediump vec3 c0 = texture(u_curr, clamp(uv, lo, hi)).rgb;
-    mediump float zero_err = dot(abs(p0 - c0), vec3(0.3333));
-
-    // Early out on static background pixels (saves ~60% GPU bandwidth on anime/talking-head shots!)
-    if (zero_err < 0.015) {
-        return mix(p0, c0, t);
-    }
-
-    vec2 best_mv = vec2(0.0);
-    mediump float best_err = zero_err;
-
-    // Level 1: Coarse motion search (radius = 1.4% of frame)
-    vec2 r1 = max_uv * 0.014;
-    for (int i = 0; i < 8; i++) {
-        vec2 mv = COARSE[i] * r1;
-        mediump vec3 p1 = texture(u_prev, clamp(uv - mv * t, lo, hi)).rgb;
-        mediump vec3 c1 = texture(u_curr, clamp(uv + mv * (1.0 - t), lo, hi)).rgb;
-        mediump float err = dot(abs(p1 - c1), vec3(0.3333)) + 0.006;
-        if (err < best_err) {
-            best_err = err;
-            best_mv = mv;
-        }
-    }
-
-    // Level 2: Fine sub-block refinement (radius = 0.45% of frame)
-    vec2 r2 = max_uv * 0.0045;
-    vec2 base_mv = best_mv;
-    for (int i = 0; i < 4; i++) {
-        vec2 mv = base_mv + FINE[i] * r2;
-        mediump vec3 p2 = texture(u_prev, clamp(uv - mv * t, lo, hi)).rgb;
-        mediump vec3 c2 = texture(u_curr, clamp(uv + mv * (1.0 - t), lo, hi)).rgb;
-        mediump float err = dot(abs(p2 - c2), vec3(0.3333)) + 0.002;
-        if (err < best_err) {
-            best_err = err;
-            best_mv = mv;
-        }
-    }
-
-    mediump vec3 wp = texture(u_prev, clamp(uv - best_mv * t, lo, hi)).rgb;
-    mediump vec3 wc = texture(u_curr, clamp(uv + best_mv * (1.0 - t), lo, hi)).rgb;
-    mediump float match_diff = dot(abs(wp - wc), vec3(0.3333));
-
-    // Occlusion / Scene-Cut Gate:
-    // Clean motion match -> smooth motion-compensated warp blend (zero double-edge ghosting!)
-    // High occlusion/cut -> crisp bias toward nearest true frame (eliminates muddy ghost crossfade)
-    mediump float occ = smoothstep(0.14, 0.34, match_diff);
-    mediump float w_blend = mix(t, step(0.5, t), occ);
-    return mix(wp, wc, w_blend);
 }
 
 mediump vec3 aces_filmic(mediump vec3 x) {
@@ -191,7 +127,22 @@ void main() {
     mediump float bt = pc.fx_xform.w;
     mediump vec3 col;
     if (bt > 0.03 && bt < 0.97) {
-        col = sample_optical_flow(sample_uv, pc.uv_crop.xy, bt);
+        // Coherent bilinearly-interpolated Motion Vector from 160x90 smoothed MV pyramid!
+        vec4 mv_data = texture(u_mv_smooth, clamp(ruv, vec2(0.002), vec2(0.998)));
+        vec2 mv = mv_data.xy;
+        vec2 lo = vec2(0.001);
+        vec2 hi = max(pc.uv_crop.xy - vec2(0.001), lo);
+
+        vec2 uv_p = clamp((ruv - mv * bt) * pc.uv_crop.xy, lo, hi);
+        vec2 uv_c = clamp((ruv + mv * (1.0 - bt)) * pc.uv_crop.xy, lo, hi);
+        mediump vec3 wp = texture(u_prev, uv_p).rgb;
+        mediump vec3 wc = texture(u_curr, uv_c).rgb;
+
+        // Only snap on hard scene cuts (>0.42); normal motion uses clean smooth bidirectional warp!
+        mediump float diff = dot(abs(wp - wc), vec3(0.3333));
+        mediump float cut = smoothstep(0.36, 0.56, diff);
+        mediump float w_mix = mix(bt, (bt < 0.5) ? 0.0 : 1.0, cut);
+        col = mix(wp, wc, w_mix);
     } else {
         col = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
     }
