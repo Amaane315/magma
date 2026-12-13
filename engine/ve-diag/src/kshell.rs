@@ -17,7 +17,9 @@ pub fn exec_cmd(raw_cmd: &str, hud_text: &str) -> String {
                   tail [N]     - Last N raw disk flight-recorder lines\n\
                   ls           - List saved dumps & flight logs in <cache>/magma_tmp/\n\
                   cat <file>   - Read tail (80 lines) of a saved dump/log in magma_tmp/\n\
-                  rmtmp        - Delete disk logs/dumps/.pkt files (free disk space)\n\
+                  export       - Export pipeline & mux logs\n\
+                  rmtmp        - Delete disk logs/dumps/.pkt files (keep proxies)\n\
+                  rmall        - Delete ALL logs, temp files AND cached .mp4 proxies\n\
                   clear        - Clear in-memory KLOG ring & stage counters"
             .to_string();
     }
@@ -136,8 +138,22 @@ pub fn exec_cmd(raw_cmd: &str, hud_text: &str) -> String {
                 ring.into_iter().collect::<Vec<_>>().join("\n")
             )
         }
+        "export" | "exp" => {
+            let lines = flight_disk::read_filtered_tail(|l| l.contains("[EXPORT"), 50);
+            format!(
+                "{}\n=== EXPORT DISK LOGS ({}) ===\n{}",
+                klog::format_stage_summary(),
+                lines.len(),
+                if lines.is_empty() {
+                    "(no export events yet)".to_string()
+                } else {
+                    lines.join("\n")
+                }
+            )
+        }
         "ls" | "tmp" | "dumps" => flight_disk::list_tmp_files(),
         "rmtmp" | "clean" => flight_disk::wipe_tmp_logs_and_stale(),
+        "rmall" | "purge" => flight_disk::wipe_all_tmp(),
         "clear" | "cls" => {
             klog::clear();
             "In-memory KLOG ring & KTrace stage counters cleared.".to_string()

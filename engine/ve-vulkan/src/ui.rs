@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use ve_diag::{KLevel, klog};
 use ve_media::{
@@ -360,6 +360,8 @@ impl EditorDoc {
 pub struct TimelineState {
     pub mode: AtomicU32,
     pub dirty: Arc<AtomicBool>,
+    wake_mu: Mutex<()>,
+    wake_cv: Condvar,
     pub last_width: AtomicU32,
     pub last_height: AtomicU32,
     video_player: OnceLock<Arc<VideoPlayer>>,
@@ -379,6 +381,8 @@ impl TimelineState {
         Self {
             mode: AtomicU32::new(EngineMode::LiveTimeline as u32),
             dirty: Arc::new(AtomicBool::new(true)),
+            wake_mu: Mutex::new(()),
+            wake_cv: Condvar::new(),
             last_width: AtomicU32::new(2293),
             last_height: AtomicU32::new(1080),
             video_player: OnceLock::new(),
@@ -394,9 +398,26 @@ impl TimelineState {
         }
     }
 
+    #[inline]
+    pub fn notify_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+        self.wake_cv.notify_one();
+    }
+
+    pub fn wait_dirty_timeout(&self, timeout_ms: u64) {
+        if self.dirty.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(g) = self.wake_mu.lock() {
+            if !self.dirty.load(Ordering::Acquire) {
+                let _ = self.wake_cv.wait_timeout(g, std::time::Duration::from_millis(timeout_ms));
+            }
+        }
+    }
+
     pub fn set_mode(&self, mode: EngineMode) {
         self.mode.store(mode as u32, Ordering::Release);
-        self.dirty.store(true, Ordering::Release);
+        self.notify_dirty();
     }
 
     pub fn get_mode(&self) -> EngineMode {
@@ -607,7 +628,7 @@ impl TimelineState {
             };
             msg = format!("Loaded #{id} '{name}' ({width}x{height}, {dur:.1}s){pxy_note}");
         }
-        self.dirty.store(true, Ordering::Release);
+        self.notify_dirty();
         msg
     }
 
@@ -1116,10 +1137,10 @@ impl TimelineState {
                         g.redo_stack.len()
                     );
 
-                    // Part 2: Amber Premiere Timecode + Audio Meter level
+                    // Part 2: Amber Premiere Timecode + Real PCM RMS Audio VU Level
                     let tc = format!("{m:02}:{s:02}:{fr:02} / {tm:02}:{ts:02}:00");
                     let level = if g.playing && aud.active && !g.fx.audio_muted {
-                        (0.55 + 0.35 * ((ph * 9.7).sin().abs())) * g.fx.audio_gain.clamp(0.0, 1.5)
+                        aud.vu_level
                     } else {
                         0.0
                     };
@@ -1209,7 +1230,7 @@ impl TimelineState {
                 a.unload();
             }
         }
-        self.dirty.store(true, Ordering::Release);
+        self.notify_dirty();
         msg
     }
 
@@ -1234,7 +1255,7 @@ impl TimelineState {
                 if !g.clips.is_empty() {
                     g.playing = !g.playing;
                 }
-                self.dirty.store(true, Ordering::Release);
+                self.notify_dirty();
                 return;
             }
 
@@ -1251,7 +1272,7 @@ impl TimelineState {
                     g.zoom = (g.pinch_start_zoom * (dist / g.pinch_start_dist)).clamp(0.5, 6.0);
                 }
                 g.drag = DragMode::None;
-                self.dirty.store(true, Ordering::Release);
+                self.notify_dirty();
                 return;
             } else {
                 g.pinch_start_dist = 0.0;
@@ -1362,7 +1383,7 @@ impl TimelineState {
                 _ => {}
             }
         }
-        self.dirty.store(true, Ordering::Release);
+        self.notify_dirty();
     }
 
     pub fn build_quads(&self, width: f32, height: f32, out: &mut [UiQuad]) -> u32 {

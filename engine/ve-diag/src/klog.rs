@@ -55,7 +55,10 @@ impl<const N: usize> StackBuf<N> {
 impl<const N: usize> core::fmt::Write for StackBuf<N> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         let rem = N.saturating_sub(self.len);
-        let take = s.len().min(rem);
+        let mut take = s.len().min(rem);
+        while take > 0 && !s.is_char_boundary(take) {
+            take -= 1;
+        }
         self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
         self.len += take;
         Ok(())
@@ -327,7 +330,10 @@ pub fn log(level: KLevel, subsys: &str, msg: &str) {
 
     let mut buf = [0u8; MSG_CAP];
     let mb = msg.as_bytes();
-    let mlen = mb.len().min(MSG_CAP);
+    let mut mlen = mb.len().min(MSG_CAP);
+    while mlen > 0 && !msg.is_char_boundary(mlen) {
+        mlen -= 1;
+    }
     buf[..mlen].copy_from_slice(&mb[..mlen]);
 
     if let Ok(mut g) = ring().lock() {
@@ -371,6 +377,8 @@ pub fn log(level: KLevel, subsys: &str, msg: &str) {
 pub fn clear() {
     if let Ok(mut g) = ring().lock() {
         g.clear_floor_seq = g.write_seq;
+        g.warn_count = 0;
+        g.err_count = 0;
         g.stages = [StageStat::default(); MAX_STAGES];
         LIVE_SEQ.fetch_add(1, Ordering::Relaxed);
     }

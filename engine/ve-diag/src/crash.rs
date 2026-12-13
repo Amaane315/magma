@@ -1,6 +1,6 @@
 use crate::klog::{self, KLevel, StackBuf};
 use core::fmt::Write as _;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -8,15 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 static mut CRASH_PATH_BUF: [u8; 256] = [0u8; 256];
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static CRASH_COUNT: AtomicI32 = AtomicI32::new(0);
-
-unsafe fn cstr_trunc<'a>(p: *const c_char, max_len: usize) -> &'a str {
-    if p.is_null() {
-        return "?";
-    }
-    let bytes = unsafe { CStr::from_ptr(p) }.to_bytes();
-    let n = bytes.len().min(max_len);
-    core::str::from_utf8(&bytes[..n]).unwrap_or("?")
-}
 
 unsafe fn read_comm_stack(buf: &mut [u8; 32]) -> &str {
     let fd = unsafe {
@@ -45,7 +36,7 @@ unsafe fn read_comm_stack(buf: &mut [u8; 32]) -> &str {
     "?"
 }
 
-// 100% Async-Signal-Safe (zero heap allocations inside signal handler — ktrace architecture)
+// 100% Async-Signal-Safe: zero heap allocations, zero dynamic-linker locks!
 extern "C" fn crash_signal_handler(
     sig: libc::c_int,
     info: *mut libc::siginfo_t,
@@ -81,32 +72,12 @@ extern "C" fn crash_signal_handler(
                     sp = uc.uc_mcontext.sp as usize;
                 }
 
-                let mut pc_dli: libc::Dl_info = core::mem::zeroed();
-                let mut lr_dli: libc::Dl_info = core::mem::zeroed();
-                let has_pc = pc != 0 && libc::dladdr(pc as *const c_void, &mut pc_dli) != 0;
-                let has_lr = lr != 0 && libc::dladdr(lr as *const c_void, &mut lr_dli) != 0;
-                let pf = if has_pc { cstr_trunc(pc_dli.dli_fname, 80) } else { "?" };
-                let po = if has_pc && !pc_dli.dli_fbase.is_null() {
-                    pc.saturating_sub(pc_dli.dli_fbase as usize)
-                } else {
-                    0
-                };
-                let ps = if has_pc { cstr_trunc(pc_dli.dli_sname, 64) } else { "?" };
-                let lf = if has_lr { cstr_trunc(lr_dli.dli_fname, 80) } else { "?" };
-                let lo = if has_lr && !lr_dli.dli_fbase.is_null() {
-                    lr.saturating_sub(lr_dli.dli_fbase as usize)
-                } else {
-                    0
-                };
-                let ls = if has_lr { cstr_trunc(lr_dli.dli_sname, 64) } else { "?" };
-
-                let mut sb = StackBuf::<1024>::new();
+                let mut sb = StackBuf::<512>::new();
                 let _ = write!(
                     sb,
                     "=== MAGMA KTRACE CRASH BLACKBOX ===\n\
                      SIG={sig} PID={} TID={} COMM={comm} FAULT_ADDR=0x{fault_addr:x}\n\
-                     PC=0x{pc:x} ({pf}+0x{po:x} sym={ps})\n\
-                     LR=0x{lr:x} ({lf}+0x{lo:x} sym={ls}) SP=0x{sp:x}\n",
+                     PC=0x{pc:x} LR=0x{lr:x} SP=0x{sp:x}\n",
                     libc::getpid(),
                     libc::syscall(libc::SYS_gettid) as libc::c_int,
                 );
@@ -173,7 +144,7 @@ pub fn install_blackbox(cache_dir: &str) -> Option<String> {
         klog::log(
             KLevel::Info,
             "BLACKBOX",
-            "Kernel v6 ktrace blackbox active (ARM64 PC/LR/SP + dladdr + Panic hook)",
+            "Kernel v8 ktrace blackbox active (100% async-signal-safe ARM64 PC/LR/SP + Panic hook)",
         );
     }
 

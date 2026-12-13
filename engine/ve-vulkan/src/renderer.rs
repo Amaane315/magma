@@ -2,14 +2,13 @@ use crate::choreographer::ChoreographerPacer;
 use crate::ui::{MAX_UI_QUADS, TimelineState, UiPushConstants, UiQuad};
 use crate::video_pass::{VideoPushConstants, VideoVulkanPass};
 use ash::vk;
-use std::ffi::CStr;
-use ve_media::DecodedVideoFrame;
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ffi::{CStr, c_void};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use ve_diag::{FpsMonitor, FrameSample, KLevel, VideoTelemetry, klog};
 use ve_hal::adpf::{AdpfSession, current_tid};
 use ve_hal::timer::{read_ticks, ticks_to_ns};
+use ve_media::DecodedVideoFrame;
 
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
@@ -49,6 +48,186 @@ fn transform_mode_and_name(t: vk::SurfaceTransformFlagsKHR) -> (u32, &'static st
         (3, "ROTATE_270")
     } else {
         (0, "IDENTITY")
+    }
+}
+
+struct SwapchainBundle {
+    swapchain: vk::SwapchainKHR,
+    extent: vk::Extent2D,
+    logical_w: u32,
+    logical_h: u32,
+    pre_rot_mode: u32,
+    views: Vec<vk::ImageView>,
+    fbs: Vec<vk::Framebuffer>,
+    render_done_sems: Vec<vk::Semaphore>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_swapchain_bundle(
+    surface_loader: &ash::khr::surface::Instance,
+    swapchain_loader: &ash::khr::swapchain::Device,
+    device: &ash::Device,
+    pdevice: vk::PhysicalDevice,
+    surface: vk::SurfaceKHR,
+    format: vk::SurfaceFormatKHR,
+    render_pass: vk::RenderPass,
+    fallback_logical_w: u32,
+    fallback_logical_h: u32,
+    old_swapchain: vk::SwapchainKHR,
+    pinned: bool,
+) -> Result<SwapchainBundle, String> {
+    let caps = unsafe {
+        surface_loader
+            .get_physical_device_surface_capabilities(pdevice, surface)
+            .map_err(|e| format!("surface_caps err={}", e.as_raw()))?
+    };
+    let (pre_rot_mode, pre_rot_name) = transform_mode_and_name(caps.current_transform);
+
+    let (logical_w, logical_h) = if caps.current_extent.width != u32::MAX
+        && caps.current_extent.width > 0
+        && caps.current_extent.height > 0
+    {
+        (caps.current_extent.width, caps.current_extent.height)
+    } else {
+        (fallback_logical_w.max(1), fallback_logical_h.max(1))
+    };
+
+    let (raw_w, raw_h) = if pre_rot_mode == 1 || pre_rot_mode == 3 {
+        (logical_h, logical_w)
+    } else {
+        (logical_w, logical_h)
+    };
+    let extent = vk::Extent2D {
+        width: raw_w.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+        height: raw_h.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+    };
+
+    let mut image_count = caps.min_image_count.max(3);
+    if caps.max_image_count > 0 && image_count > caps.max_image_count {
+        image_count = caps.max_image_count;
+    }
+
+    let composite_alpha = if caps
+        .supported_composite_alpha
+        .contains(vk::CompositeAlphaFlagsKHR::OPAQUE)
+    {
+        vk::CompositeAlphaFlagsKHR::OPAQUE
+    } else {
+        vk::CompositeAlphaFlagsKHR::INHERIT
+    };
+
+    let swapchain_ci = vk::SwapchainCreateInfoKHR::default()
+        .surface(surface)
+        .min_image_count(image_count)
+        .image_format(format.format)
+        .image_color_space(format.color_space)
+        .image_extent(extent)
+        .image_array_layers(1)
+        .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .pre_transform(caps.current_transform)
+        .composite_alpha(composite_alpha)
+        .present_mode(vk::PresentModeKHR::FIFO)
+        .clipped(true)
+        .old_swapchain(old_swapchain);
+
+    let swapchain = unsafe {
+        swapchain_loader
+            .create_swapchain(&swapchain_ci, None)
+            .map_err(|e| format!("create_swapchain err={}", e.as_raw()))?
+    };
+    let images = unsafe {
+        swapchain_loader
+            .get_swapchain_images(swapchain)
+            .map_err(|e| format!("get_swapchain_images err={}", e.as_raw()))?
+    };
+
+    let mut views = Vec::with_capacity(images.len());
+    let mut fbs = Vec::with_capacity(images.len());
+    let mut render_done_sems = Vec::with_capacity(images.len());
+    let sem_ci = vk::SemaphoreCreateInfo::default();
+
+    for &img in &images {
+        let view_ci = vk::ImageViewCreateInfo::default()
+            .image(img)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format.format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let view = unsafe {
+            device
+                .create_image_view(&view_ci, None)
+                .map_err(|e| format!("create_image_view err={}", e.as_raw()))?
+        };
+        let att = [view];
+        let fb_ci = vk::FramebufferCreateInfo::default()
+            .render_pass(render_pass)
+            .attachments(&att)
+            .width(extent.width)
+            .height(extent.height)
+            .layers(1);
+        let fb = unsafe {
+            device
+                .create_framebuffer(&fb_ci, None)
+                .map_err(|e| format!("create_framebuffer err={}", e.as_raw()))?
+        };
+        let rsem = unsafe {
+            device
+                .create_semaphore(&sem_ci, None)
+                .map_err(|e| format!("create_semaphore err={}", e.as_raw()))?
+        };
+        views.push(view);
+        fbs.push(fb);
+        render_done_sems.push(rsem);
+    }
+
+    klog::log(
+        KLevel::Info,
+        "SWAPCHN",
+        &format!(
+            "Logical={}x{} -> Phys={}x{} x{} PreRot={} (pin={pinned}) HWC-Direct",
+            logical_w,
+            logical_h,
+            extent.width,
+            extent.height,
+            images.len(),
+            pre_rot_name
+        ),
+    );
+
+    Ok(SwapchainBundle {
+        swapchain,
+        extent,
+        logical_w,
+        logical_h,
+        pre_rot_mode,
+        views,
+        fbs,
+        render_done_sems,
+    })
+}
+
+fn destroy_swapchain_bundle(
+    swapchain_loader: &ash::khr::swapchain::Device,
+    device: &ash::Device,
+    b: SwapchainBundle,
+) {
+    unsafe {
+        for s in b.render_done_sems {
+            device.destroy_semaphore(s, None);
+        }
+        for fb in b.fbs {
+            device.destroy_framebuffer(fb, None);
+        }
+        for v in b.views {
+            device.destroy_image_view(v, None);
+        }
+        swapchain_loader.destroy_swapchain(b.swapchain, None);
     }
 }
 
@@ -193,11 +372,6 @@ pub fn run_m2_loop(
     let queue = unsafe { device.get_device_queue(q_family, 0) };
     let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
 
-    let caps = unsafe {
-        surface_loader
-            .get_physical_device_surface_capabilities(pdevice, surface)
-            .map_err(|e| format!("surface_caps err={}", e.as_raw()))?
-    };
     let formats = unsafe {
         surface_loader
             .get_physical_device_surface_formats(pdevice, surface)
@@ -208,71 +382,6 @@ pub fn run_m2_loop(
         .copied()
         .find(|f| f.format == vk::Format::R8G8B8A8_UNORM)
         .unwrap_or(formats[0]);
-
-    // True Zero-Overhead Android Pre-Rotation:
-    // Swap physical swapchain dimensions on ROTATE_90 / ROTATE_270 while UI stays logical landscape
-    let (pre_rot_mode, pre_rot_name) = transform_mode_and_name(caps.current_transform);
-    let (raw_swap_w, raw_swap_h) = if pre_rot_mode == 1 || pre_rot_mode == 3 {
-        (logical_height, logical_width)
-    } else {
-        (logical_width, logical_height)
-    };
-    let extent = vk::Extent2D {
-        width: raw_swap_w.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
-        height: raw_swap_h.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
-    };
-
-    let mut image_count = caps.min_image_count.max(3);
-    if caps.max_image_count > 0 && image_count > caps.max_image_count {
-        image_count = caps.max_image_count;
-    }
-
-    let composite_alpha = if caps
-        .supported_composite_alpha
-        .contains(vk::CompositeAlphaFlagsKHR::OPAQUE)
-    {
-        vk::CompositeAlphaFlagsKHR::OPAQUE
-    } else {
-        vk::CompositeAlphaFlagsKHR::INHERIT
-    };
-
-    let swapchain_ci = vk::SwapchainCreateInfoKHR::default()
-        .surface(surface)
-        .min_image_count(image_count)
-        .image_format(format.format)
-        .image_color_space(format.color_space)
-        .image_extent(extent)
-        .image_array_layers(1)
-        .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-        .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-        .pre_transform(caps.current_transform)
-        .composite_alpha(composite_alpha)
-        .present_mode(vk::PresentModeKHR::FIFO)
-        .clipped(true);
-
-    let swapchain = unsafe {
-        swapchain_loader
-            .create_swapchain(&swapchain_ci, None)
-            .map_err(|e| format!("create_swapchain err={}", e.as_raw()))?
-    };
-    let images = unsafe {
-        swapchain_loader
-            .get_swapchain_images(swapchain)
-            .map_err(|e| format!("get_swapchain_images err={}", e.as_raw()))?
-    };
-    klog::log(
-        KLevel::Info,
-        "SWAPCHN",
-        &format!(
-            "Logical={}x{} -> Phys={}x{} x{} PreRot={} (pin={pinned}) HWC-Direct",
-            logical_width,
-            logical_height,
-            extent.width,
-            extent.height,
-            images.len(),
-            pre_rot_name
-        ),
-    );
 
     let attachment = [vk::AttachmentDescription::default()
         .format(format.format)
@@ -298,6 +407,20 @@ pub fn run_m2_loop(
             .create_render_pass(&rp_ci, None)
             .map_err(|e| format!("create_render_pass err={}", e.as_raw()))?
     };
+
+    let mut sc = build_swapchain_bundle(
+        &surface_loader,
+        &swapchain_loader,
+        &device,
+        pdevice,
+        surface,
+        format,
+        render_pass,
+        logical_width,
+        logical_height,
+        vk::SwapchainKHR::null(),
+        pinned,
+    )?;
 
     let vert_words = bytes_to_spv_words(SDF_VERT_SPV);
     let frag_words = bytes_to_spv_words(SDF_FRAG_SPV);
@@ -374,21 +497,12 @@ pub fn run_m2_loop(
         .vertex_attribute_descriptions(&v_attrs);
     let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-    let viewports = [vk::Viewport {
-        x: 0.0,
-        y: 0.0,
-        width: extent.width as f32,
-        height: extent.height as f32,
-        min_depth: 0.0,
-        max_depth: 1.0,
-    }];
-    let scissors = [vk::Rect2D {
-        offset: vk::Offset2D { x: 0, y: 0 },
-        extent,
-    }];
     let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-        .viewports(&viewports)
-        .scissors(&scissors);
+        .viewport_count(1)
+        .scissor_count(1);
+    let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let raster = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
         .cull_mode(vk::CullModeFlags::NONE)
@@ -415,6 +529,7 @@ pub fn run_m2_loop(
         .rasterization_state(&raster)
         .multisample_state(&multisample)
         .color_blend_state(&color_blend)
+        .dynamic_state(&dynamic_state)
         .layout(pipe_layout)
         .render_pass(render_pass)
         .subpass(0)];
@@ -472,52 +587,12 @@ pub fn run_m2_loop(
     klog::log(
         KLevel::Info,
         "SDF-UI",
-        &format!("Magma Studio 1-Draw-Call Pipeline ready | InstBuf={}KB | PC={}B", total_vbuf_bytes / 1024, core::mem::size_of::<UiPushConstants>()),
+        &format!(
+            "Magma Studio 1-Draw-Call Pipeline ready | InstBuf={}KB | PC={}B",
+            total_vbuf_bytes / 1024,
+            core::mem::size_of::<UiPushConstants>()
+        ),
     );
-
-    let mut views = Vec::with_capacity(images.len());
-    let mut fbs = Vec::with_capacity(images.len());
-    let mut render_done_sems = Vec::with_capacity(images.len());
-    let sem_ci = vk::SemaphoreCreateInfo::default();
-
-    for &img in &images {
-        let view_ci = vk::ImageViewCreateInfo::default()
-            .image(img)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format.format)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            });
-        let view = unsafe {
-            device
-                .create_image_view(&view_ci, None)
-                .map_err(|e| format!("create_image_view err={}", e.as_raw()))?
-        };
-        let att = [view];
-        let fb_ci = vk::FramebufferCreateInfo::default()
-            .render_pass(render_pass)
-            .attachments(&att)
-            .width(extent.width)
-            .height(extent.height)
-            .layers(1);
-        let fb = unsafe {
-            device
-                .create_framebuffer(&fb_ci, None)
-                .map_err(|e| format!("create_framebuffer err={}", e.as_raw()))?
-        };
-        let rsem = unsafe {
-            device
-                .create_semaphore(&sem_ci, None)
-                .map_err(|e| format!("create_semaphore err={}", e.as_raw()))?
-        };
-        views.push(view);
-        fbs.push(fb);
-        render_done_sems.push(rsem);
-    }
 
     let ts_pool = if use_gpu_ts {
         let qp_ci = vk::QueryPoolCreateInfo::default()
@@ -546,6 +621,7 @@ pub fn run_m2_loop(
             .map_err(|e| format!("allocate_command_buffers err={}", e.as_raw()))?
     };
 
+    let sem_ci = vk::SemaphoreCreateInfo::default();
     let mut img_avail_sems = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
     let mut in_flight_fences = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
     let fence_ci = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
@@ -564,11 +640,12 @@ pub fn run_m2_loop(
 
     let _ = timeline.ensure_video_player(little_core_id);
     let mut video_pass = if ahb_supported {
-        Some(VideoVulkanPass::new(&instance, &device, mem_props, render_pass, extent))
+        Some(VideoVulkanPass::new(&instance, &device, mem_props, render_pass))
     } else {
         None
     };
     let mut in_flight_frames: [Option<Arc<DecodedVideoFrame>>; MAX_FRAMES_IN_FLIGHT] = [None, None];
+    let mut last_seen_vgen: u64 = 0;
     let mut video_err_logged = false;
 
     let start_ticks = read_ticks();
@@ -577,10 +654,40 @@ pub fn run_m2_loop(
     let mut prev_frame_ticks = start_ticks;
     let mut last_gpu_hw_ns: u64 = 0;
 
+    let recreate_sc = |sc: &mut SwapchainBundle| -> bool {
+        unsafe {
+            let _ = device.device_wait_idle();
+        }
+        let old_handle = sc.swapchain;
+        match build_swapchain_bundle(
+            &surface_loader,
+            &swapchain_loader,
+            &device,
+            pdevice,
+            surface,
+            format,
+            render_pass,
+            sc.logical_w,
+            sc.logical_h,
+            old_handle,
+            pinned,
+        ) {
+            Ok(fresh) => {
+                let old = core::mem::replace(sc, fresh);
+                destroy_swapchain_bundle(&swapchain_loader, &device, old);
+                true
+            }
+            Err(e) => {
+                klog::log(KLevel::Warn, "SWAPCHN", &format!("Recreate stopped: {e}"));
+                false
+            }
+        }
+    };
+
     while !stop.load(Ordering::Relaxed) {
         let active = timeline.is_actively_rendering();
         if !active && !timeline.dirty.swap(false, Ordering::AcqRel) {
-            std::thread::sleep(std::time::Duration::from_millis(16));
+            timeline.wait_dirty_timeout(8);
             prev_frame_ticks = read_ticks();
             continue;
         }
@@ -596,7 +703,7 @@ pub fn run_m2_loop(
 
         let frame_start_ticks = read_ticks();
         let dt_ns = ticks_to_ns(frame_start_ticks.saturating_sub(prev_frame_ticks));
-        let dt_sec = (dt_ns as f32 / 1e9).clamp(0.0, 0.05);
+        let dt_sec = (dt_ns as f32 / 1e9).clamp(0.0, 0.15);
         timeline.advance_playback(dt_sec);
 
         let fence = in_flight_fences[slot];
@@ -606,9 +713,8 @@ pub fn run_m2_loop(
 
         unsafe {
             let _ = device.wait_for_fences(&[fence], true, u64::MAX);
-            let _ = device.reset_fences(&[fence]);
         }
-        // Release previous slot's AImage safely now that GPU fence completed
+        // Release completed slot's AImage safely
         in_flight_frames[slot] = None;
 
         if frame_idx >= MAX_FRAMES_IN_FLIGHT as u64 {
@@ -628,11 +734,38 @@ pub fn run_m2_loop(
             }
         }
 
+        // Check active video frame BEFORE acquire; immediately release ALL old AImages & VRAM cache on unload/gen-change!
+        let active_vframe = timeline.sync_video_and_get_frame();
+        let cur_vgen = active_vframe.as_ref().map(|f| f.video_gen).unwrap_or(0);
+        if cur_vgen != last_seen_vgen {
+            if in_flight_frames.iter().any(|f| f.is_some()) {
+                unsafe {
+                    let _ = device.wait_for_fences(&in_flight_fences, true, u64::MAX);
+                }
+                for f in &mut in_flight_frames {
+                    *f = None;
+                }
+            }
+            if cur_vgen == 0 {
+                if let Some(vp) = video_pass.as_mut() {
+                    vp.release_cache_if_nonempty(&device);
+                }
+            }
+            last_seen_vgen = cur_vgen;
+        }
+
         let t_acq0 = read_ticks();
         let (idx, suboptimal) = match unsafe {
-            swapchain_loader.acquire_next_image(swapchain, u64::MAX, img_avail, vk::Fence::null())
+            swapchain_loader.acquire_next_image(sc.swapchain, u64::MAX, img_avail, vk::Fence::null())
         } {
             Ok(v) => v,
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                fps.record_flicker("acquire OUT_OF_DATE_KHR -> recreate");
+                if recreate_sc(&mut sc) {
+                    continue;
+                }
+                break;
+            }
             Err(e) => {
                 fps.record_flicker(&format!("acquire_next_image err={}", e.as_raw()));
                 break;
@@ -643,16 +776,16 @@ pub fn run_m2_loop(
             fps.record_flicker("acquire SUBOPTIMAL_KHR");
         }
 
-        let render_done = render_done_sems[idx as usize];
+        let render_done = sc.render_done_sems[idx as usize];
 
         let t_rec0 = read_ticks();
         let quad_slice = unsafe {
             core::slice::from_raw_parts_mut(mapped_ptr.add(slot * MAX_UI_QUADS), MAX_UI_QUADS)
         };
-        let quad_count = timeline.build_quads(logical_width as f32, logical_height as f32, quad_slice);
+        let quad_count = timeline.build_quads(sc.logical_w as f32, sc.logical_h as f32, quad_slice);
 
         let time_sec = ticks_to_ns(t_rec0.saturating_sub(start_ticks)) as f32 / 1e9;
-        let pc = timeline.push_constants(logical_width as f32, logical_height as f32, time_sec, pre_rot_mode);
+        let pc = timeline.push_constants(sc.logical_w as f32, sc.logical_h as f32, time_sec, sc.pre_rot_mode);
         let pc_bytes = unsafe {
             core::slice::from_raw_parts(
                 (&pc as *const UiPushConstants) as *const u8,
@@ -660,14 +793,13 @@ pub fn run_m2_loop(
             )
         };
 
-        let active_vframe = timeline.sync_video_and_get_frame();
         let mut prepared_video = None;
         let mut video_pc_opt: Option<VideoPushConstants> = None;
 
         if let (Some(vp), Some(vf)) = (video_pass.as_mut(), active_vframe.as_ref()) {
             match vp.prepare_frame(&device, vf) {
                 Ok(prep) => {
-                    let prect = timeline.preview_rect(logical_width as f32, logical_height as f32);
+                    let prect = timeline.preview_rect(sc.logical_w as f32, sc.logical_h as f32);
                     let vrot_mode: u32 = match ((vf.rotation_deg % 360) + 360) % 360 {
                         90 => 1,
                         180 => 2,
@@ -702,9 +834,9 @@ pub fn run_m2_loop(
                     video_pc_opt = Some(VideoPushConstants {
                         rect: prect,
                         viewport: [
-                            logical_width as f32,
-                            logical_height as f32,
-                            pre_rot_mode as f32,
+                            sc.logical_w as f32,
+                            sc.logical_h as f32,
+                            sc.pre_rot_mode as f32,
                             vrot_mode as f32,
                         ],
                         uv_crop: [u_scale, v_scale, fit_x, fit_y],
@@ -731,8 +863,21 @@ pub fn run_m2_loop(
                 float32: [0.035, 0.035, 0.042, 1.0],
             },
         }];
+        let dyn_vp = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: sc.extent.width as f32,
+            height: sc.extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let dyn_sc = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: sc.extent,
+        }];
 
         unsafe {
+            let _ = device.reset_fences(&[fence]);
             let _ = device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty());
             let _ = device.begin_command_buffer(
                 cmd,
@@ -745,6 +890,11 @@ pub fn run_m2_loop(
             }
 
             if let Some(ref pv) = prepared_video {
+                let (src_qf, dst_qf) = if pv.needs_foreign_acquire && foreign_supported {
+                    (vk::QUEUE_FAMILY_FOREIGN_EXT, q_family)
+                } else {
+                    (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+                };
                 let barrier = [vk::ImageMemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::empty())
                     .dst_access_mask(vk::AccessFlags::SHADER_READ)
@@ -754,8 +904,8 @@ pub fn run_m2_loop(
                         vk::ImageLayout::UNDEFINED
                     })
                     .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .src_queue_family_index(src_qf)
+                    .dst_queue_family_index(dst_qf)
                     .image(pv.image)
                     .subresource_range(vk::ImageSubresourceRange {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -777,13 +927,15 @@ pub fn run_m2_loop(
 
             let rp_begin = vk::RenderPassBeginInfo::default()
                 .render_pass(render_pass)
-                .framebuffer(fbs[idx as usize])
+                .framebuffer(sc.fbs[idx as usize])
                 .render_area(vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
-                    extent,
+                    extent: sc.extent,
                 })
                 .clear_values(&clear);
             device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+            device.cmd_set_viewport(cmd, 0, &dyn_vp);
+            device.cmd_set_scissor(cmd, 0, &dyn_sc);
 
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, sdf_pipeline);
             device.cmd_push_constants(
@@ -830,10 +982,9 @@ pub fn run_m2_loop(
             }
             let _ = device.end_command_buffer(cmd);
 
-            // Wait at TOP_OF_PIPE so GPU-HW timestamp measures PURE silicon shader execution,
-            // NOT SurfaceFlinger swapchain semaphore wait time!
+            // Wait at TOP_OF_PIPE so GPU-HW timestamp measures PURE silicon execution (not swapchain wait!)
             let wait_sems = [img_avail];
-            let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+            let wait_stages = [vk::PipelineStageFlags::TOP_OF_PIPE];
             let sig_sems = [render_done];
             let sub_cmds = [cmd];
             let submit = [vk::SubmitInfo::default()
@@ -850,21 +1001,33 @@ pub fn run_m2_loop(
 
         let t_pres0 = read_ticks();
         let wait_present = [render_done];
-        let swapchains = [swapchain];
+        let swapchains = [sc.swapchain];
         let indices = [idx];
         let present = vk::PresentInfoKHR::default()
             .wait_semaphores(&wait_present)
             .swapchains(&swapchains)
             .image_indices(&indices);
+        let mut need_recreate = suboptimal;
         match unsafe { swapchain_loader.queue_present(queue, &present) } {
-            Ok(sub) if sub => fps.record_flicker("queue_present SUBOPTIMAL_KHR"),
+            Ok(sub) if sub => {
+                fps.record_flicker("queue_present SUBOPTIMAL_KHR -> recreate");
+                need_recreate = true;
+            }
             Ok(_) => {}
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                fps.record_flicker("queue_present OUT_OF_DATE_KHR -> recreate");
+                need_recreate = true;
+            }
             Err(e) => {
                 fps.record_flicker(&format!("queue_present err={}", e.as_raw()));
                 break;
             }
         }
         let t_pres1 = read_ticks();
+
+        if need_recreate && !recreate_sc(&mut sc) {
+            break;
+        }
 
         if let Some(ref hint) = adpf {
             let active_work_ns = ticks_to_ns(t_pres1.saturating_sub(t_acq1)).max(100_000);
@@ -926,23 +1089,14 @@ pub fn run_m2_loop(
         for s in img_avail_sems {
             device.destroy_semaphore(s, None);
         }
-        for s in render_done_sems {
-            device.destroy_semaphore(s, None);
-        }
         device.destroy_command_pool(cmd_pool, None);
         device.unmap_memory(vbuf_mem);
         device.destroy_buffer(vbuf, None);
         device.free_memory(vbuf_mem, None);
         device.destroy_pipeline(sdf_pipeline, None);
         device.destroy_pipeline_layout(pipe_layout, None);
-        for fb in fbs {
-            device.destroy_framebuffer(fb, None);
-        }
-        for v in views {
-            device.destroy_image_view(v, None);
-        }
+        destroy_swapchain_bundle(&swapchain_loader, &device, sc);
         device.destroy_render_pass(render_pass, None);
-        swapchain_loader.destroy_swapchain(swapchain, None);
         device.destroy_device(None);
         surface_loader.destroy_surface(surface, None);
         instance.destroy_instance(None);

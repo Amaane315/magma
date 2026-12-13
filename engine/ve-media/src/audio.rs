@@ -21,6 +21,7 @@ const RING_MASK: usize = RING_CAP - 1;
 const PREROLL_SAMPLES: usize = 6_144; // ~70ms stereo @ 44.1kHz -> 0 underruns, instant post-cut response!
 
 type AAudioDataCb = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32) -> i32;
+type AAudioErrorCb = unsafe extern "C" fn(*mut c_void, *mut c_void, i32);
 
 struct AAudioApi {
     _lib: *mut c_void,
@@ -33,6 +34,7 @@ struct AAudioApi {
     set_format: unsafe extern "C" fn(*mut c_void, i32),
     set_perf_mode: unsafe extern "C" fn(*mut c_void, i32),
     set_data_callback: unsafe extern "C" fn(*mut c_void, AAudioDataCb, *mut c_void),
+    set_error_callback: Option<unsafe extern "C" fn(*mut c_void, AAudioErrorCb, *mut c_void)>,
     open_stream: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32,
     request_start: unsafe extern "C" fn(*mut c_void) -> i32,
     request_stop: unsafe extern "C" fn(*mut c_void) -> i32,
@@ -80,6 +82,7 @@ fn aaudio_api() -> Result<&'static AAudioApi, &'static str> {
                 set_format: load_aa(lib, c"AAudioStreamBuilder_setFormat")?,
                 set_perf_mode: load_aa(lib, c"AAudioStreamBuilder_setPerformanceMode")?,
                 set_data_callback: load_aa(lib, c"AAudioStreamBuilder_setDataCallback")?,
+                set_error_callback: load_aa_opt(lib, c"AAudioStreamBuilder_setErrorCallback"),
                 open_stream: load_aa(lib, c"AAudioStreamBuilder_openStream")?,
                 request_start: load_aa(lib, c"AAudioStream_requestStart")?,
                 request_stop: load_aa(lib, c"AAudioStream_requestStop")?,
@@ -97,8 +100,7 @@ fn aaudio_api() -> Result<&'static AAudioApi, &'static str> {
     res.as_ref().map_err(|e| *e)
 }
 
-/// Race-Free Lock-Free SPSC PCM Ring Buffer.
-/// Uses exact `flush_target_pos` so post-seek/post-cut newly decoded audio is NEVER wiped!
+/// Race-Free Lock-Free SPSC PCM Ring Buffer + Live PCM RMS VU Level + Disconnect Flag.
 struct AudioRing {
     buf: Box<[AtomicI16]>,
     write_pos: AtomicUsize,
@@ -110,8 +112,10 @@ struct AudioRing {
     playing: AtomicBool,
     muted: AtomicBool,
     preroll_wait: AtomicBool,
+    disconnected: AtomicBool,
     target_gain_bits: AtomicU32,
     cur_gain_bits: AtomicU32,
+    vu_level_bits: AtomicU32,
     cb_underruns: AtomicU32,
 }
 
@@ -132,8 +136,10 @@ impl AudioRing {
             playing: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             preroll_wait: AtomicBool::new(true),
+            disconnected: AtomicBool::new(false),
             target_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             cur_gain_bits: AtomicU32::new(0.0f32.to_bits()),
+            vu_level_bits: AtomicU32::new(0.0f32.to_bits()),
             cb_underruns: AtomicU32::new(0),
         }
     }
@@ -177,6 +183,13 @@ impl AudioRing {
     }
 }
 
+unsafe extern "C" fn aaudio_error_callback(_stream: *mut c_void, user_data: *mut c_void, _error: i32) {
+    if !user_data.is_null() {
+        let ring = unsafe { &*(user_data as *const AudioRing) };
+        ring.disconnected.store(true, Ordering::Release);
+    }
+}
+
 unsafe extern "C" fn aaudio_data_callback(
     _stream: *mut c_void,
     user_data: *mut c_void,
@@ -212,6 +225,7 @@ unsafe extern "C" fn aaudio_data_callback(
     if !playing && cur_gain <= 0.0005 {
         out.fill(0);
         ring.cur_gain_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        ring.vu_level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
 
@@ -222,6 +236,7 @@ unsafe extern "C" fn aaudio_data_callback(
         if avail_samples < PREROLL_SAMPLES {
             out.fill(0);
             ring.cur_gain_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            ring.vu_level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
             return AAUDIO_CALLBACK_RESULT_CONTINUE;
         }
         ring.preroll_wait.store(false, Ordering::Release);
@@ -234,6 +249,7 @@ unsafe extern "C" fn aaudio_data_callback(
     }
 
     let ramp_step = 0.008f32;
+    let mut sum_sq: f32 = 0.0;
     for f in 0..pop_frames {
         let diff = tgt_gain - cur_gain;
         if diff.abs() <= ramp_step {
@@ -249,7 +265,10 @@ unsafe extern "C" fn aaudio_data_callback(
         let base = f * ch;
         for c in 0..ch {
             let s = ring.buf[r.wrapping_add(base + c) & RING_MASK].load(Ordering::Relaxed) as f32;
-            out[base + c] = (s * edge_g).clamp(-32768.0, 32767.0) as i16;
+            let scaled = (s * edge_g).clamp(-32768.0, 32767.0);
+            let norm_s = scaled * (1.0 / 32768.0);
+            sum_sq += norm_s * norm_s;
+            out[base + c] = scaled as i16;
         }
     }
 
@@ -258,8 +277,19 @@ unsafe extern "C" fn aaudio_data_callback(
         if playing { cur_gain = 0.0; }
     }
 
+    let prev_vu = f32::from_bits(ring.vu_level_bits.load(Ordering::Relaxed));
+    let next_vu = if pop_frames > 0 && !muted {
+        let rms = (sum_sq / ((pop_frames * ch) as f32)).sqrt();
+        let db = 20.0 * rms.max(1e-5).log10();
+        let target_vu = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        if target_vu >= prev_vu { target_vu } else { (prev_vu * 0.78).max(target_vu) }
+    } else {
+        prev_vu * 0.72
+    };
+
     ring.read_pos.store(r.wrapping_add(pop_frames * ch), Ordering::Release);
     ring.cur_gain_bits.store(cur_gain.to_bits(), Ordering::Relaxed);
+    ring.vu_level_bits.store(next_vu.to_bits(), Ordering::Relaxed);
     AAUDIO_CALLBACK_RESULT_CONTINUE
 }
 
@@ -270,6 +300,7 @@ pub struct AudioStats {
     pub channels: u32,
     pub xruns: u32,
     pub playing: bool,
+    pub vu_level: f32,
 }
 
 struct PendingAudio {
@@ -311,6 +342,44 @@ struct ActiveAudio {
     prev_frame: [i16; 2],
     scratch_in: Vec<i16>,
     scratch_out: Vec<i16>,
+}
+
+fn open_aaudio_stream(
+    a_api: &'static AAudioApi,
+    req_sr: i32,
+    ring_raw: *const AudioRing,
+) -> Result<(*mut c_void, i32, i32), String> {
+    let mut builder: *mut c_void = core::ptr::null_mut();
+    let bst = unsafe { (a_api.create_builder)(&mut builder) };
+    if bst != 0 || builder.is_null() {
+        return Err(format!("AAudio_createStreamBuilder err={bst}"));
+    }
+    unsafe {
+        (a_api.set_direction)(builder, AAUDIO_DIRECTION_OUTPUT);
+        (a_api.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_SHARED);
+        (a_api.set_sample_rate)(builder, req_sr);
+        (a_api.set_channel_count)(builder, 2);
+        (a_api.set_format)(builder, AAUDIO_FORMAT_PCM_I16);
+        (a_api.set_perf_mode)(builder, AAUDIO_PERFORMANCE_MODE_NONE);
+        (a_api.set_data_callback)(builder, aaudio_data_callback, ring_raw as *mut c_void);
+        if let Some(set_err) = a_api.set_error_callback {
+            set_err(builder, aaudio_error_callback, ring_raw as *mut c_void);
+        }
+    }
+    let mut stream: *mut c_void = core::ptr::null_mut();
+    let ost = unsafe { (a_api.open_stream)(builder, &mut stream) };
+    unsafe { let _ = (a_api.delete_builder)(builder); }
+    if ost != 0 || stream.is_null() {
+        return Err(format!("AAudio openStream err={ost}"));
+    }
+    let stream_sr = unsafe { (a_api.get_sample_rate)(stream) }.max(8_000);
+    let stream_ch = unsafe { (a_api.get_channel_count)(stream) }.clamp(1, 2);
+    if let (Some(get_burst), Some(set_buf)) = (a_api.get_frames_per_burst, a_api.set_buffer_size_in_frames) {
+        let burst = unsafe { get_burst(stream) };
+        if burst > 0 { let _ = unsafe { set_buf(stream, burst * 4) }; }
+    }
+    let _ = unsafe { (a_api.request_start)(stream) };
+    Ok((stream, stream_sr, stream_ch))
 }
 
 impl ActiveAudio {
@@ -397,50 +466,20 @@ impl ActiveAudio {
         let ring = Arc::new(AudioRing::new(2));
         let ring_raw = Arc::into_raw(Arc::clone(&ring));
 
-        let mut builder: *mut c_void = core::ptr::null_mut();
-        let bst = unsafe { (a_api.create_builder)(&mut builder) };
-        if bst != 0 || builder.is_null() {
-            unsafe {
-                drop(Arc::from_raw(ring_raw));
-                let _ = (m_api.codec_stop)(codec);
-                let _ = (m_api.codec_delete)(codec);
-                let _ = (m_api.extractor_delete)(extractor);
-                libc::close(load.dup_fd);
+        let (stream, stream_sr, stream_ch) = match open_aaudio_stream(a_api, sr, ring_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    drop(Arc::from_raw(ring_raw));
+                    let _ = (m_api.codec_stop)(codec);
+                    let _ = (m_api.codec_delete)(codec);
+                    let _ = (m_api.extractor_delete)(extractor);
+                    libc::close(load.dup_fd);
+                }
+                return Err(e);
             }
-            return Err(format!("AAudio_createStreamBuilder err={bst}"));
-        }
-        unsafe {
-            (a_api.set_direction)(builder, AAUDIO_DIRECTION_OUTPUT);
-            (a_api.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_SHARED);
-            (a_api.set_sample_rate)(builder, sr);
-            (a_api.set_channel_count)(builder, 2);
-            (a_api.set_format)(builder, AAUDIO_FORMAT_PCM_I16);
-            (a_api.set_perf_mode)(builder, AAUDIO_PERFORMANCE_MODE_NONE);
-            (a_api.set_data_callback)(builder, aaudio_data_callback, ring_raw as *mut c_void);
-        }
-        let mut stream: *mut c_void = core::ptr::null_mut();
-        let ost = unsafe { (a_api.open_stream)(builder, &mut stream) };
-        unsafe { let _ = (a_api.delete_builder)(builder); }
-        if ost != 0 || stream.is_null() {
-            unsafe {
-                drop(Arc::from_raw(ring_raw));
-                let _ = (m_api.codec_stop)(codec);
-                let _ = (m_api.codec_delete)(codec);
-                let _ = (m_api.extractor_delete)(extractor);
-                libc::close(load.dup_fd);
-            }
-            return Err(format!("AAudio openStream err={ost}"));
-        }
-
-        let stream_sr = unsafe { (a_api.get_sample_rate)(stream) }.max(8_000);
-        let stream_ch = unsafe { (a_api.get_channel_count)(stream) }.clamp(1, 2);
+        };
         ring.channels.store(stream_ch as u32, Ordering::Relaxed);
-
-        if let (Some(get_burst), Some(set_buf)) = (a_api.get_frames_per_burst, a_api.set_buffer_size_in_frames) {
-            let burst = unsafe { get_burst(stream) };
-            if burst > 0 { let _ = unsafe { set_buf(stream, burst * 4) }; }
-        }
-        let _ = unsafe { (a_api.request_start)(stream) };
 
         klog::log(
             KLevel::Info,
@@ -475,9 +514,33 @@ impl ActiveAudio {
         })
     }
 
+    fn reopen_stream(&mut self) -> Result<(), String> {
+        self.ring.playing.store(false, Ordering::Relaxed);
+        if !self.stream.is_null() {
+            let old = self.stream;
+            self.stream = core::ptr::null_mut();
+            unsafe {
+                let _ = (self.a_api.request_stop)(old);
+                let _ = (self.a_api.close_stream)(old);
+            }
+        }
+        self.ring.disconnected.store(false, Ordering::Release);
+        let (stream, stream_sr, stream_ch) = open_aaudio_stream(self.a_api, self.codec_sr, self.ring_raw)?;
+        self.stream = stream;
+        self.stream_sr = stream_sr;
+        self.stream_ch = stream_ch;
+        self.ring.channels.store(stream_ch as u32, Ordering::Relaxed);
+        self.ring.request_flush_stale();
+        klog::log(
+            KLevel::Info,
+            "AAUDIO",
+            &format!("Recovered stream after route disconnect -> {}Hz/{}ch", stream_sr, stream_ch),
+        );
+        Ok(())
+    }
+
     fn seek_to(&mut self, target_us: i64) {
         let clamped = target_us.clamp(0, self.duration_us);
-        // Snapshot write_pos BEFORE pushing post-seek samples -> callback NEVER wipes new audio!
         self.ring.request_flush_stale();
         unsafe {
             let _ = (self.m_api.codec_flush)(self.codec);
@@ -522,7 +585,7 @@ impl ActiveAudio {
         }
     }
 
-    fn resample_and_push(&mut self, raw_bytes: &[u8]) {
+    fn resample_and_push(&mut self, raw_bytes: &[u8], sh: &SharedAudio) {
         let src_ch = self.codec_ch.clamp(1, 2) as usize;
         let dst_ch = self.stream_ch.clamp(1, 2) as usize;
         let src_frames = raw_bytes.len() / (2 * src_ch);
@@ -587,18 +650,28 @@ impl ActiveAudio {
         ];
 
         let mut pushed = 0usize;
+        let mut retries = 0u32;
         while pushed < self.scratch_out.len() {
             let n = self.ring.push_samples(&self.scratch_out[pushed..]);
             if n == 0 {
+                retries += 1;
+                if retries >= 100
+                    || sh.stop.load(Ordering::Relaxed)
+                    || sh.pending_unload.load(Ordering::Acquire)
+                    || !sh.playing.load(Ordering::Relaxed)
+                    || self.ring.disconnected.load(Ordering::Acquire)
+                {
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(2));
-                if !self.ring.playing.load(Ordering::Relaxed) { break; }
             } else {
                 pushed += n;
+                retries = 0;
             }
         }
     }
 
-    fn pump_one_buffer(&mut self, target_us: i64) -> bool {
+    fn pump_one_buffer(&mut self, target_us: i64, sh: &SharedAudio) -> bool {
         let t0 = read_ticks();
         self.feed_input();
         let mut info = AMediaCodecBufferInfo::default();
@@ -636,7 +709,7 @@ impl ActiveAudio {
             let bytes = (info.size as usize).min(cap.saturating_sub(off));
             if !ptr.is_null() && bytes >= 2 {
                 let raw = unsafe { core::slice::from_raw_parts(ptr.add(off), bytes) };
-                self.resample_and_push(raw);
+                self.resample_and_push(raw, sh);
                 let dt_us = ticks_to_ns(read_ticks().saturating_sub(t0)) / 1_000;
                 klog::record_stage_us("AUD_OUT", dt_us);
             }
@@ -646,8 +719,17 @@ impl ActiveAudio {
     }
 
     fn xruns(&self) -> u32 {
-        let hw = self.a_api.get_xrun_count.map(|f| unsafe { f(self.stream) }.max(0) as u32).unwrap_or(0);
+        let hw = if !self.stream.is_null() {
+            self.a_api.get_xrun_count.map(|f| unsafe { f(self.stream) }.max(0) as u32).unwrap_or(0)
+        } else {
+            0
+        };
         hw + self.ring.cb_underruns.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn vu_level(&self) -> f32 {
+        f32::from_bits(self.ring.vu_level_bits.load(Ordering::Relaxed))
     }
 }
 
@@ -655,8 +737,11 @@ impl Drop for ActiveAudio {
     fn drop(&mut self) {
         self.ring.playing.store(false, Ordering::Relaxed);
         unsafe {
-            let _ = (self.a_api.request_stop)(self.stream);
-            let _ = (self.a_api.close_stream)(self.stream);
+            if !self.stream.is_null() {
+                let _ = (self.a_api.request_stop)(self.stream);
+                let _ = (self.a_api.close_stream)(self.stream);
+                self.stream = core::ptr::null_mut();
+            }
             drop(Arc::from_raw(self.ring_raw));
             let _ = (self.m_api.codec_stop)(self.codec);
             let _ = (self.m_api.codec_delete)(self.codec);
@@ -713,6 +798,7 @@ impl AudioPlayer {
                                     channels: a.stream_ch as u32,
                                     xruns: 0,
                                     playing: false,
+                                    vu_level: 0.0,
                                 };
                             }
                             active = Some(a);
@@ -729,6 +815,24 @@ impl AudioPlayer {
                     continue;
                 };
 
+                if aud.ring.disconnected.load(Ordering::Acquire) {
+                    match aud.reopen_stream() {
+                        Ok(()) => {
+                            let cur_us = (f32::from_bits(sh.source_time_bits.load(Ordering::Relaxed)).max(0.0) * 1_000_000.0) as i64;
+                            aud.seek_to(cur_us);
+                            if let Ok(mut st) = sh.stats.lock() {
+                                st.sample_rate = aud.stream_sr as u32;
+                                st.channels = aud.stream_ch as u32;
+                            }
+                        }
+                        Err(e) => {
+                            klog::log(KLevel::Warn, "AAUDIO", &format!("Stream reopen retry ({e})"));
+                            std::thread::sleep(std::time::Duration::from_millis(120));
+                            continue;
+                        }
+                    }
+                }
+
                 let playing = sh.playing.load(Ordering::Relaxed);
                 let has_clip = sh.has_clip.load(Ordering::Relaxed);
                 let gain = f32::from_bits(sh.gain_bits.load(Ordering::Relaxed));
@@ -742,6 +846,7 @@ impl AudioPlayer {
                     if let Ok(mut st) = sh.stats.lock() {
                         st.playing = false;
                         st.xruns = aud.xruns();
+                        st.vu_level = 0.0;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     continue;
@@ -755,6 +860,9 @@ impl AudioPlayer {
                 if aud.eos_out && near_end {
                     if aud.buffered_us() < 15_000 {
                         aud.ring.playing.store(false, Ordering::Relaxed);
+                    }
+                    if let Ok(mut st) = sh.stats.lock() {
+                        st.vu_level = aud.vu_level();
                     }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     continue;
@@ -771,15 +879,17 @@ impl AudioPlayer {
                     if let Ok(mut st) = sh.stats.lock() {
                         st.playing = true;
                         st.xruns = aud.xruns();
+                        st.vu_level = aud.vu_level();
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     continue;
                 }
 
-                let progressed = aud.pump_one_buffer(target_us);
+                let progressed = aud.pump_one_buffer(target_us, &sh);
                 if let Ok(mut st) = sh.stats.lock() {
                     st.playing = true;
                     st.xruns = aud.xruns();
+                    st.vu_level = aud.vu_level();
                 }
                 if !progressed {
                     std::thread::sleep(std::time::Duration::from_millis(3));

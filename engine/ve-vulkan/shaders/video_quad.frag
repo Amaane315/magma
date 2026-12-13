@@ -46,14 +46,13 @@ mediump vec3 fix_bt709_uv_swap(mediump vec3 c) {
     ), 0.0, 1.0);
 }
 
-mediump vec3 sample_cas(vec2 uv, vec2 max_uv, mediump float sharpness) {
+mediump vec3 sample_cas(vec2 uv, vec2 max_uv, vec2 step_uv, mediump float sharpness) {
     vec2 lo = vec2(0.001);
     vec2 hi = max(max_uv - vec2(0.001), lo);
     mediump vec3 c = texture(u_video, clamp(uv, lo, hi)).rgb;
     if (sharpness <= 0.02) {
         return c;
     }
-    vec2 step_uv = clamp(max(abs(dFdx(uv)), abs(dFdy(uv))), vec2(0.00025), vec2(0.0035));
     mediump vec3 n = texture(u_video, clamp(uv + vec2(0.0, -step_uv.y), lo, hi)).rgb;
     mediump vec3 s = texture(u_video, clamp(uv + vec2(0.0,  step_uv.y), lo, hi)).rgb;
     mediump vec3 w = texture(u_video, clamp(uv + vec2(-step_uv.x, 0.0), lo, hi)).rgb;
@@ -80,18 +79,11 @@ mediump vec3 apply_davinci_primaries(mediump vec3 col, uvec4 wheels) {
     mediump vec4 gain = unpackSnorm4x8(wheels.z);
     mediump vec4 offset = unpackSnorm4x8(wheels.w);
 
-    // 1. Gain (Highlights multiplier)
     mediump vec3 g_mul = max(vec3(1.0) + gain.rgb * 0.65 + vec3(gain.w * 0.65), vec3(0.10));
     col *= g_mul;
-
-    // 2. Lift (Shadows pivot at 1.0 — raises/tints shadows without clipping white)
     mediump vec3 l_val = lift.rgb * 0.32 + vec3(lift.w * 0.32);
     col = col * (vec3(1.0) - l_val) + l_val;
-
-    // 3. Offset (Global printer-light shift)
     col += offset.rgb * 0.28 + vec3(offset.w * 0.28);
-
-    // 4. Gamma (Midtone power curve)
     mediump vec3 gam_exp = clamp(vec3(1.0) - (gamma.rgb * 0.55 + vec3(gamma.w * 0.55)), vec3(0.25), vec3(3.0));
     col = pow(max(col, vec3(0.0)), gam_exp);
     return clamp(col, 0.0, 1.0);
@@ -124,12 +116,10 @@ mediump vec3 apply_lut(mediump vec3 col, int lut_id) {
 }
 
 void main() {
+    // Compute SDF mask & UV derivatives in 100% UNIFORM control flow (no discard, no non-uniform dFdx!)
     float d = sdRoundedBox(v_local_px, v_half_size, pc.fx_geom.z);
     float aa = max(fwidth(d), 0.75);
     float mask = 1.0 - smoothstep(-aa, aa, d);
-    if (mask <= 0.001) {
-        discard;
-    }
 
     vec2 p = v_uv - 0.5 - pc.fx_xform.xy;
     float ang = pc.fx_xform.z;
@@ -140,14 +130,8 @@ void main() {
     }
     float persp = max(1.0 + p.y * pc.fx_geom.y * 1.4 + p.x * pc.fx_extra.z * 1.4, 0.25);
     vec2 suv = (p / max(pc.fx_geom.x, 0.25)) / persp;
-
     suv /= max(pc.uv_crop.zw, vec2(0.01));
     suv += 0.5;
-
-    if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
-        out_color = vec4(0.015, 0.015, 0.020, mask);
-        return;
-    }
 
     int vrot = int(pc.viewport.w + 0.5);
     vec2 ruv = suv;
@@ -160,13 +144,24 @@ void main() {
     }
 
     vec2 sample_uv = clamp(ruv, vec2(0.001), vec2(0.999)) * pc.uv_crop.xy;
-    mediump vec3 col = sample_cas(sample_uv, pc.uv_crop.xy, pc.fx_extra.x);
+    vec2 step_uv = clamp(max(abs(dFdx(sample_uv)), abs(dFdy(sample_uv))), vec2(0.00025), vec2(0.0035));
+
+    if (mask <= 0.001) {
+        out_color = vec4(0.0);
+        return;
+    }
+
+    if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
+        out_color = vec4(0.015, 0.015, 0.020, mask);
+        return;
+    }
+
+    mediump vec3 col = sample_cas(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
 
     if (pc.fx_geom.w > 0.5) {
         col = fix_bt709_uv_swap(col);
     }
 
-    // White Balance Temp -> Exposure -> DaVinci 4-Wheel Primaries -> Contrast -> Saturation -> LUT -> Vignette
     mediump float temp = pc.fx_extra.y;
     col *= vec3(1.0 + temp * 0.18, 1.0 + temp * 0.03, 1.0 - temp * 0.18);
     col *= exp2(pc.fx_color.x * 1.5);

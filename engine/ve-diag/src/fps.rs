@@ -172,6 +172,9 @@ impl FpsMonitor {
 
     pub fn push_frame(&self, s: FrameSample) {
         let mut spike_msg: Option<(KLevel, String)> = None;
+        let mut fnum: u64 = 0;
+        let mut target_ns: u64 = 16_666_667;
+        let mut vid_fps: f32 = 0.0;
         if let Ok(mut g) = self.inner.lock() {
             let idx = g.cursor;
             g.samples[idx] = s;
@@ -181,11 +184,14 @@ impl FpsMonitor {
             }
             g.total_frames += 1;
 
-            if s.total_ns < 17_500_000 {
+            let ok_lim = (g.target_ns * 108) / 100;
+            let jit_lim = (g.target_ns * 135) / 100;
+            let spk_lim = (g.target_ns * 180) / 100;
+            if s.total_ns < ok_lim {
                 g.hist_ok += 1;
-            } else if s.total_ns < 22_500_000 {
+            } else if s.total_ns < jit_lim {
                 g.hist_jit += 1;
-            } else if s.total_ns < 34_000_000 {
+            } else if s.total_ns < spk_lim {
                 g.hist_spike += 1;
             } else {
                 g.hist_drop += 1;
@@ -250,18 +256,14 @@ impl FpsMonitor {
                     }
                 }
             }
+            fnum = g.total_frames;
+            target_ns = g.target_ns;
+            vid_fps = g.video.video_fps;
         }
 
         if let Some((lvl, msg)) = spike_msg {
             klog::log(lvl, "FRAMETM", &msg);
         }
-
-        // Direct-to-disk per-frame flight telemetry (0 heap allocations!)
-        let (fnum, target_ns, vid_fps) = if let Ok(g) = self.inner.lock() {
-            (g.total_frames, g.target_ns, g.video.video_fps)
-        } else {
-            (0, 16_666_667, 0.0)
-        };
         if fnum > 0 {
             let tot_ms = s.total_ns as f64 / 1e6;
             let hz = if s.total_ns > 0 { 1e9 / s.total_ns as f64 } else { 0.0 };
@@ -396,27 +398,28 @@ impl FpsMonitor {
             out.pres_us = (sum_pres as f64 / n as f64) / 1e3;
 
             let base = g.target_ns.max(1) as f64;
-            for k in 0..32 {
-                if k < n {
-                    let pos = (g.cursor + WINDOW - 1 - (31 - k).min(n - 1)) % WINDOW;
-                    let ratio = g.samples[pos].total_ns as f64 / base;
-                    let lvl = if ratio <= 0.85 {
-                        0
-                    } else if ratio <= 1.03 {
-                        2
-                    } else if ratio <= 1.15 {
-                        3
-                    } else if ratio <= 1.30 {
-                        4
-                    } else if ratio <= 1.50 {
-                        5
-                    } else if ratio <= 1.80 {
-                        6
-                    } else {
-                        7
-                    };
-                    out.last_bar[k] = lvl;
-                }
+            let show = n.min(32);
+            let start_bar = 32 - show;
+            for i in 0..show {
+                let age = show - 1 - i;
+                let pos = (g.cursor + WINDOW - 1 - age) % WINDOW;
+                let ratio = g.samples[pos].total_ns as f64 / base;
+                let lvl = if ratio <= 0.85 {
+                    0
+                } else if ratio <= 1.03 {
+                    2
+                } else if ratio <= 1.15 {
+                    3
+                } else if ratio <= 1.30 {
+                    4
+                } else if ratio <= 1.50 {
+                    5
+                } else if ratio <= 1.80 {
+                    6
+                } else {
+                    7
+                };
+                out.last_bar[start_bar + i] = lvl;
             }
         }
         out
@@ -443,9 +446,9 @@ impl FpsMonitor {
     pub fn format_compact_pill(&self) -> String {
         let s = self.snapshot();
         let hw = sensors::sample_sensors(s.little_core, s.pinned_core);
-        CACHED_BIG_MHZ.store(hw.big_mhz, Ordering::Relaxed);
-        CACHED_LIT_MHZ.store(hw.little_mhz, Ordering::Relaxed);
-        CACHED_TEMP_X10.store((hw.temp_c * 10.0).max(0.0) as u32, Ordering::Relaxed);
+        if hw.big_mhz > 0 { CACHED_BIG_MHZ.store(hw.big_mhz, Ordering::Relaxed); }
+        if hw.little_mhz > 0 { CACHED_LIT_MHZ.store(hw.little_mhz, Ordering::Relaxed); }
+        if hw.temp_c > 0.1 { CACHED_TEMP_X10.store((hw.temp_c * 10.0) as u32, Ordering::Relaxed); }
         let _ = self.update_thermal_slope(hw.temp_c);
         let temp_s = if hw.temp_c > 0.1 {
             format!("{:.0}C", hw.temp_c)
@@ -461,9 +464,9 @@ impl FpsMonitor {
     pub fn format_hud(&self) -> String {
         let s = self.snapshot();
         let hw = sensors::sample_sensors(s.little_core, s.pinned_core);
-        CACHED_BIG_MHZ.store(hw.big_mhz, Ordering::Relaxed);
-        CACHED_LIT_MHZ.store(hw.little_mhz, Ordering::Relaxed);
-        CACHED_TEMP_X10.store((hw.temp_c * 10.0).max(0.0) as u32, Ordering::Relaxed);
+        if hw.big_mhz > 0 { CACHED_BIG_MHZ.store(hw.big_mhz, Ordering::Relaxed); }
+        if hw.little_mhz > 0 { CACHED_LIT_MHZ.store(hw.little_mhz, Ordering::Relaxed); }
+        if hw.temp_c > 0.1 { CACHED_TEMP_X10.store((hw.temp_c * 10.0) as u32, Ordering::Relaxed); }
         let slope = self.update_thermal_slope(hw.temp_c);
         const BARS: [char; 8] = ['_', '.', '-', '=', '+', '*', '#', '!'];
         let mut graph = String::with_capacity(32);
@@ -476,10 +479,15 @@ impl FpsMonitor {
         } else {
             thermal_label().to_string()
         };
-        let clk_s = if hw.big_mhz > 0 || hw.little_mhz > 0 {
-            format!("Big:{}MHz Lit:{}MHz", hw.big_mhz, hw.little_mhz)
+        let gpu_s = if hw.gpu_busy_pct >= 0 {
+            format!(" GPU:{}%", hw.gpu_busy_pct)
         } else {
-            "Clks:locked".to_string()
+            String::new()
+        };
+        let clk_s = if hw.big_mhz > 0 || hw.little_mhz > 0 {
+            format!("Big:{}MHz Lit:{}MHz{}", hw.big_mhz, hw.little_mhz, gpu_s)
+        } else {
+            format!("Clks:locked{}", gpu_s)
         };
         let diag = Self::diagnose(&s, hw.temp_c);
 
@@ -521,7 +529,7 @@ impl FpsMonitor {
              MEM(iOS-Foot): Priv:{:.1}MB PSS:{:.1}MB RSS:{:.1}MB Swap:{:.1}MB | THR:{}\n\
              SILICON: {} | ProcCPU:{:.1}% | MajFlt:{} MinFlt:{}\n\
              FRAME: Avg {:>5.2}ms | P99 {:>5.2}ms | Max {:>5.2}ms | Jit ±{:.2}ms | F#{}\n\
-             HIST : <17ms:{:.0}% | 17-22:{:.0}% | 22-34:{:.0}% | >34ms:{:.0}%\n\
+             HIST : OK:{:.0}% | JIT:{:.0}% | SPK:{:.0}% | DRP:{:.0}%\n\
              STAGE: CPU {:>4.0}us | GPU-HW {:>4.0}us | ACQ {:>4.2}ms | PRES {:>4.0}us\n\
              ALERT: Spikes:{} Drops:{} Flicker:{} | KLOG:{} (W:{} E:{})\n\
              GRAPH: [{}]",

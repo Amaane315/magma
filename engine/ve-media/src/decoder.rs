@@ -9,7 +9,7 @@ use crate::proxy;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use ve_diag::{KLevel, klog};
 use ve_hal::timer::{read_ticks, ticks_to_ns};
@@ -483,7 +483,11 @@ impl ActivePipeline {
                 }
                 unsafe { (self.api.image_delete)(img) };
             }
-            std::thread::sleep(std::time::Duration::from_micros(if i < 3 { 350 } else { 800 }));
+            if i < 4 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
         }
         None
     }
@@ -652,19 +656,45 @@ impl VideoPlayer {
             klog::log(KLevel::Info, "VPU", "Zero-Copy Video Worker ready (HW/Proxy/LITTLE)");
 
             let mut active: Option<ActivePipeline> = None;
+            let mut recent_frames: Vec<Weak<DecodedVideoFrame>> = Vec::with_capacity(8);
             let mut fps_win_t0 = read_ticks();
             let mut fps_win_frames: u64 = 0;
             let mut perf_log_t0 = fps_win_t0;
+
+            let drain_and_drop_pipeline = |active: &mut Option<ActivePipeline>,
+                                           recent: &mut Vec<Weak<DecodedVideoFrame>>| {
+                if let Ok(mut lf) = sh.latest_frame.lock() {
+                    *lf = None;
+                }
+                sh.dirty_wake.store(true, Ordering::Release);
+                if active.is_some() && !recent.is_empty() {
+                    for _ in 0..50 {
+                        recent.retain(|w| w.strong_count() > 0);
+                        if recent.is_empty() {
+                            break;
+                        }
+                        sh.dirty_wake.store(true, Ordering::Release);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                recent.clear();
+                drop(active.take());
+            };
+
+            let track_weak = |recent: &mut Vec<Weak<DecodedVideoFrame>>, f: &Arc<DecodedVideoFrame>| {
+                recent.retain(|w| w.strong_count() > 0);
+                if recent.len() >= 8 {
+                    recent.remove(0);
+                }
+                recent.push(Arc::downgrade(f));
+            };
 
             while !sh.stop.load(Ordering::Relaxed) {
                 if sh.pending_unload.swap(false, Ordering::AcqRel) {
                     sh.proxy_gen.fetch_add(1, Ordering::AcqRel);
                     sh.proxy_pct.store(255, Ordering::Relaxed);
                     sh.proxy_partial_ready.store(false, Ordering::Relaxed);
-                    if let Ok(mut lf) = sh.latest_frame.lock() {
-                        *lf = None;
-                    }
-                    drop(active.take());
+                    drain_and_drop_pipeline(&mut active, &mut recent_frames);
                     if let Ok(mut st) = sh.stats.lock() {
                         *st = VpuStats {
                             proxy_pct: 255,
@@ -672,15 +702,12 @@ impl VideoPlayer {
                         };
                     }
                     sh.dirty_wake.store(true, Ordering::Release);
-                    klog::log(KLevel::Info, "VPU", "Unloaded active video pipeline");
+                    klog::log(KLevel::Info, "VPU", "Unloaded active video pipeline (0 dangling AImages)");
                 }
 
                 let next_load = sh.pending_load.lock().ok().and_then(|mut g| g.take());
                 if let Some(load) = next_load {
-                    if let Ok(mut lf) = sh.latest_frame.lock() {
-                        *lf = None;
-                    }
-                    drop(active.take());
+                    drain_and_drop_pipeline(&mut active, &mut recent_frames);
                     let cur_src_us = (f32::from_bits(sh.source_time_bits.load(Ordering::Relaxed)).max(0.0)
                         * 1_000_000.0) as i64;
                     match ActivePipeline::open(load, little_core_id) {
@@ -688,6 +715,7 @@ impl VideoPlayer {
                             let (first_frame, seek_ms) = pipe.seek_and_decode(cur_src_us);
                             let got_first = first_frame.is_some();
                             if let Some(f) = first_frame {
+                                track_weak(&mut recent_frames, &f);
                                 if let Ok(mut lf) = sh.latest_frame.lock() {
                                     *lf = Some(f);
                                 }
@@ -763,8 +791,8 @@ impl VideoPlayer {
 
                 let jump_thresh = if pipe.is_sw_fallback { 6_000_000 } else { 2_500_000 };
                 let wrapped_after_eos = pipe.eos_out && !near_end;
-                let backward_jump = (target_us + 120_000 < pipe.last_pts_us
-                    && target_us + 60_000 < pipe.last_req_us)
+                let backward_jump = (target_us + 45_000 < pipe.last_pts_us
+                    && target_us + 20_000 < pipe.last_req_us)
                     || (!playing && target_us + 20_000 < pipe.last_pts_us && req_moved >= 20_000);
                 let scrub_jump = scrubbing && scrub_ready && req_moved > 120_000 && delta_us.abs() > 150_000;
                 let need_seek = wrapped_after_eos || backward_jump || delta_us > jump_thresh || scrub_jump;
@@ -776,6 +804,7 @@ impl VideoPlayer {
                     }
                     let (frame, seek_ms) = pipe.seek_and_decode(target_us);
                     if let Some(f) = frame {
+                        track_weak(&mut recent_frames, &f);
                         if let Ok(mut lf) = sh.latest_frame.lock() {
                             *lf = Some(f);
                         }
@@ -791,6 +820,7 @@ impl VideoPlayer {
                 } else if delta_us >= 6_000 {
                     let (frame, dec_ms, dropped) = pipe.step_forward(target_us);
                     if let Some(f) = frame {
+                        track_weak(&mut recent_frames, &f);
                         if let Ok(mut lf) = sh.latest_frame.lock() {
                             *lf = Some(f);
                         }

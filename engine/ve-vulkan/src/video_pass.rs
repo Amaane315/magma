@@ -53,6 +53,7 @@ struct CachedAhbImage {
     view: vk::ImageView,
     desc_set: vk::DescriptorSet,
     initialized: bool,
+    last_pts_us: i64,
     last_frame: u64,
 }
 
@@ -63,13 +64,13 @@ pub struct PreparedVideoDraw {
     pub image: vk::Image,
     pub ext_format: u64,
     pub already_initialized: bool,
+    pub needs_foreign_acquire: bool,
 }
 
 pub struct VideoVulkanPass {
     ahb_loader: ash::android::external_memory_android_hardware_buffer::Device,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     render_pass: vk::RenderPass,
-    extent: vk::Extent2D,
 
     current_video_gen: u64,
     current_format: vk::Format,
@@ -96,7 +97,6 @@ impl VideoVulkanPass {
         device: &ash::Device,
         mem_props: vk::PhysicalDeviceMemoryProperties,
         render_pass: vk::RenderPass,
-        extent: vk::Extent2D,
     ) -> Self {
         let ahb_loader =
             ash::android::external_memory_android_hardware_buffer::Device::new(instance, device);
@@ -104,7 +104,6 @@ impl VideoVulkanPass {
             ahb_loader,
             mem_props,
             render_pass,
-            extent,
             current_video_gen: 0,
             current_format: vk::Format::UNDEFINED,
             current_ext_format: 0,
@@ -323,21 +322,12 @@ impl VideoVulkanPass {
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let viewports = [vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: self.extent.width as f32,
-            height: self.extent.height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        }];
-        let scissors = [vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: self.extent,
-        }];
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-            .viewports(&viewports)
-            .scissors(&scissors);
+            .viewport_count(1)
+            .scissor_count(1);
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
             .cull_mode(vk::CullModeFlags::NONE)
@@ -364,6 +354,7 @@ impl VideoVulkanPass {
             .rasterization_state(&raster)
             .multisample_state(&multisample)
             .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic_state)
             .layout(pipeline_layout)
             .render_pass(self.render_pass)
             .subpass(0)];
@@ -440,7 +431,9 @@ impl VideoVulkanPass {
             self.cache_hits += 1;
             entry.last_frame = self.frame_seq;
             let was_init = entry.initialized;
+            let content_changed = !was_init || entry.last_pts_us != frame.pts_us;
             entry.initialized = true;
+            entry.last_pts_us = frame.pts_us;
             return Ok(PreparedVideoDraw {
                 pipeline: self.pipeline,
                 pipeline_layout: self.pipeline_layout,
@@ -448,6 +441,7 @@ impl VideoVulkanPass {
                 image: entry.image,
                 ext_format: self.current_ext_format,
                 already_initialized: was_init,
+                needs_foreign_acquire: content_changed,
             });
         }
 
@@ -605,6 +599,7 @@ impl VideoVulkanPass {
             view,
             desc_set,
             initialized: true,
+            last_pts_us: frame.pts_us,
             last_frame: self.frame_seq,
         });
 
@@ -615,6 +610,7 @@ impl VideoVulkanPass {
             image,
             ext_format: self.current_ext_format,
             already_initialized: false,
+            needs_foreign_acquire: true,
         })
     }
 
@@ -622,6 +618,25 @@ impl VideoVulkanPass {
         let total = (self.cache_hits + self.cache_misses).max(1);
         let pct = ((self.cache_hits as f64 * 100.0) / total as f64) as f32;
         (pct, self.cache.len() as u32)
+    }
+
+    pub fn release_cache_if_nonempty(&mut self, device: &ash::Device) {
+        if !self.cache.is_empty() {
+            let cnt = self.cache.len();
+            unsafe {
+                let _ = device.device_wait_idle();
+            }
+            self.clear_cache(device);
+            self.current_video_gen = 0;
+            self.cache_hits = 0;
+            self.cache_misses = 0;
+            self.cache_evicts = 0;
+            klog::log(
+                KLevel::Info,
+                "VK-VID",
+                &format!("Released {cnt} cached AHB VRAM slots on media unload"),
+            );
+        }
     }
 
     pub fn destroy(&mut self, device: &ash::Device) {
