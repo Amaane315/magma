@@ -269,7 +269,6 @@ fn open_best_surface_encoder(
         attempts.push((Some("c2.android.avc.encoder"), "video/avc", 30, 1, "SW-AVC"));
         attempts.push((Some("c2.android.hevc.encoder"), "video/hevc", 30, 1, "SW-HEVC"));
     }
-    attempts.push((Some("c2.android.vp9.encoder"), "video/x-vnd.on2.vp9", 30, 1, "SW-VP9"));
     attempts.push((Some("c2.android.av1.encoder"), "video/av01", 30, 1, "SW-AV1"));
 
     let mut last_err = 0i32;

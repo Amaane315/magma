@@ -350,12 +350,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             String optFlow = expFps > 60 ? "GPU Bidirectional Optical Flow ACTIVE (" + expFps + "fps synthesis)" : "Native Frame Cadence + GPU CAS/ACES/LUT/Wheels";
             String dstNote = "Gallery -> Movies/Magma/ (Auto-Publish, 0-Byte Protected)";
             deliverSpecCard.setText(
-                    "PIPELINE : CPU All-8 Decode -> Adreno Vulkan 1.1 Grade -> HW/SW Surface Encode -> MP4
-"
-                  + "MOTION   : " + optFlow + "
-"
-                  + "SOURCE   : Original Master File (Proxy NEVER used for Export!) | Clip: " + lastImportedName + "
-"
+                    "PIPELINE : CPU All-8 Decode -> Adreno Vulkan 1.1 Grade -> HW/SW Surface Encode -> MP4\n"
+                  + "MOTION   : " + optFlow + "\n"
+                  + "SOURCE   : Original Master File (Proxy NEVER used for Export!) | Clip: " + lastImportedName + "\n"
                   + "OUTPUT   : " + dstNote
             );
         }
