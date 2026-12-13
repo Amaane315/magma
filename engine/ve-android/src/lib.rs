@@ -622,18 +622,19 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeDumpDiagnostics<
                 frames_block,
                 klog::format_console(KLevel::Info, 256)
             );
-            let tmp_dir = PathBuf::from(&dir).join("magma_tmp");
-            let _ = fs::create_dir_all(&tmp_dir);
-            let up_s = klog::uptime_us() / 1_000_000;
-            let snap_name = format!("dump_{up_s}s.log");
-            let snap_path = tmp_dir.join(&snap_name);
-            let latest_path = tmp_dir.join("magma_diag.log");
-            let _ = fs::write(&snap_path, &dump);
-            let _ = fs::write(&latest_path, &dump);
-            let kb = dump.len() as f64 / 1024.0;
-            let summary = format!(
-                "Saved {kb:.1}KB -> magma_tmp/{snap_name} (NOT copied; use COPY VIEW or 'cat {snap_name}')"
+            let _ = &dir;
+            let health_tail = ve_diag::flight_disk::read_filtered_tail(|l| l.contains("[HEALTH]"), 20);
+            let health_block = if health_tail.is_empty() {
+                "  (no health samples yet)".to_string()
+            } else {
+                health_tail.join("\n")
+            };
+            let full_summary = format!(
+                "{dump}\n--- LAST {} HEALTH (CORES/GPU/MEM/FD) ---\n{health_block}\n",
+                health_tail.len()
             );
+            let save_res = ve_diag::flight_disk::write_summary_file(full_summary);
+            let summary = format!("{save_res} -> Download/MagmaLogs/");
             klog::log(KLevel::Info, "DUMP", &summary);
             JString::from_str(env, &summary)
         })

@@ -12,6 +12,7 @@ pub fn exec_cmd(raw_cmd: &str, hud_text: &str) -> String {
                   spikes [N]   - Last N slow frames (>20ms) with exact culprit pinpointed\n\
                   proxy        - Proxy transcode audit, PlaneAudit & stage times\n\
                   audio        - AAudio status, sample rate, XRuns & AUD_OUT latency\n\
+                  health       - Last 25 CPU per-thread core, GPU, RAM & FD leak records\n\
                   freq         - Live HUD, CPU Big/Lit MHz, Thermal & Histogram\n\
                   grep <word>  - Search entire disk flight log (ktrace_session.log)\n\
                   tail [N]     - Last N raw disk flight-recorder lines\n\
@@ -120,7 +121,8 @@ pub fn exec_cmd(raw_cmd: &str, hud_text: &str) -> String {
             let Some(dir) = flight_disk::tmp_dir() else {
                 return "tmp_dir not initialized".to_string();
             };
-            let path = dir.join(arg);
+            let p1 = dir.join("session_logs").join(arg);
+            let path = if p1.exists() { p1 } else { dir.join(arg) };
             let Ok(f) = File::open(&path) else {
                 return format!("File not found: {}", path.display());
             };
@@ -137,6 +139,20 @@ pub fn exec_cmd(raw_cmd: &str, hud_text: &str) -> String {
                 ring.len(),
                 ring.into_iter().collect::<Vec<_>>().join("\n")
             )
+        }
+        "uilog" => {
+            if !arg.is_empty() {
+                klog::log(klog::KLevel::Info, "UI-ACT", arg);
+            }
+            "OK".to_string()
+        }
+        "health" | "mem" | "cores" => {
+            let lines = flight_disk::read_filtered_tail(|l| l.contains("[HEALTH]"), 25);
+            if lines.is_empty() {
+                "No [HEALTH] snapshots yet (wait 2s).".to_string()
+            } else {
+                format!("=== HEALTH: CORES / GPU / RAM / FD ({}) ===\n{}", lines.len(), lines.join("\n"))
+            }
         }
         "export" | "exp" => {
             let lines = flight_disk::read_filtered_tail(|l| l.contains("[EXPORT"), 50);

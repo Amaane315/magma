@@ -139,12 +139,30 @@ pub struct TimelineClip {
     pub name: String,
     pub start_sec: f32,
     pub duration_sec: f32,
+    pub source_duration_sec: f32,
     pub trim_in_sec: f32,
     pub width: u32,
     pub height: u32,
     pub color: [f32; 4],
     pub style: f32,
     pub seed: f32,
+}
+
+struct RetainedMedia {
+    vid_fd: i32,
+    aud_fd: i32,
+    name: String,
+    width: u32,
+    height: u32,
+}
+
+impl Drop for RetainedMedia {
+    fn drop(&mut self) {
+        unsafe {
+            if self.vid_fd >= 0 { libc::close(self.vid_fd); }
+            if self.aud_fd >= 0 { libc::close(self.aud_fd); }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,6 +189,7 @@ struct EditorDoc {
     playing: bool,
     fx: FxParams,
     drag: DragMode,
+    drag_undo_pushed: bool,
     drag_start_x: f32,
     drag_orig_start: f32,
     drag_orig_dur: f32,
@@ -178,6 +197,7 @@ struct EditorDoc {
     pinch_start_dist: f32,
     pinch_start_zoom: f32,
     cache_dir: Option<String>,
+    retained_media: Option<RetainedMedia>,
 }
 
 impl EditorDoc {
@@ -210,6 +230,7 @@ impl EditorDoc {
             playing: false,
             fx: FxParams::default(),
             drag: DragMode::None,
+            drag_undo_pushed: false,
             drag_start_x: 0.0,
             drag_orig_start: 0.0,
             drag_orig_dur: 0.0,
@@ -217,6 +238,7 @@ impl EditorDoc {
             pinch_start_dist: 0.0,
             pinch_start_zoom: 1.0,
             cache_dir: None,
+            retained_media: None,
         }
     }
 
@@ -431,7 +453,10 @@ impl TimelineState {
     pub fn is_proxy_building(&self) -> bool {
         self.video_player
             .get()
-            .map(|p| p.stats().proxy_pct <= 100)
+            .map(|p| {
+                let s = p.stats();
+                s.proxy_pct <= 100 && !s.proxy_partial_ready
+            })
             .unwrap_or(false)
     }
 
@@ -610,6 +635,7 @@ impl TimelineState {
                 name: name.to_string(),
                 start_sec: start,
                 duration_sec: dur,
+                source_duration_sec: dur,
                 trim_in_sec: 0.0,
                 width,
                 height,
@@ -758,7 +784,24 @@ impl TimelineState {
         width: u32,
         height: u32,
     ) {
-        let cache_dir = self.doc.lock().ok().and_then(|g| g.cache_dir.clone());
+        let cache_dir = if let Ok(mut g) = self.doc.lock() {
+            let rv = unsafe { libc::dup(video_fd) };
+            let ra = unsafe { libc::dup(if audio_fd >= 0 { audio_fd } else { video_fd }) };
+            if rv >= 0 {
+                g.retained_media = Some(RetainedMedia {
+                    vid_fd: rv,
+                    aud_fd: ra,
+                    name: name.to_string(),
+                    width,
+                    height,
+                });
+            } else if ra >= 0 {
+                unsafe { libc::close(ra) };
+            }
+            g.cache_dir.clone()
+        } else {
+            None
+        };
         let auto_proxy = width.max(height) > 1920;
         let player = self.ensure_video_player(0);
         if let Err(e) = player.load_fds(
@@ -832,6 +875,7 @@ impl TimelineState {
     pub fn editor_action(&self, action_id: i32, value: f32) -> String {
         let mut msg = String::new();
         let mut should_unload = false;
+        let mut reattach_args: Option<(i32, i32, String, u32, u32)> = None;
         if let Ok(mut g) = self.doc.lock() {
             match action_id {
                 1 => {
@@ -861,6 +905,7 @@ impl TimelineState {
                                     name: c.name,
                                     start_sec: ph,
                                     duration_sec: right_dur,
+                                    source_duration_sec: c.source_duration_sec,
                                     trim_in_sec: c.trim_in_sec + left_dur,
                                     width: c.width,
                                     height: c.height,
@@ -895,6 +940,7 @@ impl TimelineState {
                 }
                 4 => {
                     if let Some(prev) = g.undo_stack.pop() {
+                        let was_empty = g.clips.is_empty();
                         if g.redo_stack.len() >= 24 {
                             g.redo_stack.remove(0);
                         }
@@ -902,6 +948,14 @@ impl TimelineState {
                         g.redo_stack.push(cur);
                         g.selected_id = g.clips.first().map(|c| c.id);
                         g.recalc_timeline_len();
+                        if !was_empty && g.clips.is_empty() {
+                            g.playing = false;
+                            should_unload = true;
+                        } else if was_empty && !g.clips.is_empty() {
+                            if let Some(ref rm) = g.retained_media {
+                                reattach_args = Some((rm.vid_fd, rm.aud_fd, rm.name.clone(), rm.width, rm.height));
+                            }
+                        }
                         msg = format!("Undo (stack:{}/{})", g.undo_stack.len(), g.redo_stack.len());
                         klog::log(KLevel::Info, "EDITOR", &msg);
                     } else {
@@ -910,6 +964,7 @@ impl TimelineState {
                 }
                 31 => {
                     if let Some(next) = g.redo_stack.pop() {
+                        let was_empty = g.clips.is_empty();
                         if g.undo_stack.len() >= 24 {
                             g.undo_stack.remove(0);
                         }
@@ -917,6 +972,14 @@ impl TimelineState {
                         g.undo_stack.push(cur);
                         g.selected_id = g.clips.first().map(|c| c.id);
                         g.recalc_timeline_len();
+                        if !was_empty && g.clips.is_empty() {
+                            g.playing = false;
+                            should_unload = true;
+                        } else if was_empty && !g.clips.is_empty() {
+                            if let Some(ref rm) = g.retained_media {
+                                reattach_args = Some((rm.vid_fd, rm.aud_fd, rm.name.clone(), rm.width, rm.height));
+                            }
+                        }
                         msg = format!("Redo (stack:{}/{})", g.undo_stack.len(), g.redo_stack.len());
                         klog::log(KLevel::Info, "EDITOR", &msg);
                     } else {
@@ -1229,6 +1292,18 @@ impl TimelineState {
             if let Some(a) = self.audio_player.get() {
                 a.unload();
             }
+        } else if let Some((vfd, afd, nm, w, h)) = reattach_args {
+            let cache_dir = self.doc.lock().ok().and_then(|g| g.cache_dir.clone());
+            let auto_proxy = w.max(h) > 1920;
+            let player = self.ensure_video_player(0);
+            if let Err(e) = player.load_fds(vfd, vfd, -1, -1, nm.clone(), auto_proxy, cache_dir.as_deref()) {
+                klog::log(KLevel::Err, "VPU", &format!("Undo re-attach video failed: {e}"));
+            } else {
+                klog::log(KLevel::Info, "VPU", &format!("Undo re-attached video+audio '{nm}'"));
+            }
+            if afd >= 0 {
+                self.ensure_audio_player().load_fd(afd, nm);
+            }
         }
         self.notify_dirty();
         msg
@@ -1322,11 +1397,11 @@ impl TimelineState {
                                 if let Some((id, orig_s, orig_d, orig_trim, mode)) = hit {
                                     g.selected_id = Some(id);
                                     g.drag = mode;
+                                    g.drag_undo_pushed = false;
                                     g.drag_start_x = x;
                                     g.drag_orig_start = orig_s;
                                     g.drag_orig_dur = orig_d;
                                     g.drag_orig_trim_in = orig_trim;
-                                    g.push_undo();
                                 } else {
                                     g.drag = DragMode::Scrub;
                                     g.playhead_sec = ((x - track_left) * px_to_sec).clamp(0.0, g.timeline_len_sec);
@@ -1346,6 +1421,10 @@ impl TimelineState {
                             g.playhead_sec = ((x - track_left) * px_to_sec).clamp(0.0, tl_len);
                         }
                         DragMode::MoveClip(id) => {
+                            if !g.drag_undo_pushed && (x - g.drag_start_x).abs() > 4.0 {
+                                g.push_undo();
+                                g.drag_undo_pushed = true;
+                            }
                             let target_row = ((y - tl_top) / (row_h + track_gap)) as usize;
                             let target_video_trk = g
                                 .tracks
@@ -1353,13 +1432,17 @@ impl TimelineState {
                                 .filter(|t| t.kind == TrackKind::Video)
                                 .map(|t| t.id);
                             if let Some(c) = g.clips.iter_mut().find(|c| c.id == id) {
-                                c.start_sec = (orig_start + dx_sec).clamp(0.0, (tl_len - 0.5).max(0.0));
+                                c.start_sec = (orig_start + dx_sec).clamp(0.0, (tl_len + 10.0).max(0.0));
                                 if let Some(tid) = target_video_trk {
                                     c.track_id = tid;
                                 }
                             }
                         }
                         DragMode::TrimLeft(id) => {
+                            if !g.drag_undo_pushed && (x - g.drag_start_x).abs() > 4.0 {
+                                g.push_undo();
+                                g.drag_undo_pushed = true;
+                            }
                             if let Some(c) = g.clips.iter_mut().find(|c| c.id == id) {
                                 let max_shift = (orig_dur - 0.4).max(0.0);
                                 let min_shift = -orig_start.min(orig_trim);
@@ -1370,15 +1453,25 @@ impl TimelineState {
                             }
                         }
                         DragMode::TrimRight(id) => {
+                            if !g.drag_undo_pushed && (x - g.drag_start_x).abs() > 4.0 {
+                                g.push_undo();
+                                g.drag_undo_pushed = true;
+                            }
                             if let Some(c) = g.clips.iter_mut().find(|c| c.id == id) {
-                                c.duration_sec = (orig_dur + dx_sec).clamp(0.4, tl_len.max(orig_dur));
+                                let max_dur = (c.source_duration_sec - c.trim_in_sec).max(orig_dur).max(0.4);
+                                c.duration_sec = (orig_dur + dx_sec).clamp(0.4, max_dur);
                             }
                         }
                         DragMode::None => {}
                     }
                 }
                 1 | 3 => {
+                    if g.drag_undo_pushed {
+                        g.recalc_timeline_len();
+                        klog::log(KLevel::Info, "EDITOR", &format!("Timeline edit done (len={:.2}s)", g.timeline_len_sec));
+                    }
                     g.drag = DragMode::None;
+                    g.drag_undo_pushed = false;
                 }
                 _ => {}
             }

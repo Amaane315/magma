@@ -479,7 +479,9 @@ impl FpsMonitor {
         } else {
             thermal_label().to_string()
         };
-        let gpu_s = if hw.gpu_busy_pct >= 0 {
+        let gpu_s = if hw.gpu_busy_pct >= 0 && hw.gpu_mhz > 0 {
+            format!(" GPU:{}%@{}", hw.gpu_busy_pct, hw.gpu_mhz)
+        } else if hw.gpu_busy_pct >= 0 {
             format!(" GPU:{}%", hw.gpu_busy_pct)
         } else {
             String::new()
@@ -526,7 +528,7 @@ impl FpsMonitor {
         format!(
             "UI-FPS:{:>5.1} (1%Low:{:>5.1}) | {:.0}Hz C{} | DIAG:[{}] | {}\n\
              {}\n\
-             MEM(iOS-Foot): Priv:{:.1}MB PSS:{:.1}MB RSS:{:.1}MB Swap:{:.1}MB | THR:{}\n\
+             MEM(iOS-Foot): Priv:{:.1}MB PSS:{:.1}MB RSS:{:.1}MB Swap:{:.1}MB | THR:{} FD:{}\n\
              SILICON: {} | ProcCPU:{:.1}% | MajFlt:{} MinFlt:{}\n\
              FRAME: Avg {:>5.2}ms | P99 {:>5.2}ms | Max {:>5.2}ms | Jit ±{:.2}ms | F#{}\n\
              HIST : OK:{:.0}% | JIT:{:.0}% | SPK:{:.0}% | DRP:{:.0}%\n\
@@ -545,6 +547,7 @@ impl FpsMonitor {
             hw.rss_mb,
             hw.swap_mb,
             hw.threads,
+            hw.open_fds,
             clk_s,
             hw.proc_cpu_pct,
             hw.maj_faults,

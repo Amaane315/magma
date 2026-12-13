@@ -90,6 +90,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private volatile String lastPublishedMsg = "";
     private SurfaceView mainSurfaceView;
     private int lastDisplayRot = -1;
+    private float lastAudioGain = 1.0f;
+    private final java.util.concurrent.ConcurrentHashMap<String, Uri> publicLogUris = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, Long> mirroredLogSizes = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicBoolean logSyncBusy = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private volatile boolean publicLogsCleaned = false;
+    private long lastLogSyncMs = 0L;
 
     // Export Settings (Deliver Page)
     private boolean expHevc = false;
@@ -209,15 +215,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 updateExportUi();
             }
 
-            // Detect ROTATE_90 <-> ROTATE_270 flip on sensorLandscape (eliminates SUBOPTIMAL_KHR!)
-            int curRot = getCurrentDisplayRotation();
-            if (lastDisplayRot != -1 && curRot != lastDisplayRot && mainSurfaceView != null) {
-                Surface s = mainSurfaceView.getHolder().getSurface();
-                if (s != null && s.isValid()) {
-                    lastDisplayRot = curRot;
-                    nativeStopVulkan();
-                    nativeStartVulkan(s);
-                }
+            // Mirror <180KB split session logs to public Download/MagmaLogs/ every ~2.5s
+            long nowMs = System.currentTimeMillis();
+            if (publicLogsCleaned && nowMs - lastLogSyncMs >= 2500L) {
+                lastLogSyncMs = nowMs;
+                syncSessionLogsToDownloadsAsync(false);
             }
 
             if (hudOpen) hudView.setText(nativeGetFpsHud());
@@ -234,6 +236,107 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             handler.postDelayed(this, nextDelay);
         }
     };
+
+    private void cleanPublicMagmaLogsAsync() {
+        new Thread(() -> {
+            try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    getContentResolver().delete(
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                            MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?",
+                            new String[]{"%MagmaLogs%"}
+                    );
+                } else {
+                    File d = new File(getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "MagmaLogs");
+                    File[] old = d.listFiles();
+                    if (old != null) for (File f : old) f.delete();
+                }
+                publicLogUris.clear();
+                mirroredLogSizes.clear();
+            } catch (Throwable ignored) {
+            } finally {
+                publicLogsCleaned = true;
+            }
+        }, "magma-lcln").start();
+    }
+
+    private void syncSessionLogsToDownloadsAsync(final boolean showToast) {
+        if (!logSyncBusy.compareAndSet(false, true)) return;
+        new Thread(() -> {
+            int synced = 0;
+            try {
+                File logDir = new File(new File(getCacheDir(), "magma_tmp"), "session_logs");
+                File[] files = logDir.listFiles();
+                if (files != null) {
+                    for (File src : files) {
+                        if (!src.isFile()) continue;
+                        String name = src.getName();
+                        long len = src.length();
+                        if (len <= 0) continue;
+                        Long prev = mirroredLogSizes.get(name);
+                        if (!showToast && prev != null && prev == len) continue;
+
+                        if (Build.VERSION.SDK_INT >= 29) {
+                            Uri uri = publicLogUris.get(name);
+                            if (uri == null) {
+                                ContentValues cv = new ContentValues();
+                                cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                                cv.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+                                cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MagmaLogs");
+                                uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                                if (uri != null) publicLogUris.put(name, uri);
+                            }
+                            if (uri != null) {
+                                try (FileInputStream in = new FileInputStream(src);
+                                     OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                                    if (out != null) {
+                                        byte[] buf = new byte[32 * 1024];
+                                        int n;
+                                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                                        out.flush();
+                                        mirroredLogSizes.put(name, len);
+                                        synced++;
+                                    }
+                                }
+                            }
+                        } else {
+                            File dstDir = new File(getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "MagmaLogs");
+                            dstDir.mkdirs();
+                            File dst = new File(dstDir, name);
+                            try (FileInputStream in = new FileInputStream(src);
+                                 FileOutputStream out = new FileOutputStream(dst)) {
+                                byte[] buf = new byte[32 * 1024];
+                                int n;
+                                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                            }
+                            mirroredLogSizes.put(name, len);
+                            synced++;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                logSyncBusy.set(false);
+            }
+            if (showToast) {
+                final int cnt = synced;
+                runOnUiThread(() -> Toast.makeText(
+                        this,
+                        "Logs ready (" + cnt + " files, <200KB each) -> Download/MagmaLogs/",
+                        Toast.LENGTH_LONG
+                ).show());
+            }
+        }, "magma-lsync").start();
+    }
+
+    private void syncGeomSliders(float zoom, float rot, float tx, float px, float py, float ty) {
+        if (geomSliders[0] != null) geomSliders[0].bar.setProgress(Math.round(((zoom - 0.5f) / 2.0f) * 100f));
+        if (geomSliders[1] != null) geomSliders[1].bar.setProgress(Math.round(((rot + 3.14f) / 6.28f) * 100f));
+        if (geomSliders[2] != null) geomSliders[2].bar.setProgress(Math.round(((tx + 0.6f) / 1.2f) * 100f));
+        if (geomSliders[3] != null) geomSliders[3].bar.setProgress(Math.round(((px + 0.5f) / 1.0f) * 100f));
+        if (geomSliders[4] != null) geomSliders[4].bar.setProgress(Math.round(((py + 0.5f) / 1.0f) * 100f));
+        if (geomSliders[5] != null) geomSliders[5].bar.setProgress(Math.round(((ty + 0.6f) / 1.2f) * 100f));
+    }
 
     private void publishToGalleryAsync(final File srcTmp, final String displayName) {
         new Thread(() -> {
@@ -281,6 +384,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
             final String msg = savedLoc != null ? savedLoc : "Export save failed";
             lastPublishedMsg = msg;
+            nativeExecKernelCmd("uilog GALLERY_PUB: " + msg);
             runOnUiThread(() -> {
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
                 updateExportUi();
@@ -343,7 +447,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         highlightGroup(delivResBtns, rIdx);
         int fIdx = expFps == 24 ? 0 : (expFps == 30 ? 1 : (expFps == 60 ? 2 : (expFps == 90 ? 3 : 4)));
         highlightGroup(delivFpsBtns, fIdx);
-        int bIdx = expBitrateMbps <= 24 ? 0 : (expBitrateMbps <= 50 ? 1 : (expBitrateMbps <= 100 ? 2 : 3));
+        int bIdx = expBitrateMbps == 24 ? 0 : (expBitrateMbps == 50 ? 1 : (expBitrateMbps == 100 ? 2 : (expBitrateMbps == 200 ? 3 : -1)));
         highlightGroup(delivBitBtns, bIdx);
 
         if (deliverSpecCard != null) {
@@ -511,7 +615,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 if (fromUser) {
                     nativeEditorAction(actionId, val);
                     if (refreshScopes) updateColorScopesFromEngine();
-                    if (actionId == 28 && fairlightEqView != null) fairlightEqView.setGain(val, false);
+                    if (actionId == 28) { lastAudioGain = val; if (fairlightEqView != null) fairlightEqView.setGain(val, false); }
                 }
             }
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
@@ -637,7 +741,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         int sideH = Math.round(H * 0.428f);
         int botDockH = Math.round(H * 0.405f);
 
+        final Thread.UncaughtExceptionHandler prevUeh = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            try {
+                nativeExecKernelCmd("uilog JAVA_CRASH[" + t.getName() + "]: " + e.toString());
+            } catch (Throwable ignored) {}
+            if (prevUeh != null) prevUeh.uncaughtException(t, e);
+        });
         String bootStatus = nativeInitEngine(getCacheDir().getAbsolutePath());
+        cleanPublicMagmaLogsAsync();
 
         FrameLayout root = new FrameLayout(this);
         SurfaceView surfaceView = new SurfaceView(this);
@@ -929,7 +1041,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         nodeDock.addView(nodeGraphView);
         LinearLayout tr1 = new LinearLayout(this); tr1.setOrientation(LinearLayout.HORIZONTAL);
         tr1.addView(makeSlider("EXP", 100, 50, 6, -1.0f, 1.0f, "", colorSliders, 0, true));
-        tr1.addView(makeSlider("CON", 100, 33, 7, 0.5f, 2.0f, "", colorSliders, 1, true));
+        tr1.addView(makeSlider("CON", 150, 50, 7, 0.5f, 2.0f, "", colorSliders, 1, true));
         nodeDock.addView(tr1);
         LinearLayout tr2 = new LinearLayout(this); tr2.setOrientation(LinearLayout.HORIZONTAL);
         tr2.addView(makeSlider("SAT", 100, 50, 8, 0.0f, 2.0f, "", colorSliders, 2, true));
@@ -989,11 +1101,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         fLeft.setBackground(makePanelBg("#EC14151B", "#2D303C", 6f));
         fLeft.setPadding(8, 6, 8, 6);
         fLeft.addView(makeHdr("FUSION 3D PRESETS", "#C878F8"));
-        fLeft.addView(makeToolBtn("CINEMA PUSH-IN", "#CC262238", v -> Toast.makeText(this, nativeEditorAction(51, 0f), Toast.LENGTH_SHORT).show()));
-        fLeft.addView(makeToolBtn("3D CARD LEFT", "#CC262238", v -> Toast.makeText(this, nativeEditorAction(51, 1f), Toast.LENGTH_SHORT).show()));
-        fLeft.addView(makeToolBtn("3D CARD RIGHT", "#CC262238", v -> Toast.makeText(this, nativeEditorAction(51, 2f), Toast.LENGTH_SHORT).show()));
-        fLeft.addView(makeToolBtn("DUTCH ANGLE", "#CC262238", v -> Toast.makeText(this, nativeEditorAction(51, 3f), Toast.LENGTH_SHORT).show()));
-        fLeft.addView(makeToolBtn("PUNCH-IN 145%", "#CC262238", v -> Toast.makeText(this, nativeEditorAction(51, 4f), Toast.LENGTH_SHORT).show()));
+        fLeft.addView(makeToolBtn("CINEMA PUSH-IN", "#CC262238", v -> { syncGeomSliders(1.25f, 0f, 0f, 0f, 0f, 0f); Toast.makeText(this, nativeEditorAction(51, 0f), Toast.LENGTH_SHORT).show(); }));
+        fLeft.addView(makeToolBtn("3D CARD LEFT", "#CC262238", v -> { syncGeomSliders(0.92f, 0f, 0.06f, 0f, 0f, -0.28f); Toast.makeText(this, nativeEditorAction(51, 1f), Toast.LENGTH_SHORT).show(); }));
+        fLeft.addView(makeToolBtn("3D CARD RIGHT", "#CC262238", v -> { syncGeomSliders(0.92f, 0f, 0.06f, 0f, 0f, 0.28f); Toast.makeText(this, nativeEditorAction(51, 2f), Toast.LENGTH_SHORT).show(); }));
+        fLeft.addView(makeToolBtn("DUTCH ANGLE", "#CC262238", v -> { syncGeomSliders(1.15f, 0.14f, 0f, 0f, 0f, 0f); Toast.makeText(this, nativeEditorAction(51, 3f), Toast.LENGTH_SHORT).show(); }));
+        fLeft.addView(makeToolBtn("PUNCH-IN 145%", "#CC262238", v -> { syncGeomSliders(1.45f, 0f, 0f, 0f, -0.06f, 0f); Toast.makeText(this, nativeEditorAction(51, 4f), Toast.LENGTH_SHORT).show(); }));
         fLeft.addView(makeToolBtn("RESET 3D/XFORM", "#CC6B1E18", v -> {
             nativeEditorAction(23, 0f);
             resetSliders(geomSliders);
@@ -1057,7 +1169,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         aLeft.addView(audioBusText);
         aLeft.addView(makeToolBtn("MUTE / UNMUTE", "#CC185640", v -> {
             String m = nativeEditorAction(28, -1f);
-            fairlightEqView.setGain(1.0f, m.contains("MUTED"));
+            fairlightEqView.setGain(lastAudioGain, m.contains("MUTED"));
             Toast.makeText(this, m, Toast.LENGTH_SHORT).show();
         }));
         aLeft.addView(makeToolBtn("+ADD AUDIO TRACK", "#CC223A46", v -> Toast.makeText(this, nativeEditorAction(15, 2f), Toast.LENGTH_SHORT).show()));
@@ -1225,7 +1337,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             Toast.makeText(this, "Stopping render cleanly...", Toast.LENGTH_SHORT).show();
         }));
         actionRow.addView(makeFlexBtn("8-CORE STRESS", "#CC3B1D10", v -> nativeRunStressTest()));
-        actionRow.addView(makeFlexBtn("SAVE DUMP", "#CC18442C", v -> Toast.makeText(this, nativeDumpDiagnostics(getCacheDir().getAbsolutePath()), Toast.LENGTH_LONG).show()));
+        actionRow.addView(makeFlexBtn("SAVE DUMP", "#CC18442C", v -> {
+            nativeDumpDiagnostics(getCacheDir().getAbsolutePath());
+            syncSessionLogsToDownloadsAsync(true);
+        }));
         actionRow.addView(makeFlexBtn("COPY TOP", "#CC1E3446", v -> {
             String sum = nativeExecKernelCmd("top");
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -1301,7 +1416,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         });
         kTools.addView(filterBtn);
         kTools.addView(makeBtn("STRESS", "#CC3B1D10", v -> nativeRunStressTest()));
-        kTools.addView(makeBtn("SAVE DUMP", "#CC18442C", v -> Toast.makeText(this, nativeDumpDiagnostics(getCacheDir().getAbsolutePath()), Toast.LENGTH_LONG).show()));
+        kTools.addView(makeBtn("SAVE DUMP", "#CC18442C", v -> {
+            nativeDumpDiagnostics(getCacheDir().getAbsolutePath());
+            syncSessionLogsToDownloadsAsync(true);
+        }));
         kTools.addView(makeBtn("COPY VIEW", "#CC1E3852", v -> {
             CharSequence txt = consoleView.getText();
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -1361,6 +1479,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         setContentView(root);
         switchPage(1);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (publicLogsCleaned) {
+            nativeDumpDiagnostics(getCacheDir().getAbsolutePath());
+            syncSessionLogsToDownloadsAsync(false);
+        }
     }
 
     @Override
