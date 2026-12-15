@@ -155,14 +155,7 @@ void main() {
     } else {
         vec2 nuv = clamp(ruv, vec2(0.001), vec2(0.999));
         vec4 fl = texture(u_vfi_flow, nuv);
-        vec2 nuv_t = nuv;
-        // 1. Midpoint-to-bt flow advection (fixes 30fps->120fps bt=0.25 & 0.75 moving-edge shift!)
-        if (abs(bt - 0.5) > 0.05) {
-            vec2 vel = fl.zw - fl.xy;
-            nuv_t = clamp(nuv + vel * (0.5 - bt), vec2(0.001), vec2(0.999));
-            fl = texture(u_vfi_flow, nuv_t);
-        }
-        vec4 rm = texture(u_vfi_res, nuv_t); // x=fb_err, y=static_w, z=nn_warp_err, a=mask_p
+        vec4 rm = texture(u_vfi_res,  nuv); // x=fb_err, y=static_w, z=nn_warp_err, a=mask_p
 
         if (rm.a < -0.5) {
             if (bt < 0.5) {
@@ -187,77 +180,54 @@ void main() {
             mediump vec3 p0 = texture(u_prev, uv0).rgb;
             mediump vec3 c1 = texture(u_curr, uv1).rgb;
             mediump float warp_err = dot(abs(p0 - c1), vec3(0.3333));
-
-            // 2. Full-Res 2-Stage Micro-Flow Lock (snaps 1-3px coarse NN flow errors -> kills 480p double-edge smear!)
-            if (warp_err > 0.025 && warp_err < 0.28) {
-                const vec2 D4[4] = vec2[](
-                    vec2( 1.0,  0.0), vec2(-1.0,  0.0),
-                    vec2( 0.0,  1.0), vec2( 0.0, -1.0)
-                );
-                mediump float init_err = warp_err;
-                mediump float best_e = warp_err;
-                vec2 best_u0 = uv0;
-                vec2 best_u1 = uv1;
-                mediump vec3 best_p0 = p0;
-                mediump vec3 best_c1 = c1;
-
-                vec2 ms1 = step_uv * 2.5;
-                for (int k = 0; k < 4; k++) {
-                    vec2 d = D4[k] * ms1;
-                    vec2 cu0 = clamp(uv0 - d * bt, lo, hi);
-                    vec2 cu1 = clamp(uv1 + d * (1.0 - bt), lo, hi);
-                    mediump vec3 tp = texture(u_prev, cu0).rgb;
-                    mediump vec3 tc = texture(u_curr, cu1).rgb;
-                    mediump float e = dot(abs(tp - tc), vec3(0.3333));
-                    if (e < best_e) { best_e = e; best_u0 = cu0; best_u1 = cu1; best_p0 = tp; best_c1 = tc; }
-                }
-                vec2 base_u0 = best_u0;
-                vec2 base_u1 = best_u1;
-                vec2 ms2 = step_uv * 1.0;
-                for (int k = 0; k < 4; k++) {
-                    vec2 d = D4[k] * ms2;
-                    vec2 cu0 = clamp(base_u0 - d * bt, lo, hi);
-                    vec2 cu1 = clamp(base_u1 + d * (1.0 - bt), lo, hi);
-                    mediump vec3 tp = texture(u_prev, cu0).rgb;
-                    mediump vec3 tc = texture(u_curr, cu1).rgb;
-                    mediump float e = dot(abs(tp - tc), vec3(0.3333));
-                    if (e < best_e) { best_e = e; best_u0 = cu0; best_u1 = cu1; best_p0 = tp; best_c1 = tc; }
-                }
-                // Accept micro-lock ONLY on decisive >=22% error reduction (prevents flat-skin noise chasing!)
-                if (best_e < init_err * 0.78) {
-                    uv0 = best_u0; uv1 = best_u1; p0 = best_p0; c1 = best_c1; warp_err = best_e;
-                }
-            }
-
-            // 3. Decisive Occlusion Selection (breaks m~=0.5 ghost tie using temporal proximity!)
-            mediump float occ = max(smoothstep(0.035, 0.13, warp_err), smoothstep(1.0, 2.5, rm.x));
             mediump float m = clamp(rm.a, 0.0, 1.0);
-            mediump float temporal_tie = (bt < 0.5) ? 0.20 : -0.20;
-            mediump float m_biased = clamp(m + temporal_tie * occ, 0.0, 1.0);
-            mediump float m_eff = mix(m, smoothstep(0.32, 0.68, m_biased), occ);
 
+            // Trust metrics: FB consistency (rm.x), NN-grid warp match (rm.z), full-res warp match (warp_err)
+            mediump float fb_bad    = smoothstep(0.85, 2.40, rm.x);
+            mediump float err_bad   = smoothstep(0.055, 0.16, warp_err);
+            mediump float nn_bad    = smoothstep(0.050, 0.14, rm.z);
+            mediump float mask_conf = smoothstep(0.18, 0.36, abs(m - 0.5));
+
+            // Only sharpen occlusion mask when the network is genuinely confident which side is unoccluded
+            mediump float occ = max(smoothstep(0.035, 0.12, warp_err), smoothstep(0.9, 2.2, rm.x)) * mask_conf;
+            mediump float m_eff = mix(m, smoothstep(0.28, 0.72, m), occ);
             mediump float w0 = m_eff * (1.0 - bt);
             mediump float w1 = (1.0 - m_eff) * bt;
             mediump float alpha = w0 / max(w0 + w1, 0.0001);
 
-            // Blend-proportional CAS parity (0 boost on single-frame picks, +0.08 on 50/50 bilinear blend -> zero shimmer!)
             mediump float blend_mix = 1.0 - abs(2.0 * alpha - 1.0);
             mediump float warp_sharp = clamp(sharp + 0.08 * blend_mix, 0.0, 0.85);
+            mediump vec3 warped;
             if (alpha >= 0.94) {
-                col = sample_prev_sharp_c(p0, uv0, lo, hi, step_uv, warp_sharp);
+                warped = sample_prev_sharp_c(p0, uv0, lo, hi, step_uv, warp_sharp);
             } else if (alpha <= 0.06) {
-                col = sample_curr_sharp_c(c1, uv1, lo, hi, step_uv, warp_sharp);
+                warped = sample_curr_sharp_c(c1, uv1, lo, hi, step_uv, warp_sharp);
             } else {
                 mediump vec3 wp0 = sample_prev_sharp_c(p0, uv0, lo, hi, step_uv, warp_sharp);
                 mediump vec3 wp1 = sample_curr_sharp_c(c1, uv1, lo, hi, step_uv, warp_sharp);
-                col = mix(wp1, wp0, alpha);
+                warped = mix(wp1, wp0, alpha);
             }
 
-            if (warp_err > 0.28 && rm.z > 0.15) {
-                mediump vec3 snap = (bt < 0.5)
-                    ? sample_prev_sharp_c(texture(u_prev, sample_uv).rgb, sample_uv, lo, hi, step_uv, sharp)
-                    : sample_curr_sharp_c(texture(u_curr, sample_uv).rgb, sample_uv, lo, hi, step_uv, sharp);
-                col = mix(col, snap, smoothstep(0.28, 0.42, warp_err));
+            // Broken-flow rejection: NEVER stamp a broken warp onto faces, pillar edges, or fast fingers!
+            mediump float bad_flow = max(
+                fb_bad * smoothstep(0.035, 0.11, warp_err),
+                max(err_bad * nn_bad, err_bad * (1.0 - mask_conf))
+            );
+            // Reject severe FB blowups even on flat gray concrete/skin where warp_err looks small
+            bad_flow = max(bad_flow, smoothstep(2.6, 4.8, rm.x));
+
+            if (bad_flow > 0.01) {
+                mediump vec3 p_raw = texture(u_prev, sample_uv).rgb;
+                mediump vec3 c_raw = texture(u_curr, sample_uv).rgb;
+                mediump float raw_diff = dot(abs(p_raw - c_raw), vec3(0.3333));
+                // High-contrast moving edge -> crisp nearest real frame (zero ghost/tear); smooth area -> clean mix
+                mediump float edge_snap = smoothstep(0.06, 0.18, raw_diff);
+                mediump vec3 p_sh = sample_prev_sharp_c(p_raw, sample_uv, lo, hi, step_uv, sharp);
+                mediump vec3 c_sh = sample_curr_sharp_c(c_raw, sample_uv, lo, hi, step_uv, sharp);
+                mediump vec3 safe_col = mix(mix(p_sh, c_sh, bt), (bt < 0.5) ? p_sh : c_sh, edge_snap);
+                col = mix(warped, safe_col, bad_flow);
+            } else {
+                col = warped;
             }
         }
     }

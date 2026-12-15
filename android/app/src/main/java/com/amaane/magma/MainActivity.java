@@ -456,7 +456,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     ? (expFps > 60 ? 200 : 120)
                     : (expFps > 60 ? (expHevc ? 100 : 120) : 100);
             int effMbps = Math.max(8, Math.min(expBitrateMbps, maxPlayMbps));
-            String optFlow = "MagmaFlow-Nano v1 HQ-256 VFI (256x144 16-Tap + Full-Res MicroLock + High/HEVC)";
+            String optFlow = "MagmaFlow-Nano v1 HQ-256 CleanGuard VFI (256x144 16-Tap + EdgeFlow + High/HEVC)";
             String capNote = isSwPath
                     ? "SW Codec2 (>1080p) | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP"
                     : "HW Venus VPU | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP | BT.709";

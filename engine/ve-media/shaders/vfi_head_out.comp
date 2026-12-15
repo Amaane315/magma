@@ -55,17 +55,9 @@ void main() {
     vec2 inv_sz = 1.0 / vec2(float(pc.width), float(pc.height));
     vec2 uv = (vec2(float(x), float(y)) + 0.5) * inv_sz;
 
-    // 3x3 neural neighborhood static check (~30x29 px at 1080p -> zero edge-vs-interior tearing!)
-    float max_diff = 0.0;
-    for (int dy = -1; dy <= 1; dy++) {
-        for (int dx = -1; dx <= 1; dx++) {
-            vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * inv_sz, vec2(0.002), vec2(0.998));
-            vec3 p = textureLod(u_rgb_prev, suv, 0.0).rgb;
-            vec3 c = textureLod(u_rgb_curr, suv, 0.0).rgb;
-            max_diff = max(max_diff, dot(abs(p - c), vec3(0.333333)));
-        }
-    }
-    float static_w = 1.0 - smoothstep(0.010, 0.026, max_diff);
+    float grid_scale = float(max(pc.width, pc.height));
+    vec3 p_ctr = textureLod(u_rgb_prev, uv, 0.0).rgb;
+    vec3 c_ctr = textureLod(u_rgb_curr, uv, 0.0).rgb;
 
     uint pix = y * pc.width + x;
     uint sb = pc.st0_base + pix * pc.st0_stride_c4 + pc.st0_c4_off;
@@ -74,14 +66,42 @@ void main() {
     vec4 h_f  = ld4(a[pc.h0_off + pix * 2u]);
     vec4 h_s  = ld4(a[pc.h0_off + pix * 2u + 1u]);
 
-    vec4 fl = clamp(st_f + 0.05 * tanh(h_f), vec4(-0.25), vec4(0.25));
-    // Cleanly damp stray neural flow ONLY on genuinely static regions; moving pixels stay 100% full-velocity!
-    fl *= (1.0 - static_w);
+    // Physical per-frame flow cap (+-0.14 UV) prevents wild cross-frame pillar/shirt teleports
+    vec4 fl_raw = clamp(st_f + 0.05 * tanh(h_f), vec4(-0.14), vec4(0.14));
+    float fb_raw = length(fl_raw.xy + fl_raw.zw) * grid_scale;
+
+    // 3x3 static check + edge-preserving FB-weighted flow denoiser (kills face/pillar NN spikes!)
+    float max_diff = 0.0;
+    vec4 fl_acc = vec4(0.0);
+    float w_sum = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        int ny = clamp(int(y) + dy, 0, int(pc.height) - 1);
+        for (int dx = -1; dx <= 1; dx++) {
+            int nx = clamp(int(x) + dx, 0, int(pc.width) - 1);
+            vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * inv_sz, vec2(0.002), vec2(0.998));
+            vec3 p = textureLod(u_rgb_prev, suv, 0.0).rgb;
+            vec3 c = textureLod(u_rgb_curr, suv, 0.0).rgb;
+            max_diff = max(max_diff, dot(abs(p - c), vec3(0.333333)));
+
+            uint npix = uint(ny) * pc.width + uint(nx);
+            uint nsb = pc.st0_base + npix * pc.st0_stride_c4 + pc.st0_c4_off;
+            vec4 nfl = clamp(ld4(a[nsb]) + 0.05 * tanh(ld4(a[pc.h0_off + npix * 2u])), vec4(-0.14), vec4(0.14));
+            float n_fb = length(nfl.xy + nfl.zw) * grid_scale;
+            float cdiff = 0.5 * (dot(abs(p - p_ctr), vec3(0.333333)) + dot(abs(c - c_ctr), vec3(0.333333)));
+            float w = exp(-cdiff * 18.0) / (1.0 + 0.65 * n_fb);
+            if (dx == 0 && dy == 0) w *= 1.5;
+            fl_acc += nfl * w;
+            w_sum += w;
+        }
+    }
+    float static_w = 1.0 - smoothstep(0.010, 0.026, max_diff);
+    vec4 fl = (fl_acc / max(w_sum, 1e-4)) * (1.0 - static_w);
 
     float mask_p = 1.0 / (1.0 + exp(-clamp(st_s.x + h_s.x, -16.0, 16.0)));
 
-    // Bidirectional flow consistency & photometric verification at neural grid
-    float fb_err = length(fl.xy + fl.zw) * float(max(pc.width, pc.height));
+    // Keep worst-case FB error so genuinely broken face/pillar zones are ALWAYS flagged!
+    float fb_filt = length(fl.xy + fl.zw) * grid_scale;
+    float fb_err = max(fb_filt, 0.60 * fb_raw);
     vec3 w0 = textureLod(u_rgb_prev, clamp(uv + fl.xy, vec2(0.002), vec2(0.998)), 0.0).rgb;
     vec3 w1 = textureLod(u_rgb_curr, clamp(uv + fl.zw, vec2(0.002), vec2(0.998)), 0.0).rgb;
     float nn_warp_err = dot(abs(w0 - w1), vec3(0.333333));
