@@ -372,6 +372,9 @@ pub fn log(level: KLevel, subsys: &str, msg: &str) {
         sub_s
     );
     crate::flight_disk::append_line(core::str::from_utf8(line.as_bytes()).unwrap_or(""));
+    if level >= KLevel::Err || subsys == "RIFE" || subsys == "EXPORT" || subsys == "EXPORT-VK" {
+        crate::flight_disk::flush();
+    }
 }
 
 pub fn clear() {

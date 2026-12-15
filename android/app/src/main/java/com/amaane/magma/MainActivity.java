@@ -98,6 +98,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final java.util.concurrent.atomic.AtomicBoolean logSyncBusy = new java.util.concurrent.atomic.AtomicBoolean(false);
     private volatile boolean publicLogsCleaned = false;
     private long lastLogSyncMs = 0L;
+    private long lastAutoDumpSeq = -1L;
 
     // Export Settings (Deliver Page)
     private boolean expHevc = false;
@@ -283,15 +284,47 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }, "magma-rife-ext").start();
     }
 
+    private Uri findExistingPublicLogUri(String displayName) {
+        if (Build.VERSION.SDK_INT < 29) return null;
+        String[] proj = new String[]{MediaStore.MediaColumns._ID};
+        String sel = MediaStore.MediaColumns.DISPLAY_NAME + "=? AND " + MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?";
+        String[] args = new String[]{displayName, "%MagmaLogs%"};
+        try (Cursor c = getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj, sel, args, null)) {
+            if (c != null && c.moveToFirst()) {
+                long id = c.getLong(0);
+                return android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id);
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     private void cleanPublicMagmaLogsAsync() {
         new Thread(() -> {
             try {
                 if (Build.VERSION.SDK_INT >= 29) {
-                    getContentResolver().delete(
+                    Uri[] roots = new Uri[]{
                             MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                            MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?",
-                            new String[]{"%MagmaLogs%"}
-                    );
+                            MediaStore.Files.getContentUri("external")
+                    };
+                    String[] proj = new String[]{MediaStore.MediaColumns._ID};
+                    String sel = MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?";
+                    String[] args = new String[]{"%MagmaLogs%"};
+                    for (Uri rootUri : roots) {
+                        try (Cursor c = getContentResolver().query(rootUri, proj, sel, args, null)) {
+                            if (c != null) {
+                                while (c.moveToNext()) {
+                                    long id = c.getLong(0);
+                                    try {
+                                        getContentResolver().delete(
+                                                android.content.ContentUris.withAppendedId(rootUri, id),
+                                                null,
+                                                null
+                                        );
+                                    } catch (Throwable ignored) {}
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
                 } else {
                     File d = new File(getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "MagmaLogs");
                     File[] old = d.listFiles();
@@ -299,6 +332,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 }
                 publicLogUris.clear();
                 mirroredLogSizes.clear();
+                lastAutoDumpSeq = -1L;
             } catch (Throwable ignored) {
             } finally {
                 publicLogsCleaned = true;
@@ -311,6 +345,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         new Thread(() -> {
             int synced = 0;
             try {
+                long curSeq = nativeGetKernelSeq();
+                if (showToast || curSeq != lastAutoDumpSeq) {
+                    lastAutoDumpSeq = curSeq;
+                    nativeDumpDiagnostics(getCacheDir().getAbsolutePath());
+                }
                 File logDir = new File(new File(getCacheDir(), "magma_tmp"), "session_logs");
                 File[] files = logDir.listFiles();
                 if (files != null) {
@@ -325,11 +364,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         if (Build.VERSION.SDK_INT >= 29) {
                             Uri uri = publicLogUris.get(name);
                             if (uri == null) {
-                                ContentValues cv = new ContentValues();
-                                cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-                                cv.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
-                                cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MagmaLogs");
-                                uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                                uri = findExistingPublicLogUri(name);
+                                if (uri == null) {
+                                    ContentValues cv = new ContentValues();
+                                    cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                                    cv.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+                                    cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MagmaLogs");
+                                    uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                                }
                                 if (uri != null) publicLogUris.put(name, uri);
                             }
                             if (uri != null) {

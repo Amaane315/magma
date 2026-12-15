@@ -14,7 +14,7 @@ unsafe fn read_comm_stack(buf: &mut [u8; 32]) -> &str {
         libc::syscall(
             libc::SYS_openat,
             libc::AT_FDCWD,
-            c"/proc/self/comm".as_ptr(),
+            c"/proc/thread-self/comm".as_ptr(),
             libc::O_RDONLY | libc::O_CLOEXEC,
             0,
         )

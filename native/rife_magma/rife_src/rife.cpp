@@ -110,15 +110,18 @@ static void load_param_model(ncnn::Net& net, const std::wstring& modeldir, const
     }
 }
 #else
-static void load_param_model(ncnn::Net& net, const std::string& modeldir, const char* name)
+static int load_param_model(ncnn::Net& net, const std::string& modeldir, const char* name)
 {
-    char parampath[256];
-    char modelpath[256];
-    sprintf(parampath, "%s/%s.param", modeldir.c_str(), name);
-    sprintf(modelpath, "%s/%s.bin", modeldir.c_str(), name);
+    char parampath[512];
+    char modelpath[512];
+    snprintf(parampath, sizeof(parampath), "%s/%s.param", modeldir.c_str(), name);
+    snprintf(modelpath, sizeof(modelpath), "%s/%s.bin", modeldir.c_str(), name);
 
-    net.load_param(parampath);
-    net.load_model(modelpath);
+    if (net.load_param(parampath) != 0)
+        return -1;
+    if (net.load_model(modelpath) != 0)
+        return -2;
+    return 0;
 }
 #endif
 
@@ -131,10 +134,10 @@ int RIFE::load(const std::string& modeldir)
     ncnn::Option opt;
     opt.num_threads = num_threads;
     opt.use_vulkan_compute = vkdev ? true : false;
-    opt.use_fp16_packed = vkdev ? true : false;
-    opt.use_fp16_storage = vkdev ? true : false;
+    opt.use_fp16_packed = (vkdev && vkdev->info.support_fp16_packed()) ? true : false;
+    opt.use_fp16_storage = (vkdev && vkdev->info.support_fp16_storage()) ? true : false;
     opt.use_fp16_arithmetic = false;
-    opt.use_int8_storage = true;
+    opt.use_int8_storage = (vkdev && vkdev->info.support_int8_storage()) ? true : false;
 
     flownet.opt = opt;
     contextnet.opt = opt;
@@ -156,11 +159,14 @@ int RIFE::load(const std::string& modeldir)
         load_param_model(fusionnet, modeldir, L"fusionnet");
     }
 #else
-    load_param_model(flownet, modeldir, "flownet");
+    if (load_param_model(flownet, modeldir, "flownet") != 0)
+        return -1;
     if (!rife_v4)
     {
-        load_param_model(contextnet, modeldir, "contextnet");
-        load_param_model(fusionnet, modeldir, "fusionnet");
+        if (load_param_model(contextnet, modeldir, "contextnet") != 0)
+            return -2;
+        if (load_param_model(fusionnet, modeldir, "fusionnet") != 0)
+            return -3;
     }
 #endif
 
@@ -188,9 +194,10 @@ int RIFE::load(const std::string& modeldir)
                 }
             }
 
+            if (spirv.empty()) return -10;
             rife_preproc = new ncnn::Pipeline(vkdev);
             rife_preproc->set_optimal_local_size_xyz(8, 8, 3);
-            rife_preproc->create(spirv.data(), spirv.size() * 4, specializations);
+            if (rife_preproc->create(spirv.data(), spirv.size() * 4, specializations) != 0) return -11;
         }
 
         {
@@ -207,9 +214,10 @@ int RIFE::load(const std::string& modeldir)
                 }
             }
 
+            if (spirv.empty()) return -12;
             rife_postproc = new ncnn::Pipeline(vkdev);
             rife_postproc->set_optimal_local_size_xyz(8, 8, 3);
-            rife_postproc->create(spirv.data(), spirv.size() * 4, specializations);
+            if (rife_postproc->create(spirv.data(), spirv.size() * 4, specializations) != 0) return -13;
         }
     }
 
@@ -370,9 +378,10 @@ int RIFE::load(const std::string& modeldir)
 
             std::vector<ncnn::vk_specialization_type> specializations;
 
+            if (spirv.empty()) return -14;
             rife_v4_timestep = new ncnn::Pipeline(vkdev);
             rife_v4_timestep->set_optimal_local_size_xyz(8, 8, 1);
-            rife_v4_timestep->create(spirv.data(), spirv.size() * 4, specializations);
+            if (rife_v4_timestep->create(spirv.data(), spirv.size() * 4, specializations) != 0) return -15;
         }
     }
 

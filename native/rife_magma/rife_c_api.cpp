@@ -2,15 +2,29 @@
 #include "rife.h"
 #include "gpu.h"
 
+#include <android/log.h>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <new>
 #include <string>
 
+#define RLOGI(...) __android_log_print(ANDROID_LOG_INFO, "MagmaRIFE", __VA_ARGS__)
+#define RLOGE(...) __android_log_print(ANDROID_LOG_ERROR, "MagmaRIFE", __VA_ARGS__)
+
 namespace {
-std::mutex g_gpu_mutex;
-int g_gpu_refcount = 0;
+std::once_flag g_gpu_init_once;
+int g_gpu_count_cached = 0;
+
+void ensure_gpu_instance_once() {
+    std::call_once(g_gpu_init_once, []() {
+        // Initialize ncnn + glslang ONCE per process lifetime.
+        // Never call destroy_gpu_instance() mid-process (glslang Finalize->Reinit SIGSEGV).
+        ncnn::create_gpu_instance();
+        g_gpu_count_cached = ncnn::get_gpu_count();
+        RLOGI("ncnn Vulkan GPU instance ready (count=%d)", g_gpu_count_cached);
+    });
+}
 
 bool file_readable(const std::string& path) {
     std::FILE* fp = std::fopen(path.c_str(), "rb");
@@ -22,22 +36,12 @@ bool file_readable(const std::string& path) {
 
 struct RifeHandle {
     RIFE* rife;
-    bool used_gpu;
     std::mutex proc_mutex;
 };
 
 int rife_get_gpu_count(void) {
-    std::lock_guard<std::mutex> lock(g_gpu_mutex);
-    bool temp_init = false;
-    if (g_gpu_refcount == 0) {
-        ncnn::create_gpu_instance();
-        temp_init = true;
-    }
-    int count = ncnn::get_gpu_count();
-    if (temp_init) {
-        ncnn::destroy_gpu_instance();
-    }
-    return count;
+    ensure_gpu_instance_once();
+    return g_gpu_count_cached;
 }
 
 RifeHandle* rife_create(
@@ -48,36 +52,27 @@ RifeHandle* rife_create(
     int uhd_mode
 ) {
     if (!model_dir || model_dir[0] == '\0') {
+        RLOGE("rife_create: empty model_dir");
         return nullptr;
     }
 
     std::string dir(model_dir);
     if (!file_readable(dir + "/flownet.param") || !file_readable(dir + "/flownet.bin")) {
+        RLOGE("rife_create: missing flownet.param/bin in %s", dir.c_str());
         return nullptr;
     }
 
     int eff_gpu = -1;
-    bool used_gpu = false;
-    {
-        std::lock_guard<std::mutex> lock(g_gpu_mutex);
-        if (gpu_id >= 0) {
-            if (g_gpu_refcount == 0) {
-                ncnn::create_gpu_instance();
-            }
-            int gpu_count = ncnn::get_gpu_count();
-            if (gpu_count > 0) {
-                eff_gpu = (gpu_id < gpu_count) ? gpu_id : ncnn::get_default_gpu_index();
-                if (eff_gpu < 0 || eff_gpu >= gpu_count) eff_gpu = 0;
-                g_gpu_refcount++;
-                used_gpu = true;
-            } else if (g_gpu_refcount == 0) {
-                ncnn::destroy_gpu_instance();
-            }
+    if (gpu_id >= 0) {
+        ensure_gpu_instance_once();
+        if (g_gpu_count_cached > 0) {
+            eff_gpu = (gpu_id < g_gpu_count_cached) ? gpu_id : ncnn::get_default_gpu_index();
+            if (eff_gpu < 0 || eff_gpu >= g_gpu_count_cached) eff_gpu = 0;
         }
     }
 
-    // Strict 1-thread Vulkan cap to eliminate mobile VRAM spikes/OOM
-    int eff_threads = used_gpu ? 1 : (num_threads > 0 ? num_threads : 2);
+    // Strictly cap Vulkan to 1 worker thread to prevent mobile VRAM spikes/OOM
+    int eff_threads = (eff_gpu >= 0) ? 1 : (num_threads > 0 ? num_threads : 2);
     int eff_padding = (padding >= 32 && (padding & (padding - 1)) == 0) ? padding : 64;
 
     RIFE* rife = new (std::nothrow) RIFE(
@@ -91,33 +86,24 @@ RifeHandle* rife_create(
         eff_padding         // 128 for lite, 64 for heavy
     );
     if (!rife) {
-        if (used_gpu) {
-            std::lock_guard<std::mutex> lock(g_gpu_mutex);
-            if (--g_gpu_refcount == 0) ncnn::destroy_gpu_instance();
-        }
+        RLOGE("rife_create: OOM allocating RIFE");
         return nullptr;
     }
 
-    if (rife->load(dir) != 0) {
+    int rc = rife->load(dir);
+    if (rc != 0) {
+        RLOGE("rife_create: rife->load(%s) failed rc=%d", dir.c_str(), rc);
         delete rife;
-        if (used_gpu) {
-            std::lock_guard<std::mutex> lock(g_gpu_mutex);
-            if (--g_gpu_refcount == 0) ncnn::destroy_gpu_instance();
-        }
         return nullptr;
     }
 
     RifeHandle* h = new (std::nothrow) RifeHandle();
     if (!h) {
         delete rife;
-        if (used_gpu) {
-            std::lock_guard<std::mutex> lock(g_gpu_mutex);
-            if (--g_gpu_refcount == 0) ncnn::destroy_gpu_instance();
-        }
         return nullptr;
     }
     h->rife = rife;
-    h->used_gpu = used_gpu;
+    RLOGI("rife_create OK: dir=%s gpu=%d pad=%d", dir.c_str(), eff_gpu, eff_padding);
     return h;
 }
 
@@ -135,7 +121,6 @@ int rife_process_rgb(
     }
 
     const size_t nbytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
-    // Explicit copy bypass: upstream RIFE::process_v4 shallow-assigns Mat on t==0/1 without copying
     if (timestep <= 0.001f) {
         std::memcpy(out_rgb, in0_rgb, nbytes);
         return 0;
@@ -154,17 +139,10 @@ int rife_process_rgb(
 
 void rife_destroy(RifeHandle* handle) {
     if (!handle) return;
-    bool used_gpu = handle->used_gpu;
     {
         std::lock_guard<std::mutex> lock(handle->proc_mutex);
         delete handle->rife;
         handle->rife = nullptr;
     }
     delete handle;
-    if (used_gpu) {
-        std::lock_guard<std::mutex> lock(g_gpu_mutex);
-        if (g_gpu_refcount > 0 && --g_gpu_refcount == 0) {
-            ncnn::destroy_gpu_instance();
-        }
-    }
 }

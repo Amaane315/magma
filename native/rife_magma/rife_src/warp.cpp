@@ -36,9 +36,12 @@ int Warp::create_pipeline(const Option& opt)
             }
         }
 
+        if (spirv.empty())
+            return -1;
         pipeline_warp = new Pipeline(vkdev);
         pipeline_warp->set_optimal_local_size_xyz();
-        pipeline_warp->create(spirv.data(), spirv.size() * 4, specializations);
+        if (pipeline_warp->create(spirv.data(), spirv.size() * 4, specializations) != 0)
+            return -1;
     }
 
     // pack4
@@ -53,14 +56,19 @@ int Warp::create_pipeline(const Option& opt)
             }
         }
 
-        pipeline_warp_pack4 = new Pipeline(vkdev);
-        pipeline_warp_pack4->set_optimal_local_size_xyz();
-        pipeline_warp_pack4->create(spirv.data(), spirv.size() * 4, specializations);
+        if (!spirv.empty())
+        {
+            pipeline_warp_pack4 = new Pipeline(vkdev);
+            pipeline_warp_pack4->set_optimal_local_size_xyz();
+            if (pipeline_warp_pack4->create(spirv.data(), spirv.size() * 4, specializations) != 0)
+            {
+                delete pipeline_warp_pack4;
+                pipeline_warp_pack4 = 0;
+            }
+        }
     }
 
-    // pack8
-    // ncnn Option no longer exposes use_shader_pack8; pack8 paths are gated by
-    // fp16 packed support.
+    // pack8 (optional: Warp has support_packing=false so ncnn feeds elempack=1)
     if (opt.use_fp16_packed)
     {
         static std::vector<uint32_t> spirv;
@@ -73,9 +81,16 @@ int Warp::create_pipeline(const Option& opt)
             }
         }
 
-        pipeline_warp_pack8 = new Pipeline(vkdev);
-        pipeline_warp_pack8->set_optimal_local_size_xyz();
-        pipeline_warp_pack8->create(spirv.data(), spirv.size() * 4, specializations);
+        if (!spirv.empty())
+        {
+            pipeline_warp_pack8 = new Pipeline(vkdev);
+            pipeline_warp_pack8->set_optimal_local_size_xyz();
+            if (pipeline_warp_pack8->create(spirv.data(), spirv.size() * 4, specializations) != 0)
+            {
+                delete pipeline_warp_pack8;
+                pipeline_warp_pack8 = 0;
+            }
+        }
     }
 
     return 0;
@@ -196,17 +211,21 @@ int Warp::forward(const std::vector<VkMat>& bottom_blobs, std::vector<VkMat>& to
     constants[2].i = top_blob.c;
     constants[3].i = top_blob.cstep;
 
-    if (elempack == 8)
+    if (elempack == 8 && pipeline_warp_pack8)
     {
         cmd.record_pipeline(pipeline_warp_pack8, bindings, constants, top_blob);
     }
-    else if (elempack == 4)
+    else if (elempack == 4 && pipeline_warp_pack4)
     {
         cmd.record_pipeline(pipeline_warp_pack4, bindings, constants, top_blob);
     }
-    else // if (elempack == 1)
+    else if (pipeline_warp)
     {
         cmd.record_pipeline(pipeline_warp, bindings, constants, top_blob);
+    }
+    else
+    {
+        return -100;
     }
 
     return 0;

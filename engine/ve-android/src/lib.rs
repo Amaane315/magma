@@ -661,7 +661,6 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeDumpDiagnostics<
             );
             let save_res = ve_diag::flight_disk::write_summary_file(full_summary);
             let summary = format!("{save_res} -> Download/MagmaLogs/");
-            klog::log(KLevel::Info, "DUMP", &summary);
             JString::from_str(env, &summary)
         })
         .resolve::<ThrowRuntimeExAndDefault>()
