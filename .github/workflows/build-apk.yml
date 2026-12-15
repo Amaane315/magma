@@ -192,6 +192,8 @@ jobs:
             Java_com_amaane_magma_MainActivity_nativeImportVideoMultiFd \
             Java_com_amaane_magma_MainActivity_nativeExecKernelCmd \
             Java_com_amaane_magma_MainActivity_nativeStartExport \
+            Java_com_amaane_magma_MainActivity_nativeSetRifeModelsDir \
+            Java_com_amaane_magma_MainActivity_nativeProbeRifeEngine \
             Java_com_amaane_magma_MainActivity_nativeCancelExport \
             Java_com_amaane_magma_MainActivity_nativeGetExportStatus \
             Java_com_amaane_magma_MainActivity_nativeOnTrimMemory \

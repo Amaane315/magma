@@ -59,6 +59,7 @@ pub struct ExportRequest {
     pub target_fps: u32,
     pub bitrate_mbps: u32,
     pub include_audio: bool,
+    pub vfi_model: u8,
     pub segments: Vec<ExportSegment>,
     pub fx: ExportFxParams,
 }
@@ -549,8 +550,9 @@ fn run_export_job(
         KLevel::Info,
         "EXPORT",
         &format!(
-            "START Full-Sequence {}x{} -> {}x{} @ {}fps {}Mbps ({} segs, dur={:.2}s)",
+            "START Full-Sequence {}x{} -> {}x{} @ {}fps {}Mbps VFI={} ({} segs, dur={:.2}s)",
             src_w, src_h, dst_w, dst_h, target_fps, req.bitrate_mbps,
+            crate::rife_engine::RifeModel::from_u8(req.vfi_model).tag(),
             segments.len(), total_tl_dur_us as f64 / 1e6
         ),
     );

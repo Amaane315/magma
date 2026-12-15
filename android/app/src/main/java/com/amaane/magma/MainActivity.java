@@ -65,7 +65,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     public static native String nativeImportVideoFd(int fd, String name);
     public static native String nativeImportVideoMultiFd(int videoFd, int audioFd, int proxyFd0, int proxyFd1, int proxyFd2, String name);
     public static native String nativeExecKernelCmd(String cmd);
-    public static native String nativeStartExport(int srcVidFd, int srcAudFd, int outFd, int codecHevc, int shortSide, int targetFps, int bitrateMbps, int includeAudio);
+    public static native String nativeStartExport(int srcVidFd, int srcAudFd, int outFd, int codecHevc, int shortSide, int targetFps, int bitrateMbps, int includeAudio, int vfiModel);
+    public static native void nativeSetRifeModelsDir(String modelsDir);
+    public static native String nativeProbeRifeEngine();
     public static native void nativeCancelExport();
     public static native String nativeGetExportStatus();
     public static native void nativeOnTrimMemory(int level);
@@ -103,6 +105,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private int expFps = 60;
     private int expBitrateMbps = 24;
     private boolean expIncludeAudio = true;
+    private int expVfiModel = 0; // 0=LITE (rife-v4.25-lite), 1=MAX (rife-v4.25-heavy)
+    private volatile boolean rifeModelsReady = false;
 
     private TextView statusBarView, hudView, consoleView;
     private TextView editBinText, editInspectorText, editTimecodeView;
@@ -115,6 +119,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final java.util.ArrayList<Button> delivResBtns = new java.util.ArrayList<>();
     private final java.util.ArrayList<Button> delivFpsBtns = new java.util.ArrayList<>();
     private final java.util.ArrayList<Button> delivBitBtns = new java.util.ArrayList<>();
+    private final java.util.ArrayList<Button> delivVfiBtns = new java.util.ArrayList<>();
 
     private final TextView[] rulerTicks = new TextView[7];
     private ScrollView consoleScroll;
@@ -236,6 +241,47 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             handler.postDelayed(this, nextDelay);
         }
     };
+
+    private void extractRifeModelsAsync() {
+        final File root = new File(getFilesDir(), "rife_models");
+        nativeSetRifeModelsDir(root.getAbsolutePath());
+        new Thread(() -> {
+            try {
+                String[][] models = new String[][]{
+                        {"rife-v4.25-lite", "10000000"},
+                        {"rife-v4.25-heavy", "40000000"}
+                };
+                byte[] buf = new byte[256 * 1024];
+                for (String[] spec : models) {
+                    String mName = spec[0];
+                    long minBin = Long.parseLong(spec[1]);
+                    File mDir = new File(root, mName);
+                    mDir.mkdirs();
+                    String[] files = new String[]{"flownet.param", "flownet.bin"};
+                    for (String fn : files) {
+                        File dst = new File(mDir, fn);
+                        long minSz = fn.endsWith(".bin") ? minBin : 10000L;
+                        if (dst.isFile() && dst.length() >= minSz) {
+                            continue;
+                        }
+                        File tmp = new File(mDir, fn + ".tmp");
+                        try (java.io.InputStream in = getAssets().open(mName + "/" + fn);
+                             FileOutputStream out = new FileOutputStream(tmp)) {
+                            int n;
+                            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                            out.flush();
+                        }
+                        if (dst.exists()) dst.delete();
+                        tmp.renameTo(dst);
+                    }
+                }
+                rifeModelsReady = true;
+                nativeProbeRifeEngine();
+            } catch (Throwable e) {
+                nativeExecKernelCmd("uilog RIFE_EXTRACT_ERR: " + e.toString());
+            }
+        }, "magma-rife-ext").start();
+    }
 
     private void cleanPublicMagmaLogsAsync() {
         new Thread(() -> {
@@ -437,10 +483,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         String resLbl = expShortSide == 4320 ? "8K (4320p)"
                 : (expShortSide == 2160 ? "4K (2160p)"
                 : (expShortSide == 1440 ? "2K (1440p)" : expShortSide + "p"));
+        String vfiLbl = (expVfiModel == 1) ? "MAX (4.25-Heavy)" : "LITE (4.25-Lite)";
         deliverConfigText.setText(String.format(
-                "TARGET: %s | %s | %d FPS | %d Mbps | Audio: %s",
+                "TARGET: %s | %s | %d FPS | %d Mbps | VFI: %s | Audio: %s",
                 expHevc ? "H.265 (HEVC)" : "H.264 (AVC)",
-                resLbl, expFps, expBitrateMbps, expIncludeAudio ? "ON (Passthrough)" : "MUTE"
+                resLbl, expFps, expBitrateMbps, vfiLbl, expIncludeAudio ? "ON" : "MUTE"
         ));
         highlightGroup(delivCodecBtns, expHevc ? 1 : 0);
         int rIdx = expShortSide == 720 ? 0 : (expShortSide == 1080 ? 1 : (expShortSide == 1440 ? 2 : (expShortSide == 2160 ? 3 : 4)));
@@ -449,6 +496,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         highlightGroup(delivFpsBtns, fIdx);
         int bIdx = expBitrateMbps == 24 ? 0 : (expBitrateMbps == 50 ? 1 : (expBitrateMbps == 100 ? 2 : (expBitrateMbps == 200 ? 3 : -1)));
         highlightGroup(delivBitBtns, bIdx);
+        highlightGroup(delivVfiBtns, expVfiModel);
 
         if (deliverSpecCard != null) {
             boolean isSwPath = expShortSide > 1080;
@@ -456,7 +504,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     ? (expFps > 60 ? 200 : 120)
                     : (expFps > 60 ? (expHevc ? 100 : 120) : 100);
             int effMbps = Math.max(8, Math.min(expBitrateMbps, maxPlayMbps));
-            String optFlow = "MagmaFlow-Nano v1 HQ-256 CleanGuard VFI (256x144 16-Tap + EdgeFlow + High/HEVC)";
+            String optFlow = (expVfiModel == 1)
+                    ? "RIFE v4.25-HEAVY [MAX · 42MB · Pad64 · Ultra HQ · Full-Res Vulkan FP16]"
+                    : "RIFE v4.25-LITE  [LITE · 11MB · Pad128 · Fast · Full-Res Vulkan FP16]";
             String capNote = isSwPath
                     ? "SW Codec2 (>1080p) | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP"
                     : "HW Venus VPU | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP | BT.709";
@@ -658,8 +708,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lastPublishedMsg = "";
         File tmpDir = new File(getCacheDir(), "magma_tmp");
         tmpDir.mkdirs();
+        if (expFps > 30 && !rifeModelsReady) {
+            Toast.makeText(this, "Preparing RIFE models (first launch)... wait 2s", Toast.LENGTH_SHORT).show();
+            return;
+        }
         String codecTag = expHevc ? "HEVC" : "H264";
-        activeExportName = "Magma_" + expShortSide + "p" + expFps + "_" + codecTag + "_" + (System.currentTimeMillis() / 1000L) + ".mp4";
+        String vfiTag = (expVfiModel == 1) ? "MAX" : "LITE";
+        activeExportName = "Magma_" + expShortSide + "p" + expFps + "_" + vfiTag + "_" + codecTag + "_" + (System.currentTimeMillis() / 1000L) + ".mp4";
         File outTmp = new File(tmpDir, "export_active.mp4");
         if (outTmp.exists()) outTmp.delete();
 
@@ -676,7 +731,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         expShortSide,
                         expFps,
                         expBitrateMbps,
-                        expIncludeAudio ? 1 : 0);
+                        expIncludeAudio ? 1 : 0,
+                        expVfiModel);
                 if (msg != null && msg.startsWith("Export error:")) {
                     outTmp.delete();
                     activeExportTmp = null;
@@ -756,6 +812,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (prevUeh != null) prevUeh.uncaughtException(t, e);
         });
         String bootStatus = nativeInitEngine(getCacheDir().getAbsolutePath());
+        extractRifeModelsAsync();
         cleanPublicMagmaLogsAsync();
 
         FrameLayout root = new FrameLayout(this);
@@ -1285,6 +1342,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             refreshDeliverConfigLabel();
         });
         dLeft.addView(audIncBtn);
+
+        LinearLayout vfiRow = new LinearLayout(this);
+        vfiRow.setOrientation(LinearLayout.HORIZONTAL);
+        vfiRow.setPadding(0, 3, 0, 0);
+        Button vf0 = makeFlexBtn("LITE · 4.25\n11M FAST", "#CC222632", v -> { expVfiModel = 0; refreshDeliverConfigLabel(); });
+        Button vf1 = makeFlexBtn("MAX · 4.25\n42M HQ", "#CC222632", v -> { expVfiModel = 1; refreshDeliverConfigLabel(); });
+        vf0.setTextSize(6.6f); vf0.setPadding(4, 3, 4, 3);
+        vf1.setTextSize(6.6f); vf1.setPadding(4, 3, 4, 3);
+        delivVfiBtns.add(vf0); delivVfiBtns.add(vf1);
+        vfiRow.addView(vf0); vfiRow.addView(vf1);
+        dLeft.addView(vfiRow);
 
         FrameLayout.LayoutParams dlLp = new FrameLayout.LayoutParams(sideW, sideH, Gravity.TOP | Gravity.START);
         dlLp.setMargins(Math.round(W * 0.005f), topSafe + 4, 0, 0);

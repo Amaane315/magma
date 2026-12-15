@@ -434,6 +434,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeStartExport<'loc
     target_fps: i32,
     bitrate_mbps: i32,
     include_audio: i32,
+    vfi_model: i32,
 ) -> JString<'local> {
     unowned_env
         .with_env(|env| -> jni::errors::Result<JString<'local>> {
@@ -446,8 +447,35 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeStartExport<'loc
                 target_fps.max(24) as u32,
                 bitrate_mbps.max(2) as u32,
                 include_audio != 0,
+                if vfi_model == 1 { 1 } else { 0 },
             );
             JString::from_str(env, &msg)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeSetRifeModelsDir<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    models_dir: JString<'local>,
+) {
+    let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let dir = models_dir.try_to_string(env)?;
+        timeline().set_rife_models_dir(dir);
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeProbeRifeEngine<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JString<'local>> {
+            let s = timeline().probe_rife_engine();
+            JString::from_str(env, &s)
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }

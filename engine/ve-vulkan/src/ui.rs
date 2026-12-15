@@ -420,6 +420,14 @@ impl TimelineState {
         }
     }
 
+    pub fn set_rife_models_dir(&self, dir: String) {
+        ve_media::rife_engine::set_models_root(dir);
+    }
+
+    pub fn probe_rife_engine(&self) -> String {
+        ve_media::rife_engine::probe_rife_status()
+    }
+
     #[inline]
     pub fn notify_dirty(&self) {
         self.dirty.store(true, Ordering::Release);
@@ -677,6 +685,7 @@ impl TimelineState {
         target_fps: u32,
         bitrate_mbps: u32,
         include_audio: bool,
+        vfi_model: u8,
     ) -> String {
         let (fx, segments, eff_audio) = if let Ok(mut g) = self.doc.lock() {
             g.playing = false;
@@ -755,6 +764,7 @@ impl TimelineState {
             target_fps,
             bitrate_mbps,
             include_audio: eff_audio,
+            vfi_model,
             segments,
             fx: ExportFxParams {
                 exposure: fx.exposure,
