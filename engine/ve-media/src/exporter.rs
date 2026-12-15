@@ -319,7 +319,7 @@ fn open_best_bytebuffer_encoder(
                 if target_fps > 60 { 64 } else { 50 }
             } else if target_fps > 60 {
                 if is_1080_or_less {
-                    if codec_hevc { 32 } else { 40 }
+                    if codec_hevc { 22 } else { 28 }
                 } else if codec_hevc {
                     50
                 } else {

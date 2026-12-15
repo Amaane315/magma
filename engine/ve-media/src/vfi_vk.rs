@@ -286,8 +286,8 @@ impl VfiVulkanNet {
         src_w: u32,
         src_h: u32,
     ) -> Result<Self, String> {
-        // 160x96 (exact mult-of-8 at ALL levels: 160x96 -> 80x48 -> 40x24, Arena 6.0 MB, 0 wasted GPU lanes!)
-        let (w0, h0) = if src_w >= src_h { (160u32, 96u32) } else { (96u32, 160u32) };
+        // 192x112 (40% finer flow grid than 160x96 for thin water/hair + 2px DW/PW keeps GPU fast!)
+        let (w0, h0) = if src_w >= src_h { (192u32, 112u32) } else { (112u32, 192u32) };
         let (w1, h1) = (w0 / 2, h0 / 2);
         let (w2, h2) = (w0 / 4, h0 / 4);
 
@@ -625,7 +625,7 @@ impl VfiVulkanNet {
     fn dispatch_ds(&self, device: &ash::Device, cmd: vk::CommandBuffer, sp: DsBlockSpans, x_off: u32, ch: u32, w: u32, h: u32) {
         let c4 = ch / 4;
         let oc8 = ch / 8;
-        let gx = div_ceil(w, 8);
+        let gx2 = div_ceil(w, 16);
         let gy = div_ceil(h, 8);
         let pc_dw = [sp.dw.w_off, sp.dw.b_off, x_off, self.lay.tmp, c4, w, h, 1];
         let pc_pw = [sp.pw.w_off, sp.pw.b_off, self.lay.tmp, x_off, x_off, c4, oc8, w, h, c4, 0, 2];
@@ -633,12 +633,12 @@ impl VfiVulkanNet {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipe_dw3x3);
             device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.pl_ssbo, 0, &[self.ds_ssbo], &[]);
             device.cmd_push_constants(cmd, self.pl_ssbo, vk::ShaderStageFlags::COMPUTE, 0, u32_bytes(&pc_dw));
-            device.cmd_dispatch(cmd, gx, gy, c4);
+            device.cmd_dispatch(cmd, gx2, gy, c4);
             self.bar_comp(device, cmd);
 
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipe_pw1x1);
             device.cmd_push_constants(cmd, self.pl_ssbo, vk::ShaderStageFlags::COMPUTE, 0, u32_bytes(&pc_pw));
-            device.cmd_dispatch(cmd, div_ceil(w, 16), gy, oc8);
+            device.cmd_dispatch(cmd, gx2, gy, oc8);
             self.bar_comp(device, cmd);
         }
     }

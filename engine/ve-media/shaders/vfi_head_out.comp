@@ -52,6 +52,21 @@ void main() {
         return;
     }
 
+    vec2 inv_sz = 1.0 / vec2(float(pc.width), float(pc.height));
+    vec2 uv = (vec2(float(x), float(y)) + 0.5) * inv_sz;
+
+    // 3x3 neural neighborhood static check (~30x29 px at 1080p -> zero edge-vs-interior tearing!)
+    float max_diff = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * inv_sz, vec2(0.002), vec2(0.998));
+            vec3 p = textureLod(u_rgb_prev, suv, 0.0).rgb;
+            vec3 c = textureLod(u_rgb_curr, suv, 0.0).rgb;
+            max_diff = max(max_diff, dot(abs(p - c), vec3(0.333333)));
+        }
+    }
+    float static_w = 1.0 - smoothstep(0.010, 0.026, max_diff);
+
     uint pix = y * pc.width + x;
     uint sb = pc.st0_base + pix * pc.st0_stride_c4 + pc.st0_c4_off;
     vec4 st_f = ld4(a[sb]);
@@ -60,9 +75,17 @@ void main() {
     vec4 h_s  = ld4(a[pc.h0_off + pix * 2u + 1u]);
 
     vec4 fl = clamp(st_f + 0.05 * tanh(h_f), vec4(-0.25), vec4(0.25));
+    // Cleanly damp stray neural flow ONLY on genuinely static regions; moving pixels stay 100% full-velocity!
+    fl *= (1.0 - static_w);
+
     float mask_p = 1.0 / (1.0 + exp(-clamp(st_s.x + h_s.x, -16.0, 16.0)));
-    vec3 res = 0.25 * tanh(h_s.yzw);
+
+    // Bidirectional flow consistency & photometric verification at neural grid
+    float fb_err = length(fl.xy + fl.zw) * float(max(pc.width, pc.height));
+    vec3 w0 = textureLod(u_rgb_prev, clamp(uv + fl.xy, vec2(0.002), vec2(0.998)), 0.0).rgb;
+    vec3 w1 = textureLod(u_rgb_curr, clamp(uv + fl.zw, vec2(0.002), vec2(0.998)), 0.0).rgb;
+    float nn_warp_err = dot(abs(w0 - w1), vec3(0.333333));
 
     imageStore(u_out_flow, ivec2(x, y), fl);
-    imageStore(u_out_res,  ivec2(x, y), vec4(res, mask_p));
+    imageStore(u_out_res,  ivec2(x, y), vec4(fb_err, static_w, nn_warp_err, mask_p));
 }

@@ -48,10 +48,7 @@ mediump vec3 cas_filter(mediump vec3 c, mediump vec3 n, mediump vec3 s, mediump 
     return clamp((c + (n + s + w + e) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);
 }
 
-mediump vec3 sample_prev_sharp(vec2 uv, vec2 max_uv, vec2 step_uv, mediump float sharpness) {
-    vec2 lo = vec2(0.001);
-    vec2 hi = max(max_uv - vec2(0.001), lo);
-    mediump vec3 c = texture(u_prev, clamp(uv, lo, hi)).rgb;
+mediump vec3 sample_prev_sharp_c(mediump vec3 c, vec2 uv, vec2 lo, vec2 hi, vec2 step_uv, mediump float sharpness) {
     if (sharpness <= 0.02) return c;
     return cas_filter(
         c,
@@ -63,10 +60,7 @@ mediump vec3 sample_prev_sharp(vec2 uv, vec2 max_uv, vec2 step_uv, mediump float
     );
 }
 
-mediump vec3 sample_curr_sharp(vec2 uv, vec2 max_uv, vec2 step_uv, mediump float sharpness) {
-    vec2 lo = vec2(0.001);
-    vec2 hi = max(max_uv - vec2(0.001), lo);
-    mediump vec3 c = texture(u_curr, clamp(uv, lo, hi)).rgb;
+mediump vec3 sample_curr_sharp_c(mediump vec3 c, vec2 uv, vec2 lo, vec2 hi, vec2 step_uv, mediump float sharpness) {
     if (sharpness <= 0.02) return c;
     return cas_filter(
         c,
@@ -137,7 +131,9 @@ void main() {
     else if (vrot == 2) ruv = vec2(1.0 - suv.x, 1.0 - suv.y);
     else if (vrot == 3) ruv = vec2(1.0 - suv.y, suv.x);
 
-    vec2 sample_uv = clamp(ruv, vec2(0.001), vec2(0.999)) * pc.uv_crop.xy;
+    vec2 lo = vec2(0.001);
+    vec2 hi = max(pc.uv_crop.xy - vec2(0.001), lo);
+    vec2 sample_uv = clamp(ruv * pc.uv_crop.xy, lo, hi);
     vec2 step_uv = clamp(max(abs(dFdx(sample_uv)), abs(dFdy(sample_uv))), vec2(0.0002), vec2(0.003));
 
     if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
@@ -146,87 +142,73 @@ void main() {
         return;
     }
 
+    mediump float sharp = pc.fx_extra.x;
     mediump float bt = pc.fx_xform.w;
     mediump vec3 col;
+
     if (bt <= 0.05) {
-        col = sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+        mediump vec3 c = texture(u_prev, sample_uv).rgb;
+        col = sample_prev_sharp_c(c, sample_uv, lo, hi, step_uv, sharp);
     } else if (bt >= 0.95) {
-        col = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+        mediump vec3 c = texture(u_curr, sample_uv).rgb;
+        col = sample_curr_sharp_c(c, sample_uv, lo, hi, step_uv, sharp);
     } else {
         vec2 nuv = clamp(ruv, vec2(0.001), vec2(0.999));
         vec4 fl = texture(u_vfi_flow, nuv);
-        vec4 rm = texture(u_vfi_res,  nuv);
+        vec4 rm = texture(u_vfi_res,  nuv); // x=fb_err, y=static_w, z=nn_warp_err, a=mask_p
+
         if (rm.a < -0.5) {
-            col = (bt < 0.5)
-                ? sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x)
-                : sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
-        } else {
-            vec2 lo = vec2(0.001);
-            vec2 hi = max(pc.uv_crop.xy - vec2(0.001), lo);
-
-            // 1. Wide 6px Local Diff + Neural Flow Magnitude Deadzone (no tearing inside smooth moving regions!)
-            mediump vec3 p_raw = texture(u_prev, sample_uv).rgb;
-            mediump vec3 c_raw = texture(u_curr, sample_uv).rgb;
-            mediump float d_c = dot(abs(p_raw - c_raw), vec3(0.3333));
-            vec2 d6 = step_uv * 6.0;
-            mediump float d_n = dot(abs(texture(u_prev, clamp(sample_uv + vec2(0.0, -d6.y), lo, hi)).rgb
-                                      - texture(u_curr, clamp(sample_uv + vec2(0.0, -d6.y), lo, hi)).rgb), vec3(0.3333));
-            mediump float d_s = dot(abs(texture(u_prev, clamp(sample_uv + vec2(0.0,  d6.y), lo, hi)).rgb
-                                      - texture(u_curr, clamp(sample_uv + vec2(0.0,  d6.y), lo, hi)).rgb), vec3(0.3333));
-            mediump float d_w = dot(abs(texture(u_prev, clamp(sample_uv + vec2(-d6.x, 0.0), lo, hi)).rgb
-                                      - texture(u_curr, clamp(sample_uv + vec2(-d6.x, 0.0), lo, hi)).rgb), vec3(0.3333));
-            mediump float d_e = dot(abs(texture(u_prev, clamp(sample_uv + vec2( d6.x, 0.0), lo, hi)).rgb
-                                      - texture(u_curr, clamp(sample_uv + vec2( d6.x, 0.0), lo, hi)).rgb), vec3(0.3333));
-            mediump float local_diff = max(d_c, max(max(d_n, d_s), max(d_w, d_e)));
-
-            // Smooth static suppression: kills tiny neural flow jitter (<0.8px) on still skin/chest
-            float flow_mag = max(length(fl.xy), length(fl.zw)) * 1080.0;
-            mediump float flow_gate = smoothstep(0.55, 1.80, flow_mag);
-            mediump float diff_gate = smoothstep(0.008, 0.032, local_diff);
-            mediump float active_w = flow_gate * diff_gate;
-
-            if (active_w <= 0.01) {
-                // Static pixel: zero warp, zero residual, 100% crisp parity with even frames!
-                mediump vec3 p_sh = sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
-                mediump vec3 c_sh = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
-                col = mix(p_sh, c_sh, bt);
+            if (bt < 0.5) {
+                col = sample_prev_sharp_c(texture(u_prev, sample_uv).rgb, sample_uv, lo, hi, step_uv, sharp);
             } else {
-                vec2 uv0 = clamp((ruv + fl.xy * (2.0 * bt * active_w)) * pc.uv_crop.xy, lo, hi);
-                vec2 uv1 = clamp((ruv + fl.zw * (2.0 * (1.0 - bt) * active_w)) * pc.uv_crop.xy, lo, hi);
+                col = sample_curr_sharp_c(texture(u_curr, sample_uv).rgb, sample_uv, lo, hi, step_uv, sharp);
+            }
+        } else if (rm.y > 0.97) {
+            // Static region verified by 3x3 neural neighborhood -> 100% identical sharpness & zero wobble!
+            mediump vec3 pc0 = texture(u_prev, sample_uv).rgb;
+            mediump vec3 cc0 = texture(u_curr, sample_uv).rgb;
+            if (dot(abs(pc0 - cc0), vec3(0.3333)) < 0.010) {
+                col = sample_prev_sharp_c(pc0, sample_uv, lo, hi, step_uv, sharp);
+            } else {
+                mediump vec3 p_sh = sample_prev_sharp_c(pc0, sample_uv, lo, hi, step_uv, sharp);
+                mediump vec3 c_sh = sample_curr_sharp_c(cc0, sample_uv, lo, hi, step_uv, sharp);
+                col = mix(p_sh, c_sh, bt);
+            }
+        } else {
+            // 100% full-velocity bidirectional warp -> exact 0.50 spatial midpoint (zero cadence hitch!)
+            vec2 uv0 = clamp((ruv + fl.xy * (2.0 * bt)) * pc.uv_crop.xy, lo, hi);
+            vec2 uv1 = clamp((ruv + fl.zw * (2.0 * (1.0 - bt))) * pc.uv_crop.xy, lo, hi);
 
-                // Measure unsharpened warp agreement for occlusion sharpening
-                mediump vec3 wp0_u = texture(u_prev, uv0).rgb;
-                mediump vec3 wp1_u = texture(u_curr, uv1).rgb;
-                mediump float warp_err = dot(abs(wp0_u - wp1_u), vec3(0.3333));
+            mediump vec3 p0 = texture(u_prev, uv0).rgb;
+            mediump vec3 c1 = texture(u_curr, uv1).rgb;
+            mediump float warp_err = dot(abs(p0 - c1), vec3(0.3333));
 
-                // +0.16 CAS parity compensates sub-pixel bilinear softness so odd & even frames match!
-                mediump float interp_sharp = clamp(pc.fx_extra.x + 0.16, 0.25, 0.80);
-                mediump vec3 wp0 = sample_prev_sharp(uv0, pc.uv_crop.xy, step_uv, interp_sharp);
-                mediump vec3 wp1 = sample_curr_sharp(uv1, pc.uv_crop.xy, step_uv, interp_sharp);
+            // Occlusion-aware mask sharpening using BOTH full-res warp_err AND bidirectional flow consistency
+            mediump float occ = max(smoothstep(0.045, 0.16, warp_err), smoothstep(1.1, 2.8, rm.x));
+            mediump float m = clamp(rm.a, 0.0, 1.0);
+            mediump float m_eff = mix(m, smoothstep(0.28, 0.72, m), occ);
 
-                // 2. Occlusion-Crisp Mask Sharpening (picks single clean warped frame instead of ghosted blend!)
-                mediump float m = clamp(rm.a, 0.0, 1.0);
-                mediump float occ_str = smoothstep(0.04, 0.16, warp_err);
-                mediump float m_sharp = smoothstep(0.28, 0.72, m);
-                mediump float m_eff = mix(m, m_sharp, occ_str);
+            mediump float w0 = m_eff * (1.0 - bt);
+            mediump float w1 = (1.0 - m_eff) * bt;
+            mediump float alpha = w0 / max(w0 + w1, 0.0001);
 
-                mediump float w0 = m_eff * (1.0 - bt);
-                mediump float w1 = (1.0 - m_eff) * bt;
-                mediump float alpha = w0 / max(w0 + w1, 0.0001);
+            // Identical CAS sharpness as even frames (kills 60Hz shimmer!) + skips unused 4-tap CAS at occlusions!
+            if (alpha >= 0.97) {
+                col = sample_prev_sharp_c(p0, uv0, lo, hi, step_uv, sharp);
+            } else if (alpha <= 0.03) {
+                col = sample_curr_sharp_c(c1, uv1, lo, hi, step_uv, sharp);
+            } else {
+                mediump vec3 wp0 = sample_prev_sharp_c(p0, uv0, lo, hi, step_uv, sharp);
+                mediump vec3 wp1 = sample_curr_sharp_c(c1, uv1, lo, hi, step_uv, sharp);
+                col = mix(wp1, wp0, alpha);
+            }
 
-                // Zero low-res res_rgb addition -> 100% eliminates 60Hz luma/color breathing!
-                mediump vec3 warped = mix(wp1, wp0, alpha);
-
-                // 3. Hard outlier snap ONLY on genuine flash/cut/severe mismatch (never ghosted linear blend!)
-                if (warp_err > 0.28 && warp_err > d_c + 0.14) {
-                    mediump vec3 snap_col = (bt < 0.5)
-                        ? sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x)
-                        : sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
-                    mediump float bad = smoothstep(0.28, 0.44, warp_err);
-                    col = mix(warped, snap_col, bad);
-                } else {
-                    col = warped;
-                }
+            // Hard outlier guard ONLY on genuine sudden flashes/broken tracks
+            if (warp_err > 0.30 && rm.z > 0.16) {
+                mediump vec3 snap = (bt < 0.5)
+                    ? sample_prev_sharp_c(texture(u_prev, sample_uv).rgb, sample_uv, lo, hi, step_uv, sharp)
+                    : sample_curr_sharp_c(texture(u_curr, sample_uv).rgb, sample_uv, lo, hi, step_uv, sharp);
+                col = mix(col, snap, smoothstep(0.30, 0.45, warp_err));
             }
         }
     }
