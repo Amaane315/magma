@@ -946,7 +946,7 @@ impl VulkanExportRenderer {
             KLevel::Info,
             "EXPORT-VK",
             &format!(
-                "M14.3 MagmaFlow-Nano v1 FP16-2PX-BiOcc VFI + MRT Grade/Y + 2-Slot Async ({}x{}, NN={}x{} | ext=0x{:x} coh={})",
+                "M14.4 MagmaFlow-Nano v1 HQ-256 VFI + MicroLock + MRT Grade/Y + 2-Slot Async ({}x{}, NN={}x{} | ext=0x{:x} coh={})",
                 self.dst_w, self.dst_h, self.vfi.w0, self.vfi.h0, fmt_props.external_format, self.staging_coherent
             ),
         );

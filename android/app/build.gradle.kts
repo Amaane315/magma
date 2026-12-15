@@ -10,8 +10,8 @@ android {
         applicationId = "com.amaane.magma"
         minSdk = 28
         targetSdk = 35
-        versionCode = 18
-        versionName = "0.14.3-vfi-biocc"
+        versionCode = 19
+        versionName = "0.14.4-vfi-hq"
         ndk {
             abiFilters += "arm64-v8a"
         }

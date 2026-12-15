@@ -286,8 +286,8 @@ impl VfiVulkanNet {
         src_w: u32,
         src_h: u32,
     ) -> Result<Self, String> {
-        // 192x112 (40% finer flow grid than 160x96 for thin water/hair + 2px DW/PW keeps GPU fast!)
-        let (w0, h0) = if src_w >= src_h { (192u32, 112u32) } else { (112u32, 192u32) };
+        // 256x144 (exact mult-of-16, 1.8x finer flow grid than 192x112 & 2.4x finer than 160x96!)
+        let (w0, h0) = if src_w >= src_h { (256u32, 144u32) } else { (144u32, 256u32) };
         let (w1, h1) = (w0 / 2, h0 / 2);
         let (w2, h2) = (w0 / 4, h0 / 4);
 

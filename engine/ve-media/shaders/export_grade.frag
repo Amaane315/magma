@@ -155,7 +155,14 @@ void main() {
     } else {
         vec2 nuv = clamp(ruv, vec2(0.001), vec2(0.999));
         vec4 fl = texture(u_vfi_flow, nuv);
-        vec4 rm = texture(u_vfi_res,  nuv); // x=fb_err, y=static_w, z=nn_warp_err, a=mask_p
+        vec2 nuv_t = nuv;
+        // 1. Midpoint-to-bt flow advection (fixes 30fps->120fps bt=0.25 & 0.75 moving-edge shift!)
+        if (abs(bt - 0.5) > 0.05) {
+            vec2 vel = fl.zw - fl.xy;
+            nuv_t = clamp(nuv + vel * (0.5 - bt), vec2(0.001), vec2(0.999));
+            fl = texture(u_vfi_flow, nuv_t);
+        }
+        vec4 rm = texture(u_vfi_res, nuv_t); // x=fb_err, y=static_w, z=nn_warp_err, a=mask_p
 
         if (rm.a < -0.5) {
             if (bt < 0.5) {
@@ -164,7 +171,6 @@ void main() {
                 col = sample_curr_sharp_c(texture(u_curr, sample_uv).rgb, sample_uv, lo, hi, step_uv, sharp);
             }
         } else if (rm.y > 0.97) {
-            // Static region verified by 3x3 neural neighborhood -> 100% identical sharpness & zero wobble!
             mediump vec3 pc0 = texture(u_prev, sample_uv).rgb;
             mediump vec3 cc0 = texture(u_curr, sample_uv).rgb;
             if (dot(abs(pc0 - cc0), vec3(0.3333)) < 0.010) {
@@ -175,7 +181,6 @@ void main() {
                 col = mix(p_sh, c_sh, bt);
             }
         } else {
-            // 100% full-velocity bidirectional warp -> exact 0.50 spatial midpoint (zero cadence hitch!)
             vec2 uv0 = clamp((ruv + fl.xy * (2.0 * bt)) * pc.uv_crop.xy, lo, hi);
             vec2 uv1 = clamp((ruv + fl.zw * (2.0 * (1.0 - bt))) * pc.uv_crop.xy, lo, hi);
 
@@ -183,32 +188,76 @@ void main() {
             mediump vec3 c1 = texture(u_curr, uv1).rgb;
             mediump float warp_err = dot(abs(p0 - c1), vec3(0.3333));
 
-            // Occlusion-aware mask sharpening using BOTH full-res warp_err AND bidirectional flow consistency
-            mediump float occ = max(smoothstep(0.045, 0.16, warp_err), smoothstep(1.1, 2.8, rm.x));
+            // 2. Full-Res 2-Stage Micro-Flow Lock (snaps 1-3px coarse NN flow errors -> kills 480p double-edge smear!)
+            if (warp_err > 0.025 && warp_err < 0.28) {
+                const vec2 D4[4] = vec2[](
+                    vec2( 1.0,  0.0), vec2(-1.0,  0.0),
+                    vec2( 0.0,  1.0), vec2( 0.0, -1.0)
+                );
+                mediump float init_err = warp_err;
+                mediump float best_e = warp_err;
+                vec2 best_u0 = uv0;
+                vec2 best_u1 = uv1;
+                mediump vec3 best_p0 = p0;
+                mediump vec3 best_c1 = c1;
+
+                vec2 ms1 = step_uv * 2.5;
+                for (int k = 0; k < 4; k++) {
+                    vec2 d = D4[k] * ms1;
+                    vec2 cu0 = clamp(uv0 - d * bt, lo, hi);
+                    vec2 cu1 = clamp(uv1 + d * (1.0 - bt), lo, hi);
+                    mediump vec3 tp = texture(u_prev, cu0).rgb;
+                    mediump vec3 tc = texture(u_curr, cu1).rgb;
+                    mediump float e = dot(abs(tp - tc), vec3(0.3333));
+                    if (e < best_e) { best_e = e; best_u0 = cu0; best_u1 = cu1; best_p0 = tp; best_c1 = tc; }
+                }
+                vec2 base_u0 = best_u0;
+                vec2 base_u1 = best_u1;
+                vec2 ms2 = step_uv * 1.0;
+                for (int k = 0; k < 4; k++) {
+                    vec2 d = D4[k] * ms2;
+                    vec2 cu0 = clamp(base_u0 - d * bt, lo, hi);
+                    vec2 cu1 = clamp(base_u1 + d * (1.0 - bt), lo, hi);
+                    mediump vec3 tp = texture(u_prev, cu0).rgb;
+                    mediump vec3 tc = texture(u_curr, cu1).rgb;
+                    mediump float e = dot(abs(tp - tc), vec3(0.3333));
+                    if (e < best_e) { best_e = e; best_u0 = cu0; best_u1 = cu1; best_p0 = tp; best_c1 = tc; }
+                }
+                // Accept micro-lock ONLY on decisive >=22% error reduction (prevents flat-skin noise chasing!)
+                if (best_e < init_err * 0.78) {
+                    uv0 = best_u0; uv1 = best_u1; p0 = best_p0; c1 = best_c1; warp_err = best_e;
+                }
+            }
+
+            // 3. Decisive Occlusion Selection (breaks m~=0.5 ghost tie using temporal proximity!)
+            mediump float occ = max(smoothstep(0.035, 0.13, warp_err), smoothstep(1.0, 2.5, rm.x));
             mediump float m = clamp(rm.a, 0.0, 1.0);
-            mediump float m_eff = mix(m, smoothstep(0.28, 0.72, m), occ);
+            mediump float temporal_tie = (bt < 0.5) ? 0.20 : -0.20;
+            mediump float m_biased = clamp(m + temporal_tie * occ, 0.0, 1.0);
+            mediump float m_eff = mix(m, smoothstep(0.32, 0.68, m_biased), occ);
 
             mediump float w0 = m_eff * (1.0 - bt);
             mediump float w1 = (1.0 - m_eff) * bt;
             mediump float alpha = w0 / max(w0 + w1, 0.0001);
 
-            // Identical CAS sharpness as even frames (kills 60Hz shimmer!) + skips unused 4-tap CAS at occlusions!
-            if (alpha >= 0.97) {
-                col = sample_prev_sharp_c(p0, uv0, lo, hi, step_uv, sharp);
-            } else if (alpha <= 0.03) {
-                col = sample_curr_sharp_c(c1, uv1, lo, hi, step_uv, sharp);
+            // Blend-proportional CAS parity (0 boost on single-frame picks, +0.08 on 50/50 bilinear blend -> zero shimmer!)
+            mediump float blend_mix = 1.0 - abs(2.0 * alpha - 1.0);
+            mediump float warp_sharp = clamp(sharp + 0.08 * blend_mix, 0.0, 0.85);
+            if (alpha >= 0.94) {
+                col = sample_prev_sharp_c(p0, uv0, lo, hi, step_uv, warp_sharp);
+            } else if (alpha <= 0.06) {
+                col = sample_curr_sharp_c(c1, uv1, lo, hi, step_uv, warp_sharp);
             } else {
-                mediump vec3 wp0 = sample_prev_sharp_c(p0, uv0, lo, hi, step_uv, sharp);
-                mediump vec3 wp1 = sample_curr_sharp_c(c1, uv1, lo, hi, step_uv, sharp);
+                mediump vec3 wp0 = sample_prev_sharp_c(p0, uv0, lo, hi, step_uv, warp_sharp);
+                mediump vec3 wp1 = sample_curr_sharp_c(c1, uv1, lo, hi, step_uv, warp_sharp);
                 col = mix(wp1, wp0, alpha);
             }
 
-            // Hard outlier guard ONLY on genuine sudden flashes/broken tracks
-            if (warp_err > 0.30 && rm.z > 0.16) {
+            if (warp_err > 0.28 && rm.z > 0.15) {
                 mediump vec3 snap = (bt < 0.5)
                     ? sample_prev_sharp_c(texture(u_prev, sample_uv).rgb, sample_uv, lo, hi, step_uv, sharp)
                     : sample_curr_sharp_c(texture(u_curr, sample_uv).rgb, sample_uv, lo, hi, step_uv, sharp);
-                col = mix(col, snap, smoothstep(0.30, 0.45, warp_err));
+                col = mix(col, snap, smoothstep(0.28, 0.42, warp_err));
             }
         }
     }

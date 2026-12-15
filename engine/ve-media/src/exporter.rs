@@ -275,7 +275,9 @@ fn open_best_bytebuffer_encoder(
         (None, pref_mime, hw_cfg_fps, if target_fps > 60 { "HW-VFI-NN" } else { "HW-NV12" }),
         (None, alt_mime, hw_cfg_fps, "HW-ALT"),
     ];
-    if codec_hevc {
+    // >1080p SW fallback: ALWAYS prefer HEVC Main over Baseline-only SW AVC!
+    let is_hi_res = dst_w.max(dst_h) > 1920;
+    if codec_hevc || is_hi_res {
         attempts.push((Some("c2.android.hevc.encoder"), "video/hevc", 30, "SW-HEVC"));
         attempts.push((Some("c2.android.avc.encoder"), "video/avc", 30, "SW-AVC"));
     } else {
@@ -290,90 +292,129 @@ fn open_best_bytebuffer_encoder(
             (COLOR_FORMAT_YUV420_SEMIPLANAR, true),
             (COLOR_FORMAT_YUV420_PLANAR, false),
         ] {
-            let enc = match explicit_name {
-                Some(nm) => {
-                    if let (Some(cfn), Ok(cn)) = (api.codec_create_by_name, CString::new(nm)) {
-                        unsafe { cfn(cn.as_ptr()) }
-                    } else {
-                        core::ptr::null_mut()
-                    }
-                }
-                None => {
-                    if let Ok(cm) = CString::new(mime) {
-                        unsafe { (api.codec_create_encoder_by_type)(cm.as_ptr()) }
-                    } else {
-                        core::ptr::null_mut()
-                    }
-                }
-            };
-            if enc.is_null() {
-                continue;
-            }
-
-            // True User-Requested Bitrate Math (scales cleanly across 24M/50M/100M/200M & 60/90/120fps):
-            // Encoder runs at uniform cfg_fps timestamps while muxer writes target_fps PTS ->
-            // enc_mbps = eff_play_mbps * (cfg_fps / target_fps) yields exact target playback Mbps!
+            // True High-Fidelity Bitrate + H.264 High / HEVC Main Profile with fresh-handle retry ladder!
             let is_sw = explicit_name.is_some();
-            let is_1080_or_less = dst_w.max(dst_h) <= 1920;
             let max_play_mbps = if is_sw {
-                if target_fps > 60 { 64 } else { 50 }
+                if target_fps > 60 { 200 } else { 120 }
             } else if target_fps > 60 {
-                if is_1080_or_less {
-                    if codec_hevc { 22 } else { 28 }
-                } else if codec_hevc {
-                    50
-                } else {
-                    60
-                }
+                if mime == "video/hevc" { 100 } else { 120 }
             } else {
-                50
+                100
             };
-            let eff_play_mbps = bitrate_mbps.clamp(4, max_play_mbps);
-            let enc_mbps = ((eff_play_mbps as f64) * (cfg_fps as f64 / target_fps.max(1) as f64))
+            let eff_play_mbps = bitrate_mbps.clamp(8, max_play_mbps);
+            let raw_enc_mbps = ((eff_play_mbps as f64) * (cfg_fps as f64 / target_fps.max(1) as f64))
                 .round()
-                .clamp(4.0, if is_sw { 32.0 } else { 55.0 }) as u32;
-            let bps = ((enc_mbps as i64) * 1_000_000).min(i32::MAX as i64) as i32;
-            // Scale keyframe interval by (target_fps / cfg_fps) so real playback gets clean 1.0s GOP (no IDR starvation!)
-            let i_frame_int = ((target_fps + cfg_fps - 1) / cfg_fps.max(1)).clamp(1, 4) as i32;
+                .clamp(6.0, if is_sw { 50.0 } else { 60.0 }) as u32;
+            // Tight 0.5s GOP at 120fps (60 frames) -> eliminates long-GOP P-frame QP softening!
+            let i_frame_int: i32 = if target_fps > 60 {
+                if cfg_fps <= 30 { 2 } else { 1 }
+            } else {
+                1
+            };
 
-            let efmt = unsafe { (api.format_new)() };
-            if let Ok(cm) = CString::new(mime) {
-                unsafe {
-                    (api.format_set_string)(efmt, c"mime".as_ptr(), cm.as_ptr());
-                    (api.format_set_int32)(efmt, c"width".as_ptr(), dst_w as i32);
-                    (api.format_set_int32)(efmt, c"height".as_ptr(), dst_h as i32);
-                    (api.format_set_int32)(efmt, c"color-format".as_ptr(), cf);
-                    (api.format_set_int32)(efmt, c"bitrate".as_ptr(), bps);
-                    (api.format_set_int32)(efmt, c"bitrate-mode".as_ptr(), 1);
-                    (api.format_set_int32)(efmt, c"frame-rate".as_ptr(), cfg_fps as i32);
-                    (api.format_set_int32)(efmt, c"i-frame-interval".as_ptr(), i_frame_int);
-                    (api.format_set_int32)(efmt, c"max-bframes".as_ptr(), 0);
-                    (api.format_set_int32)(efmt, c"color-standard".as_ptr(), 1); // BT.709
-                    (api.format_set_int32)(efmt, c"color-transfer".as_ptr(), 3); // SDR
-                    (api.format_set_int32)(efmt, c"color-range".as_ptr(), 2);    // Limited
-                    (api.format_set_int32)(efmt, c"operating-rate".as_ptr(), 1000);
-                    (api.format_set_int32)(efmt, c"priority".as_ptr(), 0);
+            let mut try_cfgs: Vec<(u32, bool)> = Vec::with_capacity(8);
+            if !is_sw {
+                try_cfgs.push((raw_enc_mbps, true));
+            }
+            try_cfgs.push((raw_enc_mbps, false));
+            for &step_m in &[45u32, 36, 28, 20, 16] {
+                if raw_enc_mbps > step_m {
+                    if !is_sw && step_m >= 36 {
+                        try_cfgs.push((step_m, true));
+                    }
+                    try_cfgs.push((step_m, false));
                 }
             }
-            let cst = unsafe {
-                (api.codec_configure)(
-                    enc,
-                    efmt,
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    AMEDIACODEC_CONFIGURE_FLAG_ENCODE,
-                )
+
+            let mut opened_enc: *mut c_void = core::ptr::null_mut();
+            let mut active_enc_mbps = raw_enc_mbps;
+            let mut used_hi_prof = false;
+            let mut create_failed = false;
+
+            for (try_mbps, try_hi_prof) in try_cfgs {
+                let cand = match explicit_name {
+                    Some(nm) => {
+                        if let (Some(cfn), Ok(cn)) = (api.codec_create_by_name, CString::new(nm)) {
+                            unsafe { cfn(cn.as_ptr()) }
+                        } else {
+                            core::ptr::null_mut()
+                        }
+                    }
+                    None => {
+                        if let Ok(cm) = CString::new(mime) {
+                            unsafe { (api.codec_create_encoder_by_type)(cm.as_ptr()) }
+                        } else {
+                            core::ptr::null_mut()
+                        }
+                    }
+                };
+                if cand.is_null() {
+                    create_failed = true;
+                    break;
+                }
+
+                let bps = ((try_mbps as i64) * 1_000_000).min(i32::MAX as i64) as i32;
+                let efmt = unsafe { (api.format_new)() };
+                if let Ok(cm) = CString::new(mime) {
+                    unsafe {
+                        (api.format_set_string)(efmt, c"mime".as_ptr(), cm.as_ptr());
+                        (api.format_set_int32)(efmt, c"width".as_ptr(), dst_w as i32);
+                        (api.format_set_int32)(efmt, c"height".as_ptr(), dst_h as i32);
+                        (api.format_set_int32)(efmt, c"color-format".as_ptr(), cf);
+                        (api.format_set_int32)(efmt, c"bitrate".as_ptr(), bps);
+                        (api.format_set_int32)(efmt, c"bitrate-mode".as_ptr(), 1);
+                        (api.format_set_int32)(efmt, c"frame-rate".as_ptr(), cfg_fps as i32);
+                        (api.format_set_int32)(efmt, c"i-frame-interval".as_ptr(), i_frame_int);
+                        (api.format_set_int32)(efmt, c"max-bframes".as_ptr(), 0);
+                        (api.format_set_int32)(efmt, c"color-standard".as_ptr(), 1); // BT.709
+                        (api.format_set_int32)(efmt, c"color-transfer".as_ptr(), 3); // SDR
+                        (api.format_set_int32)(efmt, c"color-range".as_ptr(), 2);    // Limited
+                        (api.format_set_int32)(efmt, c"operating-rate".as_ptr(), 1000);
+                        (api.format_set_int32)(efmt, c"priority".as_ptr(), 0);
+                        if try_hi_prof {
+                            if mime == "video/avc" {
+                                (api.format_set_int32)(efmt, c"profile".as_ptr(), 8);      // AVCProfileHigh (CABAC + 8x8 DCT)
+                                (api.format_set_int32)(efmt, c"level".as_ptr(), 0x4000);   // AVCLevel42 (1080p60 High up to 62.5M)
+                            } else if mime == "video/hevc" {
+                                (api.format_set_int32)(efmt, c"profile".as_ptr(), 1);      // HEVCProfileMain
+                            }
+                        }
+                    }
+                }
+                let cst = unsafe {
+                    (api.codec_configure)(
+                        cand,
+                        efmt,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        AMEDIACODEC_CONFIGURE_FLAG_ENCODE,
+                    )
+                };
+                unsafe { (api.format_delete)(efmt) };
+                if cst != 0 {
+                    last_err = cst;
+                    unsafe { (api.codec_delete)(cand) };
+                    continue;
+                }
+                if unsafe { (api.codec_start)(cand) } != 0 {
+                    unsafe { (api.codec_delete)(cand) };
+                    continue;
+                }
+                opened_enc = cand;
+                active_enc_mbps = try_mbps;
+                used_hi_prof = try_hi_prof;
+                break;
+            }
+            if create_failed || opened_enc.is_null() {
+                continue;
+            }
+            let enc = opened_enc;
+            let actual_play_mbps = ((active_enc_mbps as f64) * (target_fps as f64 / cfg_fps.max(1) as f64)).round() as u32;
+            let prof_tag = if used_hi_prof {
+                if mime == "video/avc" { "HIGH" } else { "MAIN" }
+            } else {
+                "DEF"
             };
-            unsafe { (api.format_delete)(efmt) };
-            if cst != 0 {
-                last_err = cst;
-                unsafe { (api.codec_delete)(enc) };
-                continue;
-            }
-            if unsafe { (api.codec_start)(enc) } != 0 {
-                unsafe { (api.codec_delete)(enc) };
-                continue;
-            }
 
             let mut stride = dst_w as usize;
             let mut slice_h = dst_h as usize;
@@ -399,8 +440,8 @@ fn open_best_bytebuffer_encoder(
                 KLevel::Info,
                 "EXPORT",
                 &format!(
-                    "Exact-PTS Encoder ACTIVE: {label} {}x{} @ {}fps (cfg={}fps, enc={}M -> play~{}M, gop={}s, s={} sl={} nv12={})",
-                    dst_w, dst_h, target_fps, cfg_fps, enc_mbps, eff_play_mbps, i_frame_int, stride, slice_h, is_nv12
+                    "Exact-PTS Encoder ACTIVE: {label} {}x{} @ {}fps (cfg={}fps, enc={}M -> play~{}M, gop={}s, prof={}, s={} sl={} nv12={})",
+                    dst_w, dst_h, target_fps, cfg_fps, active_enc_mbps, actual_play_mbps, i_frame_int, prof_tag, stride, slice_h, is_nv12
                 ),
             );
             return Ok(OpenedEncoder {

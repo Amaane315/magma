@@ -28,11 +28,16 @@ void main() {
     vec2 off = pc.uv_crop.zw;
     vec2 lo = vec2(0.0005);
     vec2 hi = max(pc.uv_crop.xy - vec2(0.0005), lo);
-    mediump vec3 c0 = texture(u_src, clamp(base + vec2(-off.x, -off.y), lo, hi)).rgb;
-    mediump vec3 c1 = texture(u_src, clamp(base + vec2( off.x, -off.y), lo, hi)).rgb;
-    mediump vec3 c2 = texture(u_src, clamp(base + vec2(-off.x,  off.y), lo, hi)).rgb;
-    mediump vec3 c3 = texture(u_src, clamp(base + vec2( off.x,  off.y), lo, hi)).rgb;
-    mediump vec3 avg = clamp((c0 + c1 + c2 + c3) * 0.25, 0.0, 1.0);
+    // 16-tap (4x4) anti-aliased box filter across the full NN texel footprint (kills 4K->256x144 aliasing!)
+    mediump vec3 acc = vec3(0.0);
+    for (int j = 0; j < 4; j++) {
+        float oy = (float(j) - 1.5) * off.y;
+        for (int i = 0; i < 4; i++) {
+            float ox = (float(i) - 1.5) * off.x;
+            acc += texture(u_src, clamp(base + vec2(ox, oy), lo, hi)).rgb;
+        }
+    }
+    mediump vec3 avg = clamp(acc * 0.0625, 0.0, 1.0);
     if (pc.flags.x > 0.5) avg = fix_bt709_uv_swap(avg);
     out_rgb = vec4(avg, 0.0);
 }
