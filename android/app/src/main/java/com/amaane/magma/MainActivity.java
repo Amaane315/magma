@@ -453,10 +453,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (deliverSpecCard != null) {
             boolean isSwPath = expShortSide > 1080;
             int maxPlayMbps = isSwPath
-                    ? (expFps > 60 ? 120 : 64)
-                    : (expFps > 60 ? (expHevc ? 95 : 110) : 55);
+                    ? (expFps > 60 ? 64 : 50)
+                    : (expFps > 60 ? (expHevc ? 32 : 40) : 50);
             int effMbps = Math.max(4, Math.min(expBitrateMbps, maxPlayMbps));
-            String optFlow = "MagmaFlow-Nano v1 FP16-HWC4 Neural VFI (192x112 OC8 + Photometric Anti-Flicker Guard)";
+            String optFlow = "MagmaFlow-Nano v1 FP16-2PX VFI (160x96 Exact-8 + Occlusion-Crisp Zero-Flicker)";
             String capNote = isSwPath
                     ? "SW Codec2 (>1080p) | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP"
                     : "HW Venus VPU | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP | BT.709";

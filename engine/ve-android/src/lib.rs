@@ -76,7 +76,7 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeInitEngine<'loca
                 KLevel::Info,
                 "BOOT",
                 &format!(
-                    "Magma M14.1 VFI-FP16 Fast-Boot FG={fg_ms:.2}ms (API={} VPU={} AAUDIO={})",
+                    "Magma M14.2 VFI-2PX Fast-Boot FG={fg_ms:.2}ms (API={} VPU={} AAUDIO={})",
                     api.sdk_int, api.has_mediandk, api.has_aaudio
                 ),
             );

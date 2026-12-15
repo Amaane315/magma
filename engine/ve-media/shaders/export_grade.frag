@@ -44,7 +44,7 @@ mediump vec3 cas_filter(mediump vec3 c, mediump vec3 n, mediump vec3 s, mediump 
     mediump float mn = min(lc, min(min(luma709(n), luma709(s)), min(luma709(w), luma709(e))));
     mediump float mx = max(lc, max(max(luma709(n), luma709(s)), max(luma709(w), luma709(e))));
     mediump float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 0.001), 0.0, 1.0));
-    mediump float wt = amp * (-1.0 / mix(8.0, 4.6, sharpness));
+    mediump float wt = amp * (-1.0 / mix(8.0, 4.4, sharpness));
     return clamp((c + (n + s + w + e) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);
 }
 
@@ -148,9 +148,9 @@ void main() {
 
     mediump float bt = pc.fx_xform.w;
     mediump vec3 col;
-    if (bt <= 0.03) {
+    if (bt <= 0.05) {
         col = sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
-    } else if (bt >= 0.97) {
+    } else if (bt >= 0.95) {
         col = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
     } else {
         vec2 nuv = clamp(ruv, vec2(0.001), vec2(0.999));
@@ -164,52 +164,66 @@ void main() {
             vec2 lo = vec2(0.001);
             vec2 hi = max(pc.uv_crop.xy - vec2(0.001), lo);
 
-            // 1. Full-Res Local Motion Deadzone (kills 60Hz wobble/breathing on static/slow chest & skin!)
+            // 1. Wide 6px Local Diff + Neural Flow Magnitude Deadzone (no tearing inside smooth moving regions!)
             mediump vec3 p_raw = texture(u_prev, sample_uv).rgb;
             mediump vec3 c_raw = texture(u_curr, sample_uv).rgb;
             mediump float d_c = dot(abs(p_raw - c_raw), vec3(0.3333));
-            vec2 d2 = step_uv * 2.0;
-            mediump float d_n = dot(abs(texture(u_prev, clamp(sample_uv + vec2(0.0, -d2.y), lo, hi)).rgb
-                                      - texture(u_curr, clamp(sample_uv + vec2(0.0, -d2.y), lo, hi)).rgb), vec3(0.3333));
-            mediump float d_s = dot(abs(texture(u_prev, clamp(sample_uv + vec2(0.0,  d2.y), lo, hi)).rgb
-                                      - texture(u_curr, clamp(sample_uv + vec2(0.0,  d2.y), lo, hi)).rgb), vec3(0.3333));
-            mediump float d_w = dot(abs(texture(u_prev, clamp(sample_uv + vec2(-d2.x, 0.0), lo, hi)).rgb
-                                      - texture(u_curr, clamp(sample_uv + vec2(-d2.x, 0.0), lo, hi)).rgb), vec3(0.3333));
-            mediump float d_e = dot(abs(texture(u_prev, clamp(sample_uv + vec2( d2.x, 0.0), lo, hi)).rgb
-                                      - texture(u_curr, clamp(sample_uv + vec2( d2.x, 0.0), lo, hi)).rgb), vec3(0.3333));
+            vec2 d6 = step_uv * 6.0;
+            mediump float d_n = dot(abs(texture(u_prev, clamp(sample_uv + vec2(0.0, -d6.y), lo, hi)).rgb
+                                      - texture(u_curr, clamp(sample_uv + vec2(0.0, -d6.y), lo, hi)).rgb), vec3(0.3333));
+            mediump float d_s = dot(abs(texture(u_prev, clamp(sample_uv + vec2(0.0,  d6.y), lo, hi)).rgb
+                                      - texture(u_curr, clamp(sample_uv + vec2(0.0,  d6.y), lo, hi)).rgb), vec3(0.3333));
+            mediump float d_w = dot(abs(texture(u_prev, clamp(sample_uv + vec2(-d6.x, 0.0), lo, hi)).rgb
+                                      - texture(u_curr, clamp(sample_uv + vec2(-d6.x, 0.0), lo, hi)).rgb), vec3(0.3333));
+            mediump float d_e = dot(abs(texture(u_prev, clamp(sample_uv + vec2( d6.x, 0.0), lo, hi)).rgb
+                                      - texture(u_curr, clamp(sample_uv + vec2( d6.x, 0.0), lo, hi)).rgb), vec3(0.3333));
             mediump float local_diff = max(d_c, max(max(d_n, d_s), max(d_w, d_e)));
-            mediump float motion_gate = smoothstep(0.006, 0.026, local_diff);
 
-            if (motion_gate <= 0.005) {
+            // Smooth static suppression: kills tiny neural flow jitter (<0.8px) on still skin/chest
+            float flow_mag = max(length(fl.xy), length(fl.zw)) * 1080.0;
+            mediump float flow_gate = smoothstep(0.55, 1.80, flow_mag);
+            mediump float diff_gate = smoothstep(0.008, 0.032, local_diff);
+            mediump float active_w = flow_gate * diff_gate;
+
+            if (active_w <= 0.01) {
+                // Static pixel: zero warp, zero residual, 100% crisp parity with even frames!
                 mediump vec3 p_sh = sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
                 mediump vec3 c_sh = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
                 col = mix(p_sh, c_sh, bt);
             } else {
-                vec2 uv0 = clamp((ruv + fl.xy * (2.0 * bt * motion_gate)) * pc.uv_crop.xy, lo, hi);
-                vec2 uv1 = clamp((ruv + fl.zw * (2.0 * (1.0 - bt) * motion_gate)) * pc.uv_crop.xy, lo, hi);
+                vec2 uv0 = clamp((ruv + fl.xy * (2.0 * bt * active_w)) * pc.uv_crop.xy, lo, hi);
+                vec2 uv1 = clamp((ruv + fl.zw * (2.0 * (1.0 - bt) * active_w)) * pc.uv_crop.xy, lo, hi);
 
-                // 2. Full-Res Photometric Warp Guard (rejects stray low-res flow leaks onto crisp edges!)
+                // Measure unsharpened warp agreement for occlusion sharpening
                 mediump vec3 wp0_u = texture(u_prev, uv0).rgb;
                 mediump vec3 wp1_u = texture(u_curr, uv1).rgb;
                 mediump float warp_err = dot(abs(wp0_u - wp1_u), vec3(0.3333));
-                mediump float good_warp = 1.0 - smoothstep(d_c + 0.022, d_c + 0.11, warp_err);
 
-                mediump vec3 wp0 = sample_prev_sharp(uv0, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
-                mediump vec3 wp1 = sample_curr_sharp(uv1, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+                // +0.16 CAS parity compensates sub-pixel bilinear softness so odd & even frames match!
+                mediump float interp_sharp = clamp(pc.fx_extra.x + 0.16, 0.25, 0.80);
+                mediump vec3 wp0 = sample_prev_sharp(uv0, pc.uv_crop.xy, step_uv, interp_sharp);
+                mediump vec3 wp1 = sample_curr_sharp(uv1, pc.uv_crop.xy, step_uv, interp_sharp);
+
+                // 2. Occlusion-Crisp Mask Sharpening (picks single clean warped frame instead of ghosted blend!)
                 mediump float m = clamp(rm.a, 0.0, 1.0);
-                mediump float w0 = m * (1.0 - bt);
-                mediump float w1 = (1.0 - m) * bt;
+                mediump float occ_str = smoothstep(0.04, 0.16, warp_err);
+                mediump float m_sharp = smoothstep(0.28, 0.72, m);
+                mediump float m_eff = mix(m, m_sharp, occ_str);
+
+                mediump float w0 = m_eff * (1.0 - bt);
+                mediump float w1 = (1.0 - m_eff) * bt;
                 mediump float alpha = w0 / max(w0 + w1, 0.0001);
 
-                // 3. Controlled Residual (prevents 10x-upsampled brightness pulsing on anime skin!)
-                mediump float trust = motion_gate * good_warp;
-                mediump vec3 safe_res = clamp(rm.rgb, vec3(-0.06), vec3(0.06)) * (0.35 * trust * sin(3.14159265 * bt));
-                mediump vec3 warped = clamp(mix(wp1, wp0, alpha) + safe_res, 0.0, 1.0);
+                // Zero low-res res_rgb addition -> 100% eliminates 60Hz luma/color breathing!
+                mediump vec3 warped = mix(wp1, wp0, alpha);
 
-                if (trust < 0.99) {
-                    mediump vec3 p_sh = sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
-                    mediump vec3 c_sh = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
-                    col = mix(mix(p_sh, c_sh, bt), warped, trust);
+                // 3. Hard outlier snap ONLY on genuine flash/cut/severe mismatch (never ghosted linear blend!)
+                if (warp_err > 0.28 && warp_err > d_c + 0.14) {
+                    mediump vec3 snap_col = (bt < 0.5)
+                        ? sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x)
+                        : sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+                    mediump float bad = smoothstep(0.28, 0.44, warp_err);
+                    col = mix(warped, snap_col, bad);
                 } else {
                     col = warped;
                 }

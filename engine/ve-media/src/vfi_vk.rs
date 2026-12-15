@@ -286,8 +286,8 @@ impl VfiVulkanNet {
         src_w: u32,
         src_h: u32,
     ) -> Result<Self, String> {
-        // 192x112 (exact ÷4 -> 48x28 L2, 16:9.3 aspect): ~1.8x fewer pixels + FP16 HWC4 OC8 = ~10-15x faster on Adreno 619!
-        let (w0, h0) = if src_w >= src_h { (192u32, 112u32) } else { (112u32, 192u32) };
+        // 160x96 (exact mult-of-8 at ALL levels: 160x96 -> 80x48 -> 40x24, Arena 6.0 MB, 0 wasted GPU lanes!)
+        let (w0, h0) = if src_w >= src_h { (160u32, 96u32) } else { (96u32, 160u32) };
         let (w1, h1) = (w0 / 2, h0 / 2);
         let (w2, h2) = (w0 / 4, h0 / 4);
 
@@ -638,7 +638,7 @@ impl VfiVulkanNet {
 
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipe_pw1x1);
             device.cmd_push_constants(cmd, self.pl_ssbo, vk::ShaderStageFlags::COMPUTE, 0, u32_bytes(&pc_pw));
-            device.cmd_dispatch(cmd, gx, gy, oc8);
+            device.cmd_dispatch(cmd, div_ceil(w, 16), gy, oc8);
             self.bar_comp(device, cmd);
         }
     }
@@ -669,7 +669,7 @@ impl VfiVulkanNet {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipe_pw1x1);
             device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.pl_ssbo, 0, &[self.ds_ssbo], &[]);
             device.cmd_push_constants(cmd, self.pl_ssbo, vk::ShaderStageFlags::COMPUTE, 0, u32_bytes(&pc));
-            device.cmd_dispatch(cmd, div_ceil(w, 8), div_ceil(h, 8), out_c8);
+            device.cmd_dispatch(cmd, div_ceil(w, 16), div_ceil(h, 8), out_c8);
             self.bar_comp(device, cmd);
         }
     }

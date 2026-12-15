@@ -314,12 +314,19 @@ fn open_best_bytebuffer_encoder(
             // Encoder runs at uniform cfg_fps timestamps while muxer writes target_fps PTS ->
             // enc_mbps = eff_play_mbps * (cfg_fps / target_fps) yields exact target playback Mbps!
             let is_sw = explicit_name.is_some();
+            let is_1080_or_less = dst_w.max(dst_h) <= 1920;
             let max_play_mbps = if is_sw {
-                if target_fps > 60 { 120 } else { 64 }
+                if target_fps > 60 { 64 } else { 50 }
             } else if target_fps > 60 {
-                if codec_hevc { 95 } else { 110 }
+                if is_1080_or_less {
+                    if codec_hevc { 32 } else { 40 }
+                } else if codec_hevc {
+                    50
+                } else {
+                    60
+                }
             } else {
-                55
+                50
             };
             let eff_play_mbps = bitrate_mbps.clamp(4, max_play_mbps);
             let enc_mbps = ((eff_play_mbps as f64) * (cfg_fps as f64 / target_fps.max(1) as f64))
@@ -745,6 +752,11 @@ fn run_export_job(
         let mut last_v_pts: i64 = 0;
         let mut enc_frames: u64 = 0;
         let mut written_bytes: u64 = 0;
+        let mut base_out_pts_us: i64 = 0;
+        let mut seg_out_idx: u64 = 0;
+        let pts_for_step = |idx: u64| -> i64 {
+            ((idx as i128 * 1_000_000 + (target_fps as i128 / 2)) / target_fps as i128) as i64
+        };
         let mut next_out_pts_us: i64 = 0;
         let mut last_ui_ticks: u64 = 0;
         let mut prev_item: Option<(Arc<DecodedVideoFrame>, i64)> = None;
@@ -1019,6 +1031,8 @@ fn run_export_job(
                     }
                     prev_item = None;
                     if enc_frames == 0 {
+                        base_out_pts_us = tl_start_us;
+                        seg_out_idx = 0;
                         next_out_pts_us = tl_start_us;
                     }
                     let gap_end = tl_start_us + dur_us;
@@ -1035,7 +1049,8 @@ fn run_export_job(
                             render_err = Some(e);
                             break;
                         }
-                        next_out_pts_us += frame_step_us;
+                        seg_out_idx += 1;
+                        next_out_pts_us = base_out_pts_us + pts_for_step(seg_out_idx);
                         enc_frames += 1;
                         let now_t = read_ticks();
                         if ticks_to_ns(now_t.saturating_sub(last_ui_ticks)) >= 200_000_000 {
@@ -1068,7 +1083,15 @@ fn run_export_job(
                         let mut emitted = 0u32;
                         while next_out_pts_us <= curr_tl_pts + (frame_step_us / 3) && emitted < 8 {
                             let raw_t = ((next_out_pts_us - prev_tl_pts) as f32 / span as f32).clamp(0.0, 1.0);
-                            let t = if pair_needs_interp { raw_t } else if raw_t < 0.5 { 0.0 } else { 1.0 };
+                            let t = if !pair_needs_interp {
+                                if raw_t < 0.5 { 0.0 } else { 1.0 }
+                            } else if raw_t <= 0.07 {
+                                0.0
+                            } else if raw_t >= 0.93 {
+                                1.0
+                            } else {
+                                raw_t
+                            };
                             let res = submit_pipelined(
                                 &mut vk,
                                 &mut pending_slot,
@@ -1087,7 +1110,8 @@ fn run_export_job(
                                 render_err = Some(e);
                                 break;
                             }
-                            next_out_pts_us += frame_step_us;
+                            seg_out_idx += 1;
+                            next_out_pts_us = base_out_pts_us + pts_for_step(seg_out_idx);
                             enc_frames += 1;
                             emitted += 1;
                             if cancel_g.load(Ordering::Relaxed) { break; }
@@ -1095,6 +1119,8 @@ fn run_export_job(
                     } else {
                         // Exact monotonic grid across cuts & post-black-gap clips
                         let out_pts = if enc_frames == 0 { curr_tl_pts } else { next_out_pts_us.max(curr_tl_pts) };
+                        base_out_pts_us = out_pts;
+                        seg_out_idx = 0;
                         let res = submit_pipelined(
                             &mut vk,
                             &mut pending_slot,
@@ -1113,7 +1139,8 @@ fn run_export_job(
                             render_err = Some(e);
                             break;
                         }
-                        next_out_pts_us = out_pts + frame_step_us;
+                        seg_out_idx = 1;
+                        next_out_pts_us = base_out_pts_us + pts_for_step(seg_out_idx);
                         enc_frames += 1;
                     }
                     prev_item = Some((curr, curr_tl_pts));
