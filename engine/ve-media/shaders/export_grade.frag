@@ -4,16 +4,16 @@ precision mediump int;
 
 layout(set = 0, binding = 0) uniform sampler2D u_prev;
 layout(set = 0, binding = 1) uniform sampler2D u_curr;
-layout(set = 0, binding = 2) uniform sampler2D u_vfi_flow; // RGBA16F: (f0.x, f0.y, f1.x, f1.y)
-layout(set = 0, binding = 3) uniform sampler2D u_vfi_res;  // RGBA16F: (res.r, res.g, res.b, mask_prob | <0 = cut)
+layout(set = 0, binding = 2) uniform sampler2D u_vfi_flow;
+layout(set = 0, binding = 3) uniform sampler2D u_vfi_res;
 
 layout(push_constant) uniform ExportPush {
-    vec4 uv_crop;    // u_scale, v_scale, fit_x, fit_y
-    vec4 fx_color;   // exposure, contrast, saturation, vignette
-    vec4 fx_geom;    // zoom, tilt_x, video_rot_mode, uv_swap_flag
-    vec4 fx_extra;   // cas_sharpness, temp_warmth, tilt_y, lut_id
-    vec4 fx_xform;   // pan_x, pan_y, rot_rad, blend_t (0..1)
-    uvec4 fx_wheels; // snorm4x8: x=lift, y=gamma, z=gain, w=offset
+    vec4 uv_crop;
+    vec4 fx_color;
+    vec4 fx_geom;
+    vec4 fx_extra;
+    vec4 fx_xform;
+    uvec4 fx_wheels;
 } pc;
 
 layout(location = 0) in vec2 v_uv;
@@ -163,18 +163,57 @@ void main() {
         } else {
             vec2 lo = vec2(0.001);
             vec2 hi = max(pc.uv_crop.xy - vec2(0.001), lo);
-            vec2 uv0 = clamp((ruv + fl.xy * (2.0 * bt)) * pc.uv_crop.xy, lo, hi);
-            vec2 uv1 = clamp((ruv + fl.zw * (2.0 * (1.0 - bt))) * pc.uv_crop.xy, lo, hi);
 
-            mediump vec3 wp0 = sample_prev_sharp(uv0, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
-            mediump vec3 wp1 = sample_curr_sharp(uv1, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+            // 1. Full-Res Local Motion Deadzone (kills 60Hz wobble/breathing on static/slow chest & skin!)
+            mediump vec3 p_raw = texture(u_prev, sample_uv).rgb;
+            mediump vec3 c_raw = texture(u_curr, sample_uv).rgb;
+            mediump float d_c = dot(abs(p_raw - c_raw), vec3(0.3333));
+            vec2 d2 = step_uv * 2.0;
+            mediump float d_n = dot(abs(texture(u_prev, clamp(sample_uv + vec2(0.0, -d2.y), lo, hi)).rgb
+                                      - texture(u_curr, clamp(sample_uv + vec2(0.0, -d2.y), lo, hi)).rgb), vec3(0.3333));
+            mediump float d_s = dot(abs(texture(u_prev, clamp(sample_uv + vec2(0.0,  d2.y), lo, hi)).rgb
+                                      - texture(u_curr, clamp(sample_uv + vec2(0.0,  d2.y), lo, hi)).rgb), vec3(0.3333));
+            mediump float d_w = dot(abs(texture(u_prev, clamp(sample_uv + vec2(-d2.x, 0.0), lo, hi)).rgb
+                                      - texture(u_curr, clamp(sample_uv + vec2(-d2.x, 0.0), lo, hi)).rgb), vec3(0.3333));
+            mediump float d_e = dot(abs(texture(u_prev, clamp(sample_uv + vec2( d2.x, 0.0), lo, hi)).rgb
+                                      - texture(u_curr, clamp(sample_uv + vec2( d2.x, 0.0), lo, hi)).rgb), vec3(0.3333));
+            mediump float local_diff = max(d_c, max(max(d_n, d_s), max(d_w, d_e)));
+            mediump float motion_gate = smoothstep(0.006, 0.026, local_diff);
 
-            mediump float m = clamp(rm.a, 0.0, 1.0);
-            mediump float w0 = m * (1.0 - bt);
-            mediump float w1 = (1.0 - m) * bt;
-            mediump float alpha = w0 / max(w0 + w1, 0.0001);
-            mediump float res_w = sin(3.14159265 * bt);
-            col = clamp(mix(wp1, wp0, alpha) + rm.rgb * res_w, 0.0, 1.0);
+            if (motion_gate <= 0.005) {
+                mediump vec3 p_sh = sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+                mediump vec3 c_sh = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+                col = mix(p_sh, c_sh, bt);
+            } else {
+                vec2 uv0 = clamp((ruv + fl.xy * (2.0 * bt * motion_gate)) * pc.uv_crop.xy, lo, hi);
+                vec2 uv1 = clamp((ruv + fl.zw * (2.0 * (1.0 - bt) * motion_gate)) * pc.uv_crop.xy, lo, hi);
+
+                // 2. Full-Res Photometric Warp Guard (rejects stray low-res flow leaks onto crisp edges!)
+                mediump vec3 wp0_u = texture(u_prev, uv0).rgb;
+                mediump vec3 wp1_u = texture(u_curr, uv1).rgb;
+                mediump float warp_err = dot(abs(wp0_u - wp1_u), vec3(0.3333));
+                mediump float good_warp = 1.0 - smoothstep(d_c + 0.022, d_c + 0.11, warp_err);
+
+                mediump vec3 wp0 = sample_prev_sharp(uv0, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+                mediump vec3 wp1 = sample_curr_sharp(uv1, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+                mediump float m = clamp(rm.a, 0.0, 1.0);
+                mediump float w0 = m * (1.0 - bt);
+                mediump float w1 = (1.0 - m) * bt;
+                mediump float alpha = w0 / max(w0 + w1, 0.0001);
+
+                // 3. Controlled Residual (prevents 10x-upsampled brightness pulsing on anime skin!)
+                mediump float trust = motion_gate * good_warp;
+                mediump vec3 safe_res = clamp(rm.rgb, vec3(-0.06), vec3(0.06)) * (0.35 * trust * sin(3.14159265 * bt));
+                mediump vec3 warped = clamp(mix(wp1, wp0, alpha) + safe_res, 0.0, 1.0);
+
+                if (trust < 0.99) {
+                    mediump vec3 p_sh = sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+                    mediump vec3 c_sh = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+                    col = mix(mix(p_sh, c_sh, bt), warped, trust);
+                } else {
+                    col = warped;
+                }
+            }
         }
     }
 

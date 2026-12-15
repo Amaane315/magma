@@ -1,10 +1,10 @@
 #version 450
 precision highp float;
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer Weights { float w[]; };
-layout(std430, set = 0, binding = 1) buffer Arena { float a[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uvec2 w[]; };
+layout(std430, set = 0, binding = 1) buffer Arena { uvec2 a[]; };
 
 layout(push_constant) uniform Push {
     uint k_off;
@@ -12,32 +12,81 @@ layout(push_constant) uniform Push {
     uint kv_off;
     uint ks_off;
     uint n_pix;
-    uint heads;
-    uint dim;
     uint pad0;
+    uint pad1;
+    uint pad2;
 } pc;
 
+shared vec4 s_kv0[64];
+shared vec4 s_kv1[64];
+shared vec4 s_kv2[64];
+shared vec4 s_kv3[64];
+shared vec4 s_ks[64];
+
+vec4 ld4(uvec2 v) { return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)); }
+vec4 elu_p1(vec4 x) {
+    vec4 c = clamp(x, vec4(-6.0), vec4(6.0));
+    return vec4(
+        (c.x > 0.0) ? (c.x + 1.0) : exp(c.x),
+        (c.y > 0.0) ? (c.y + 1.0) : exp(c.y),
+        (c.z > 0.0) ? (c.z + 1.0) : exp(c.z),
+        (c.w > 0.0) ? (c.w + 1.0) : exp(c.w)
+    );
+}
+
+void store_f32_4(uint base, vec4 v) {
+    a[base]      = uvec2(floatBitsToUint(v.x), floatBitsToUint(v.y));
+    a[base + 1u] = uvec2(floatBitsToUint(v.z), floatBitsToUint(v.w));
+}
+
 void main() {
-    uint vd = gl_GlobalInvocationID.x;
-    uint kd = gl_GlobalInvocationID.y;
-    uint h  = gl_GlobalInvocationID.z;
-    if (vd >= pc.dim || kd >= pc.dim || h >= pc.heads) return;
+    uint vd4 = gl_WorkGroupID.x; // 0..5
+    uint kd4 = gl_WorkGroupID.y; // 0..5
+    uint h   = gl_WorkGroupID.z; // 0..3
+    uint tid = gl_LocalInvocationIndex;
 
-    uint kb = pc.k_off + (h * pc.dim + kd) * pc.n_pix;
-    uint vb = pc.v_off + (h * pc.dim + vd) * pc.n_pix;
-    float kv_sum = 0.0;
-    float ks_sum = 0.0;
+    vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0), r3 = vec4(0.0);
+    vec4 ks = vec4(0.0);
+    uint k_ch = h * 6u + kd4;
+    uint v_ch = h * 6u + vd4;
 
-    for (uint i = 0u; i < pc.n_pix; i++) {
-        float kr = clamp(a[kb + i], -6.0, 6.0);
-        float kp = (kr > 0.0) ? (kr + 1.0) : exp(kr);
-        kv_sum += kp * a[vb + i];
-        if (vd == 0u) ks_sum += kp;
+    for (uint i = tid; i < pc.n_pix; i += 64u) {
+        vec4 kp = elu_p1(ld4(a[pc.k_off + i * 24u + k_ch]));
+        vec4 vp = ld4(a[pc.v_off + i * 24u + v_ch]);
+        r0 += kp.x * vp;
+        r1 += kp.y * vp;
+        r2 += kp.z * vp;
+        r3 += kp.w * vp;
+        if (vd4 == 0u) ks += kp;
     }
 
-    float inv_n = 1.0 / float(pc.n_pix);
-    a[pc.kv_off + (h * pc.dim + kd) * pc.dim + vd] = kv_sum * inv_n;
-    if (vd == 0u) {
-        a[pc.ks_off + h * pc.dim + kd] = ks_sum * inv_n;
+    s_kv0[tid] = r0;
+    s_kv1[tid] = r1;
+    s_kv2[tid] = r2;
+    s_kv3[tid] = r3;
+    if (vd4 == 0u) s_ks[tid] = ks;
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_kv0[tid] += s_kv0[tid + s];
+            s_kv1[tid] += s_kv1[tid + s];
+            s_kv2[tid] += s_kv2[tid + s];
+            s_kv3[tid] += s_kv3[tid + s];
+            if (vd4 == 0u) s_ks[tid] += s_ks[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float inv_n = 1.0 / float(pc.n_pix);
+        uint kd0 = kd4 * 4u;
+        store_f32_4(pc.kv_off + ((h * 24u + kd0 + 0u) * 6u + vd4) * 2u, s_kv0[0] * inv_n);
+        store_f32_4(pc.kv_off + ((h * 24u + kd0 + 1u) * 6u + vd4) * 2u, s_kv1[0] * inv_n);
+        store_f32_4(pc.kv_off + ((h * 24u + kd0 + 2u) * 6u + vd4) * 2u, s_kv2[0] * inv_n);
+        store_f32_4(pc.kv_off + ((h * 24u + kd0 + 3u) * 6u + vd4) * 2u, s_kv3[0] * inv_n);
+        if (vd4 == 0u) {
+            store_f32_4(pc.ks_off + (h * 6u + kd4) * 2u, s_ks[0] * inv_n);
+        }
     }
 }

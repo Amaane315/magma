@@ -6,8 +6,8 @@ pub const EXPECTED_PARAMS: usize = 222_240;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LayerSpan {
-    pub w_off: u32,
-    pub b_off: u32,
+    pub w_off: u32, // offset in uvec2 units (each uvec2 = 4 FP16 = 8 bytes)
+    pub b_off: u32, // offset in uvec2 units
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -18,7 +18,7 @@ pub struct DsBlockSpans {
 
 #[derive(Clone, Debug)]
 pub struct MagmaVfiWeights {
-    pub data_f32: Vec<f32>,
+    pub data_u32: Vec<u32>, // 2 u32s per uvec2
     pub enc_l0_in: LayerSpan,
     pub enc_l0_b: [DsBlockSpans; 2],
     pub enc_l1_in: LayerSpan,
@@ -41,29 +41,8 @@ pub struct MagmaVfiWeights {
 }
 
 #[inline]
-pub fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits >> 15) as u32) << 31;
-    let exp = ((bits >> 10) & 0x1F) as u32;
-    let frac = (bits & 0x03FF) as u32;
-    let f32_bits = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            let mut m = frac;
-            let mut e: i32 = -14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            sign | (((e + 127) as u32) << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7F80_0000 | (frac << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (frac << 13)
-    };
-    f32::from_bits(f32_bits)
+fn f16_is_finite(bits: u16) -> bool {
+    ((bits >> 10) & 0x1F) != 31
 }
 
 #[inline]
@@ -71,12 +50,17 @@ fn rd_u32(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
+#[inline]
+fn pack2(a: u16, b: u16) -> u32 {
+    (a as u32) | ((b as u32) << 16)
+}
+
 impl MagmaVfiWeights {
     pub fn load_embedded() -> Result<Self, String> {
-        Self::parse_mvfi(MAGMA_VFI_V1_BIN)
+        Self::parse_and_pack_fp16(MAGMA_VFI_V1_BIN)
     }
 
-    pub fn parse_mvfi(raw: &[u8]) -> Result<Self, String> {
+    pub fn parse_and_pack_fp16(raw: &[u8]) -> Result<Self, String> {
         if raw.len() < 16 || &raw[0..4] != b"MVFI" {
             return Err("Invalid MVFI header".to_string());
         }
@@ -87,9 +71,9 @@ impl MagmaVfiWeights {
             return Err(format!("Unsupported MVFI v={version} dtype={dtype} n={num_tensors}"));
         }
 
-        let mut data_f32 = Vec::with_capacity(EXPECTED_PARAMS);
-        let mut index: HashMap<String, (u32, [u32; 4])> = HashMap::with_capacity(num_tensors);
+        let mut tensors: HashMap<String, ([u32; 4], Vec<u16>)> = HashMap::with_capacity(num_tensors);
         let mut pos = 16usize;
+        let mut total_params = 0usize;
 
         for t in 0..num_tensors {
             if pos + 64 > raw.len() {
@@ -113,65 +97,174 @@ impl MagmaVfiWeights {
             if raw_bytes % 2 != 0 || pad_bytes < raw_bytes || pos + pad_bytes > raw.len() {
                 return Err(format!("Corrupt MVFI payload '{name}'"));
             }
-            let f32_off = data_f32.len() as u32;
+            let mut vals = Vec::with_capacity(raw_bytes / 2);
             for ch in raw[pos..pos + raw_bytes].chunks_exact(2) {
-                let v = f16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
-                if !v.is_finite() {
-                    return Err(format!("Non-finite weight in '{name}'"));
+                let bits = u16::from_le_bytes([ch[0], ch[1]]);
+                if !f16_is_finite(bits) {
+                    return Err(format!("Non-finite FP16 weight in '{name}'"));
                 }
-                data_f32.push(v);
+                vals.push(bits);
             }
+            total_params += vals.len();
             pos += pad_bytes;
-            index.insert(name, (f32_off, shape));
+            tensors.insert(name, (shape, vals));
         }
 
-        if data_f32.len() != EXPECTED_PARAMS {
-            return Err(format!("Param count {} != {EXPECTED_PARAMS}", data_f32.len()));
+        if total_params != EXPECTED_PARAMS {
+            return Err(format!("Param count {total_params} != {EXPECTED_PARAMS}"));
         }
 
-        let get_l = |prefix: &str, oc: u32, ic: u32, k: u32| -> Result<LayerSpan, String> {
+        let mut data_u32: Vec<u32> = Vec::with_capacity(EXPECTED_PARAMS / 2);
+
+        let pack_bias = |data: &mut Vec<u32>, bn: &str, oc: usize| -> Result<u32, String> {
+            let (bs, bv) = tensors.get(bn).ok_or_else(|| format!("Missing {bn}"))?;
+            if *bs != [oc as u32, 1, 1, 1] || oc % 4 != 0 {
+                return Err(format!("Bad bias shape {bn}: {bs:?}"));
+            }
+            let off = (data.len() / 2) as u32;
+            for g in 0..(oc / 4) {
+                data.push(pack2(bv[g * 4], bv[g * 4 + 1]));
+                data.push(pack2(bv[g * 4 + 2], bv[g * 4 + 3]));
+            }
+            Ok(off)
+        };
+
+        let pack_pw = |data: &mut Vec<u32>, prefix: &str, oc: usize, ic: usize| -> Result<LayerSpan, String> {
             let wn = format!("{prefix}.weight");
             let bn = format!("{prefix}.bias");
-            let &(w_off, ws) = index.get(&wn).ok_or_else(|| format!("Missing {wn}"))?;
-            let &(b_off, bs) = index.get(&bn).ok_or_else(|| format!("Missing {bn}"))?;
-            if ws != [oc, ic, k, k] || bs != [oc, 1, 1, 1] {
-                return Err(format!("Shape mismatch on {prefix}: w={ws:?} b={bs:?}"));
+            let (ws, wv) = tensors.get(&wn).ok_or_else(|| format!("Missing {wn}"))?;
+            if *ws != [oc as u32, ic as u32, 1, 1] || oc % 8 != 0 || ic % 4 != 0 {
+                return Err(format!("Bad pw shape {wn}: {ws:?}"));
             }
+            let w_off = (data.len() / 2) as u32;
+            let oc8_cnt = oc / 8;
+            let ic4_cnt = ic / 4;
+            for oc8 in 0..oc8_cnt {
+                for ic4 in 0..ic4_cnt {
+                    for m in 0..8 {
+                        let base = (oc8 * 8 + m) * ic + ic4 * 4;
+                        data.push(pack2(wv[base], wv[base + 1]));
+                        data.push(pack2(wv[base + 2], wv[base + 3]));
+                    }
+                }
+            }
+            let b_off = pack_bias(data, &bn, oc)?;
             Ok(LayerSpan { w_off, b_off })
         };
-        let get_ds = |p: &str, ch: u32| -> Result<DsBlockSpans, String> {
-            Ok(DsBlockSpans {
-                dw: get_l(&format!("{p}.dw"), ch, 1, 3)?,
-                pw: get_l(&format!("{p}.pw"), ch, ch, 1)?,
-            })
+
+        let pack_c3 = |data: &mut Vec<u32>, prefix: &str, oc: usize, ic: usize| -> Result<LayerSpan, String> {
+            let wn = format!("{prefix}.weight");
+            let bn = format!("{prefix}.bias");
+            let (ws, wv) = tensors.get(&wn).ok_or_else(|| format!("Missing {wn}"))?;
+            if *ws != [oc as u32, ic as u32, 3, 3] || oc % 8 != 0 || ic % 4 != 0 {
+                return Err(format!("Bad c3 shape {wn}: {ws:?}"));
+            }
+            let w_off = (data.len() / 2) as u32;
+            let oc8_cnt = oc / 8;
+            let ic4_cnt = ic / 4;
+            for oc8 in 0..oc8_cnt {
+                for k9 in 0..9 {
+                    for ic4 in 0..ic4_cnt {
+                        for m in 0..8 {
+                            let c0 = ic4 * 4;
+                            let o = oc8 * 8 + m;
+                            let v0 = wv[(o * ic + c0) * 9 + k9];
+                            let v1 = wv[(o * ic + c0 + 1) * 9 + k9];
+                            let v2 = wv[(o * ic + c0 + 2) * 9 + k9];
+                            let v3 = wv[(o * ic + c0 + 3) * 9 + k9];
+                            data.push(pack2(v0, v1));
+                            data.push(pack2(v2, v3));
+                        }
+                    }
+                }
+            }
+            let b_off = pack_bias(data, &bn, oc)?;
+            Ok(LayerSpan { w_off, b_off })
         };
 
+        let pack_dw = |data: &mut Vec<u32>, prefix: &str, ch: usize| -> Result<LayerSpan, String> {
+            let wn = format!("{prefix}.weight");
+            let bn = format!("{prefix}.bias");
+            let (ws, wv) = tensors.get(&wn).ok_or_else(|| format!("Missing {wn}"))?;
+            if *ws != [ch as u32, 1, 3, 3] || ch % 4 != 0 {
+                return Err(format!("Bad dw shape {wn}: {ws:?}"));
+            }
+            let w_off = (data.len() / 2) as u32;
+            for g in 0..(ch / 4) {
+                let c0 = g * 4;
+                for k9 in 0..9 {
+                    data.push(pack2(wv[c0 * 9 + k9], wv[(c0 + 1) * 9 + k9]));
+                    data.push(pack2(wv[(c0 + 2) * 9 + k9], wv[(c0 + 3) * 9 + k9]));
+                }
+            }
+            let b_off = pack_bias(data, &bn, ch)?;
+            Ok(LayerSpan { w_off, b_off })
+        };
+
+        let mut pack_ds = |p: &str, ch: usize| -> Result<DsBlockSpans, String> {
+            let dw = pack_dw(&mut data_u32, &format!("{p}.dw"), ch)?;
+            let pw = pack_pw(&mut data_u32, &format!("{p}.pw"), ch, ch)?;
+            Ok(DsBlockSpans { dw, pw })
+        };
+
+        let enc_l0_in = pack_c3(&mut data_u32, "enc_l0_in", 24, 4)?;
+        let enc_l0_b = [pack_ds("enc_l0_b0", 24)?, pack_ds("enc_l0_b1", 24)?];
+        let enc_l1_in = pack_c3(&mut data_u32, "enc_l1_in", 48, 24)?;
+        let enc_l1_b = [pack_ds("enc_l1_b0", 48)?, pack_ds("enc_l1_b1", 48)?];
+        let enc_l2_in = pack_c3(&mut data_u32, "enc_l2_in", 96, 48)?;
+        let enc_l2_b = [
+            pack_ds("enc_l2_b0", 96)?,
+            pack_ds("enc_l2_b1", 96)?,
+            pack_ds("enc_l2_b2", 96)?,
+        ];
+        let attn_q = pack_pw(&mut data_u32, "attn.q", 96, 100)?;
+        let attn_k = pack_pw(&mut data_u32, "attn.k", 96, 100)?;
+        let attn_v = pack_pw(&mut data_u32, "attn.v", 96, 100)?;
+        let attn_out = pack_pw(&mut data_u32, "attn.out", 48, 96)?;
+        let dec_l2_in = pack_pw(&mut data_u32, "dec_l2_in", 96, 288)?;
+        let dec_l2_b = [
+            pack_ds("dec_l2_b0", 96)?,
+            pack_ds("dec_l2_b1", 96)?,
+            pack_ds("dec_l2_b2", 96)?,
+            pack_ds("dec_l2_b3", 96)?,
+        ];
+        let dec_l2_head = pack_pw(&mut data_u32, "dec_l2_head", 8, 96)?;
+        let dec_l1_in = pack_pw(&mut data_u32, "dec_l1_in", 64, 104)?;
+        let dec_l1_b = [
+            pack_ds("dec_l1_b0", 64)?,
+            pack_ds("dec_l1_b1", 64)?,
+            pack_ds("dec_l1_b2", 64)?,
+        ];
+        let dec_l1_head = pack_pw(&mut data_u32, "dec_l1_head", 8, 64)?;
+        let dec_l0_in = pack_pw(&mut data_u32, "dec_l0_in", 32, 56)?;
+        let dec_l0_b = [
+            pack_ds("dec_l0_b0", 32)?,
+            pack_ds("dec_l0_b1", 32)?,
+            pack_ds("dec_l0_b2", 32)?,
+        ];
+        let dec_l0_head = pack_pw(&mut data_u32, "dec_l0_head", 8, 32)?;
+
         Ok(Self {
-            data_f32,
-            enc_l0_in: get_l("enc_l0_in", 24, 4, 3)?,
-            enc_l0_b: [get_ds("enc_l0_b0", 24)?, get_ds("enc_l0_b1", 24)?],
-            enc_l1_in: get_l("enc_l1_in", 48, 24, 3)?,
-            enc_l1_b: [get_ds("enc_l1_b0", 48)?, get_ds("enc_l1_b1", 48)?],
-            enc_l2_in: get_l("enc_l2_in", 96, 48, 3)?,
-            enc_l2_b: [get_ds("enc_l2_b0", 96)?, get_ds("enc_l2_b1", 96)?, get_ds("enc_l2_b2", 96)?],
-            attn_q: get_l("attn.q", 96, 100, 1)?,
-            attn_k: get_l("attn.k", 96, 100, 1)?,
-            attn_v: get_l("attn.v", 96, 100, 1)?,
-            attn_out: get_l("attn.out", 48, 96, 1)?,
-            dec_l2_in: get_l("dec_l2_in", 96, 288, 1)?,
-            dec_l2_b: [
-                get_ds("dec_l2_b0", 96)?,
-                get_ds("dec_l2_b1", 96)?,
-                get_ds("dec_l2_b2", 96)?,
-                get_ds("dec_l2_b3", 96)?,
-            ],
-            dec_l2_head: get_l("dec_l2_head", 8, 96, 1)?,
-            dec_l1_in: get_l("dec_l1_in", 64, 104, 1)?,
-            dec_l1_b: [get_ds("dec_l1_b0", 64)?, get_ds("dec_l1_b1", 64)?, get_ds("dec_l1_b2", 64)?],
-            dec_l1_head: get_l("dec_l1_head", 8, 64, 1)?,
-            dec_l0_in: get_l("dec_l0_in", 32, 56, 1)?,
-            dec_l0_b: [get_ds("dec_l0_b0", 32)?, get_ds("dec_l0_b1", 32)?, get_ds("dec_l0_b2", 32)?],
-            dec_l0_head: get_l("dec_l0_head", 8, 32, 1)?,
+            data_u32,
+            enc_l0_in,
+            enc_l0_b,
+            enc_l1_in,
+            enc_l1_b,
+            enc_l2_in,
+            enc_l2_b,
+            attn_q,
+            attn_k,
+            attn_v,
+            attn_out,
+            dec_l2_in,
+            dec_l2_b,
+            dec_l2_head,
+            dec_l1_in,
+            dec_l1_b,
+            dec_l1_head,
+            dec_l0_in,
+            dec_l0_b,
+            dec_l0_head,
         })
     }
 }

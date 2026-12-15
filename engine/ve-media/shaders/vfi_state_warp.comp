@@ -3,25 +3,28 @@ precision highp float;
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer Weights { float w[]; };
-layout(std430, set = 0, binding = 1) buffer Arena { float a[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uvec2 w[]; };
+layout(std430, set = 0, binding = 1) buffer Arena { uvec2 a[]; };
 
 layout(push_constant) uniform Push {
-    uint mode;       // 0=L2 head, 1=bilinear up, 2=feature warp_uv, 3=L1 state refine
+    uint mode;          // 0=L2 head, 1=bilinear up(8ch), 2=warp_uv, 3=L1 state refine, 4=HWC4 copy
     uint in_off;
-    uint aux_off;
+    uint aux_off;       // state buffer offset (for mode 2 & 3)
     uint out_off;
-    uint ch;
+    uint ch4;           // input channel groups (C/4)
     uint src_w;
     uint src_h;
     uint dst_w;
     uint dst_h;
-    uint aux_ch_off; // 0 for flow0, 2 for flow1
-    uint pad0;
-    uint pad1;
+    uint dst_stride_c4; // destination pixel stride in uvec2
+    uint dst_c4_off;    // destination channel offset in uvec2
+    uint aux_pack;      // low16 = aux_stride_c4, bit16..23 = aux_c4_off, bit24 = flow_sel (0=f0,1=f1)
 } pc;
 
-float bilerp_border(uint base, uint sw, uint sh, float px, float py) {
+vec4 ld4(uvec2 v) { return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)); }
+uvec2 st4(vec4 v) { return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw)); }
+
+vec4 bilerp4(uint base, uint stride_c4, uint g, uint sw, uint sh, float px, float py) {
     float cx = clamp(px, 0.0, float(sw - 1u));
     float cy = clamp(py, 0.0, float(sh - 1u));
     uint x0 = uint(floor(cx));
@@ -30,54 +33,56 @@ float bilerp_border(uint base, uint sw, uint sh, float px, float py) {
     uint y1 = min(y0 + 1u, sh - 1u);
     float fx = cx - float(x0);
     float fy = cy - float(y0);
-    float v00 = a[base + y0 * sw + x0];
-    float v10 = a[base + y0 * sw + x1];
-    float v01 = a[base + y1 * sw + x0];
-    float v11 = a[base + y1 * sw + x1];
+    vec4 v00 = ld4(a[base + (y0 * sw + x0) * stride_c4 + g]);
+    vec4 v10 = ld4(a[base + (y0 * sw + x1) * stride_c4 + g]);
+    vec4 v01 = ld4(a[base + (y1 * sw + x0) * stride_c4 + g]);
+    vec4 v11 = ld4(a[base + (y1 * sw + x1) * stride_c4 + g]);
     return mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
 }
 
 void main() {
     uint x = gl_GlobalInvocationID.x;
     uint y = gl_GlobalInvocationID.y;
-    uint c = gl_GlobalInvocationID.z;
+    uint g = gl_GlobalInvocationID.z;
     if (x >= pc.dst_w || y >= pc.dst_h) return;
 
-    uint dst_plane = pc.dst_w * pc.dst_h;
     uint pix = y * pc.dst_w + x;
 
     if (pc.mode == 0u) {
-        if (c > 0u) return;
-        for (uint k = 0u; k < 4u; k++) {
-            a[pc.out_off + k * dst_plane + pix] = 0.25 * tanh(a[pc.in_off + k * dst_plane + pix]);
-        }
-        for (uint k = 4u; k < 8u; k++) {
-            a[pc.out_off + k * dst_plane + pix] = a[pc.in_off + k * dst_plane + pix];
-        }
+        if (g > 0u) return;
+        vec4 f = 0.25 * tanh(ld4(a[pc.in_off + pix * 2u]));
+        a[pc.out_off + pix * 2u]      = st4(f);
+        a[pc.out_off + pix * 2u + 1u] = a[pc.in_off + pix * 2u + 1u];
     } else if (pc.mode == 1u) {
-        if (c >= pc.ch) return;
+        if (g >= pc.ch4) return;
         float sx = (float(x) + 0.5) * (float(pc.src_w) / float(pc.dst_w)) - 0.5;
         float sy = (float(y) + 0.5) * (float(pc.src_h) / float(pc.dst_h)) - 0.5;
-        uint s_base = pc.in_off + c * (pc.src_w * pc.src_h);
-        a[pc.out_off + c * dst_plane + pix] = bilerp_border(s_base, pc.src_w, pc.src_h, sx, sy);
+        vec4 v = bilerp4(pc.in_off, pc.ch4, g, pc.src_w, pc.src_h, sx, sy);
+        a[pc.out_off + pix * pc.dst_stride_c4 + pc.dst_c4_off + g] = st4(v);
     } else if (pc.mode == 2u) {
-        if (c >= pc.ch) return;
-        float fx = a[pc.aux_off + pc.aux_ch_off * dst_plane + pix];
-        float fy = a[pc.aux_off + (pc.aux_ch_off + 1u) * dst_plane + pix];
-        float px = float(x) + fx * float(pc.dst_w);
-        float py = float(y) + fy * float(pc.dst_h);
-        uint s_base = pc.in_off + c * dst_plane;
-        a[pc.out_off + c * dst_plane + pix] = bilerp_border(s_base, pc.dst_w, pc.dst_h, px, py);
+        if (g >= pc.ch4) return;
+        uint aux_stride = pc.aux_pack & 0xFFFFu;
+        uint aux_off_c4 = (pc.aux_pack >> 16u) & 0xFFu;
+        uint flow_sel   = (pc.aux_pack >> 24u) & 1u;
+        vec4 st0 = ld4(a[pc.aux_off + pix * aux_stride + aux_off_c4]);
+        vec2 fl = (flow_sel == 0u) ? st0.xy : st0.zw;
+        float px = float(x) + fl.x * float(pc.dst_w);
+        float py = float(y) + fl.y * float(pc.dst_h);
+        vec4 v = bilerp4(pc.in_off, pc.ch4, g, pc.dst_w, pc.dst_h, px, py);
+        a[pc.out_off + pix * pc.dst_stride_c4 + pc.dst_c4_off + g] = st4(v);
     } else if (pc.mode == 3u) {
-        if (c > 0u) return;
-        for (uint k = 0u; k < 4u; k++) {
-            float prev_v = a[pc.aux_off + k * dst_plane + pix];
-            float delta = 0.10 * tanh(a[pc.in_off + k * dst_plane + pix]);
-            a[pc.out_off + k * dst_plane + pix] = clamp(prev_v + delta, -0.25, 0.25);
-        }
-        for (uint k = 4u; k < 8u; k++) {
-            a[pc.out_off + k * dst_plane + pix] =
-                a[pc.aux_off + k * dst_plane + pix] + a[pc.in_off + k * dst_plane + pix];
-        }
+        if (g > 0u) return;
+        uint aux_stride = pc.aux_pack & 0xFFFFu;
+        uint aux_off_c4 = (pc.aux_pack >> 16u) & 0xFFu;
+        uint ab = pc.aux_off + pix * aux_stride + aux_off_c4;
+        vec4 prev_f = ld4(a[ab]);
+        vec4 prev_s = ld4(a[ab + 1u]);
+        vec4 h_f    = ld4(a[pc.in_off + pix * 2u]);
+        vec4 h_s    = ld4(a[pc.in_off + pix * 2u + 1u]);
+        a[pc.out_off + pix * 2u]      = st4(clamp(prev_f + 0.10 * tanh(h_f), vec4(-0.25), vec4(0.25)));
+        a[pc.out_off + pix * 2u + 1u] = st4(prev_s + h_s);
+    } else if (pc.mode == 4u) {
+        if (g >= pc.ch4) return;
+        a[pc.out_off + pix * pc.dst_stride_c4 + pc.dst_c4_off + g] = a[pc.in_off + pix * pc.ch4 + g];
     }
 }

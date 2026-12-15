@@ -839,13 +839,13 @@ impl VulkanExportRenderer {
                 .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bl), None)
                 .map_err(|e| format!("dsl_in err={}", e.as_raw()))?
         };
-        let pc16 = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::FRAGMENT, offset: 0, size: 16 }];
+        let pc32 = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::FRAGMENT, offset: 0, size: 32 }];
         let pl_ahb_in = unsafe {
             self.device
                 .create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
                         .set_layouts(&[dsl_ahb_in])
-                        .push_constant_ranges(&pc16),
+                        .push_constant_ranges(&pc32),
                     None,
                 )
                 .map_err(|e| format!("pl_in err={}", e.as_raw()))?
@@ -946,7 +946,7 @@ impl VulkanExportRenderer {
             KLevel::Info,
             "EXPORT-VK",
             &format!(
-                "M14.0 MagmaFlow-Nano v1 Neural VFI + MRT Grade/Y + 2-Slot Async ({}x{}, NN={}x{} | ext=0x{:x} coh={})",
+                "M14.1 MagmaFlow-Nano v1 FP16-HWC4 VFI + MRT Grade/Y + 2-Slot Async ({}x{}, NN={}x{} | ext=0x{:x} coh={})",
                 self.dst_w, self.dst_h, self.vfi.w0, self.vfi.h0, fmt_props.external_format, self.staging_coherent
             ),
         );
@@ -1161,11 +1161,15 @@ impl VulkanExportRenderer {
         let upscaling = self.dst_w > curr_frame.width || self.dst_h > curr_frame.height;
         let eff_sharp = if upscaling { fx.sharpness.max(0.45) } else { fx.sharpness };
 
-        let in_pc: [f32; 4] = [
+        let in_pc: [f32; 8] = [
             u_scale,
             v_scale,
             0.25 * u_scale / self.vfi.w0 as f32,
             0.25 * v_scale / self.vfi.h0 as f32,
+            uv_flag,
+            0.0,
+            0.0,
+            0.0,
         ];
         let eff_bt = if prev_key == curr_key { 1.0 } else { blend_t.clamp(0.0, 1.0) };
         let grade_pc = ExportPushConstants {
@@ -1286,7 +1290,7 @@ impl VulkanExportRenderer {
             };
 
             if recompute_vfi {
-                let ipc_b = as_bytes(in_pc.as_ptr() as *const u8, 16);
+                let ipc_b = as_bytes(in_pc.as_ptr() as *const u8, 32);
                 if build_prev {
                     run_pass(self.rp_rgba8, self.vfi.rgb[prev_bank].fb, self.vfi.rgb[prev_bank].extent, self.pipe_ahb_in, self.pl_ahb_in, self.ds_in_prev[slot], Some(ipc_b));
                     self.vfi.record_encode(&self.device, cmd, prev_bank);

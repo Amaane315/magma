@@ -3,8 +3,8 @@ precision highp float;
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer Weights { float w[]; };
-layout(std430, set = 0, binding = 1) buffer Arena { float a[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uvec2 w[]; };
+layout(std430, set = 0, binding = 1) buffer Arena { uvec2 a[]; };
 
 layout(push_constant) uniform Push {
     uint w_off;
@@ -12,46 +12,72 @@ layout(push_constant) uniform Push {
     uint in_off;
     uint res_off;
     uint out_off;
-    uint in_c;
-    uint out_c;
+    uint in_c4;         // total input c4 (including coord4 if flags&4)
+    uint out_c8;        // output channels / 8
     uint width;
     uint height;
-    uint flags; // bit0=leaky_relu(0.1), bit1=add_res, bit2=append_coord4
-    uint pad0;
-    uint pad1;
+    uint out_stride_c4; // destination pixel stride in uvec2
+    uint out_c4_off;    // destination channel offset in uvec2
+    uint flags;         // bit0=leaky_relu(0.1), bit1=add_res, bit2=append_coord4
 } pc;
+
+vec4 ld4(uvec2 v) { return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)); }
+uvec2 st4(vec4 v) { return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw)); }
 
 void main() {
     uint x = gl_GlobalInvocationID.x;
     uint y = gl_GlobalInvocationID.y;
-    uint oc = gl_GlobalInvocationID.z;
-    if (x >= pc.width || y >= pc.height || oc >= pc.out_c) return;
+    uint oc8 = gl_GlobalInvocationID.z;
+    if (x >= pc.width || y >= pc.height || oc8 >= pc.out_c8) return;
 
-    uint plane = pc.width * pc.height;
     uint pix = y * pc.width + x;
-    uint wb = pc.w_off + oc * pc.in_c;
     bool has_coord = (pc.flags & 4u) != 0u;
-    uint feat_c = has_coord ? (pc.in_c - 4u) : pc.in_c;
+    uint feat_c4 = has_coord ? (pc.in_c4 - 1u) : pc.in_c4;
+    uint in_base = pc.in_off + pix * feat_c4;
+    uint w_base  = pc.w_off + oc8 * (pc.in_c4 * 8u);
 
-    float sum = w[pc.b_off + oc];
-    for (uint ic = 0u; ic < feat_c; ic++) {
-        sum += a[pc.in_off + ic * plane + pix] * w[wb + ic];
+    vec4 o0 = ld4(w[pc.b_off + oc8 * 2u]);
+    vec4 o1 = ld4(w[pc.b_off + oc8 * 2u + 1u]);
+
+    for (uint g = 0u; g < feat_c4; g++) {
+        vec4 xv = ld4(a[in_base + g]);
+        uint wb = w_base + g * 8u;
+        o0.x += dot(xv, ld4(w[wb + 0u]));
+        o0.y += dot(xv, ld4(w[wb + 1u]));
+        o0.z += dot(xv, ld4(w[wb + 2u]));
+        o0.w += dot(xv, ld4(w[wb + 3u]));
+        o1.x += dot(xv, ld4(w[wb + 4u]));
+        o1.y += dot(xv, ld4(w[wb + 5u]));
+        o1.z += dot(xv, ld4(w[wb + 6u]));
+        o1.w += dot(xv, ld4(w[wb + 7u]));
     }
 
     if (has_coord) {
         float gx = ((float(x) + 0.5) / float(pc.width)) * 2.0 - 1.0;
         float gy = ((float(y) + 0.5) / float(pc.height)) * 2.0 - 1.0;
-        sum += gx * w[wb + feat_c];
-        sum += gy * w[wb + feat_c + 1u];
-        sum += sin(3.14159265 * gx) * w[wb + feat_c + 2u];
-        sum += cos(3.14159265 * gy) * w[wb + feat_c + 3u];
+        vec4 cm = vec4(gx, gy, sin(3.14159265 * gx), cos(3.14159265 * gy));
+        uint wb = w_base + feat_c4 * 8u;
+        o0.x += dot(cm, ld4(w[wb + 0u]));
+        o0.y += dot(cm, ld4(w[wb + 1u]));
+        o0.z += dot(cm, ld4(w[wb + 2u]));
+        o0.w += dot(cm, ld4(w[wb + 3u]));
+        o1.x += dot(cm, ld4(w[wb + 4u]));
+        o1.y += dot(cm, ld4(w[wb + 5u]));
+        o1.z += dot(cm, ld4(w[wb + 6u]));
+        o1.w += dot(cm, ld4(w[wb + 7u]));
     }
 
     if ((pc.flags & 2u) != 0u) {
-        sum += a[pc.res_off + oc * plane + pix];
+        uint rb = pc.res_off + pix * pc.out_stride_c4 + pc.out_c4_off + oc8 * 2u;
+        o0 += ld4(a[rb]);
+        o1 += ld4(a[rb + 1u]);
     }
-    if ((pc.flags & 1u) != 0u && sum < 0.0) {
-        sum *= 0.1;
+    if ((pc.flags & 1u) != 0u) {
+        o0 = mix(o0 * 0.1, o0, greaterThanEqual(o0, vec4(0.0)));
+        o1 = mix(o1 * 0.1, o1, greaterThanEqual(o1, vec4(0.0)));
     }
-    a[pc.out_off + oc * plane + pix] = sum;
+
+    uint ob = pc.out_off + pix * pc.out_stride_c4 + pc.out_c4_off + oc8 * 2u;
+    a[ob]      = st4(o0);
+    a[ob + 1u] = st4(o1);
 }

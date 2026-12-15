@@ -3,8 +3,8 @@ precision highp float;
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer Weights { float w[]; };
-layout(std430, set = 0, binding = 1) buffer Arena { float a[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uvec2 w[]; };
+layout(std430, set = 0, binding = 1) buffer Arena { uvec2 a[]; };
 layout(set = 0, binding = 2) uniform sampler2D u_rgb_prev;
 layout(set = 0, binding = 3) uniform sampler2D u_rgb_curr;
 layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D u_out_flow;
@@ -12,14 +12,16 @@ layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D u_out_res;
 
 layout(push_constant) uniform Push {
     uint h0_off;
-    uint st0_off;
+    uint st0_base;
+    uint st0_stride_c4;
+    uint st0_c4_off;
     uint width;
     uint height;
-    uint pad0;
-    uint pad1;
 } pc;
 
 shared float s_is_cut;
+
+vec4 ld4(uvec2 v) { return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)); }
 
 void main() {
     if (gl_LocalInvocationIndex == 0u) {
@@ -50,21 +52,17 @@ void main() {
         return;
     }
 
-    uint plane = pc.width * pc.height;
     uint pix = y * pc.width + x;
+    uint sb = pc.st0_base + pix * pc.st0_stride_c4 + pc.st0_c4_off;
+    vec4 st_f = ld4(a[sb]);
+    vec4 st_s = ld4(a[sb + 1u]);
+    vec4 h_f  = ld4(a[pc.h0_off + pix * 2u]);
+    vec4 h_s  = ld4(a[pc.h0_off + pix * 2u + 1u]);
 
-    float f0x = clamp(a[pc.st0_off + 0u * plane + pix] + 0.05 * tanh(a[pc.h0_off + 0u * plane + pix]), -0.25, 0.25);
-    float f0y = clamp(a[pc.st0_off + 1u * plane + pix] + 0.05 * tanh(a[pc.h0_off + 1u * plane + pix]), -0.25, 0.25);
-    float f1x = clamp(a[pc.st0_off + 2u * plane + pix] + 0.05 * tanh(a[pc.h0_off + 2u * plane + pix]), -0.25, 0.25);
-    float f1y = clamp(a[pc.st0_off + 3u * plane + pix] + 0.05 * tanh(a[pc.h0_off + 3u * plane + pix]), -0.25, 0.25);
+    vec4 fl = clamp(st_f + 0.05 * tanh(h_f), vec4(-0.25), vec4(0.25));
+    float mask_p = 1.0 / (1.0 + exp(-clamp(st_s.x + h_s.x, -16.0, 16.0)));
+    vec3 res = 0.25 * tanh(h_s.yzw);
 
-    float m_logit = a[pc.st0_off + 4u * plane + pix] + a[pc.h0_off + 4u * plane + pix];
-    float mask_p  = 1.0 / (1.0 + exp(-clamp(m_logit, -16.0, 16.0)));
-
-    float r0 = 0.25 * tanh(a[pc.h0_off + 5u * plane + pix]);
-    float r1 = 0.25 * tanh(a[pc.h0_off + 6u * plane + pix]);
-    float r2 = 0.25 * tanh(a[pc.h0_off + 7u * plane + pix]);
-
-    imageStore(u_out_flow, ivec2(x, y), vec4(f0x, f0y, f1x, f1y));
-    imageStore(u_out_res,  ivec2(x, y), vec4(r0, r1, r2, mask_p));
+    imageStore(u_out_flow, ivec2(x, y), fl);
+    imageStore(u_out_res,  ivec2(x, y), vec4(res, mask_p));
 }

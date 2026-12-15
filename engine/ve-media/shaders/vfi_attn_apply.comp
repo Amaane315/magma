@@ -3,8 +3,8 @@ precision highp float;
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer Weights { float w[]; };
-layout(std430, set = 0, binding = 1) buffer Arena { float a[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uvec2 w[]; };
+layout(std430, set = 0, binding = 1) buffer Arena { uvec2 a[]; };
 
 layout(push_constant) uniform Push {
     uint q_off;
@@ -13,35 +13,54 @@ layout(push_constant) uniform Push {
     uint out_off;
     uint width;
     uint height;
-    uint heads;
-    uint dim;
+    uint pad0;
+    uint pad1;
 } pc;
+
+vec4 ld4(uvec2 v) { return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)); }
+uvec2 st4(vec4 v) { return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw)); }
+vec4 ld_f32_4(uint base) {
+    uvec2 a0 = a[base];
+    uvec2 a1 = a[base + 1u];
+    return vec4(uintBitsToFloat(a0.x), uintBitsToFloat(a0.y), uintBitsToFloat(a1.x), uintBitsToFloat(a1.y));
+}
+vec4 elu_p1(vec4 x) {
+    vec4 c = clamp(x, vec4(-6.0), vec4(6.0));
+    return vec4(
+        (c.x > 0.0) ? (c.x + 1.0) : exp(c.x),
+        (c.y > 0.0) ? (c.y + 1.0) : exp(c.y),
+        (c.z > 0.0) ? (c.z + 1.0) : exp(c.z),
+        (c.w > 0.0) ? (c.w + 1.0) : exp(c.w)
+    );
+}
 
 void main() {
     uint x = gl_GlobalInvocationID.x;
     uint y = gl_GlobalInvocationID.y;
     uint h = gl_GlobalInvocationID.z;
-    if (x >= pc.width || y >= pc.height || h >= pc.heads) return;
+    if (x >= pc.width || y >= pc.height || h >= 4u) return;
 
-    uint n_pix = pc.width * pc.height;
     uint pix = y * pc.width + x;
-    float qv[24];
+    uint q_base = pc.q_off + pix * 24u + h * 6u;
+    vec4 qv[6];
     float den = 1e-4;
-
-    for (uint kd = 0u; kd < 24u; kd++) {
-        float qr = clamp(a[pc.q_off + (h * 24u + kd) * n_pix + pix], -6.0, 6.0);
-        float qp = (qr > 0.0) ? (qr + 1.0) : exp(qr);
-        qv[kd] = qp;
-        den += qp * a[pc.ks_off + h * 24u + kd];
+    for (uint kd4 = 0u; kd4 < 6u; kd4++) {
+        qv[kd4] = elu_p1(ld4(a[q_base + kd4]));
+        den += dot(qv[kd4], ld_f32_4(pc.ks_off + (h * 6u + kd4) * 2u));
     }
 
     float inv_den = 1.0 / den;
-    uint kv_h = pc.kv_off + h * 576u;
-    for (uint vd = 0u; vd < 24u; vd++) {
-        float num = 0.0;
-        for (uint kd = 0u; kd < 24u; kd++) {
-            num += qv[kd] * a[kv_h + kd * 24u + vd];
+    uint o_base = pc.out_off + pix * 24u + h * 6u;
+    for (uint vd4 = 0u; vd4 < 6u; vd4++) {
+        vec4 num = vec4(0.0);
+        for (uint kd4 = 0u; kd4 < 6u; kd4++) {
+            uint kd0 = kd4 * 4u;
+            vec4 q = qv[kd4];
+            num += q.x * ld_f32_4(pc.kv_off + ((h * 24u + kd0 + 0u) * 6u + vd4) * 2u);
+            num += q.y * ld_f32_4(pc.kv_off + ((h * 24u + kd0 + 1u) * 6u + vd4) * 2u);
+            num += q.z * ld_f32_4(pc.kv_off + ((h * 24u + kd0 + 2u) * 6u + vd4) * 2u);
+            num += q.w * ld_f32_4(pc.kv_off + ((h * 24u + kd0 + 3u) * 6u + vd4) * 2u);
         }
-        a[pc.out_off + (h * 24u + vd) * n_pix + pix] = num * inv_den;
+        a[o_base + vd4] = st4(num * inv_den);
     }
 }

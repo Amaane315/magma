@@ -707,7 +707,7 @@ fn run_export_job(
     }
 
     // 7. Spawn Dedicated GPU Optical-Flow + NV12 + Encoder + Muxer Thread (Pinned Big C6|C7!)
-    let (tx, rx) = mpsc::sync_channel::<ExportFrameItem>(3);
+    let (tx, rx) = mpsc::sync_channel::<ExportFrameItem>(4);
     let enc_addr = enc as usize;
     let mux_addr = muxer as usize;
     let aext_addr = a_ext as usize;

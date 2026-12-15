@@ -254,7 +254,7 @@ jobs:
             exit 1
           fi
           "$APKSIGNER" verify --print-certs "$APK"
-          OUT="android/app/build/outputs/apk/release/Tensomic-Magma-M14.0-VFI-b${GITHUB_RUN_NUMBER}.apk"
+          OUT="android/app/build/outputs/apk/release/Tensomic-Magma-M14.1-VFI-b${GITHUB_RUN_NUMBER}.apk"
           cp "$APK" "$OUT"
           echo "=== FINAL APK SIZE BREAKDOWN ==="
           ls -lh "$OUT"
@@ -267,6 +267,6 @@ jobs:
       - name: Publish Signed Release APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: m14.0-b${{ github.run_number }}
-          name: Tensomic Magma M14.0 Neural VFI #${{ github.run_number }}
-          files: android/app/build/outputs/apk/release/Tensomic-Magma-M14.0-VFI-b${{ github.run_number }}.apk
+          tag_name: m14.1-b${{ github.run_number }}
+          name: Tensomic Magma M14.1 FP16-VFI #${{ github.run_number }}
+          files: android/app/build/outputs/apk/release/Tensomic-Magma-M14.1-VFI-b${{ github.run_number }}.apk
