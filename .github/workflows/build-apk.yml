@@ -107,11 +107,15 @@ jobs:
           glslangValidator -V "$MSH/proxy_scale.frag" -o "$MSH/proxy_scale_frag.spv"
           glslangValidator -V "$MSH/export_grade.vert" -o "$MSH/export_grade_vert.spv"
           glslangValidator -V "$MSH/export_grade.frag" -o "$MSH/export_grade_frag.spv"
-          glslangValidator -V "$MSH/of_luma.frag" -o "$MSH/of_luma_frag.spv"
-          glslangValidator -V "$MSH/of_pyr_down.frag" -o "$MSH/of_pyr_down_frag.spv"
-          glslangValidator -V "$MSH/of_flow.frag" -o "$MSH/of_flow_frag.spv"
-          glslangValidator -V "$MSH/of_fb_merge.frag" -o "$MSH/of_fb_merge_frag.spv"
-          glslangValidator -V "$MSH/of_smooth.frag" -o "$MSH/of_smooth_frag.spv"
+          glslangValidator -V "$MSH/vfi_in_rgb.frag" -o "$MSH/vfi_in_rgb_frag.spv"
+          glslangValidator -V "$MSH/vfi_conv3x3_img.comp" -o "$MSH/vfi_conv3x3_img_comp.spv"
+          glslangValidator -V "$MSH/vfi_conv3x3.comp" -o "$MSH/vfi_conv3x3_comp.spv"
+          glslangValidator -V "$MSH/vfi_dw3x3.comp" -o "$MSH/vfi_dw3x3_comp.spv"
+          glslangValidator -V "$MSH/vfi_pw1x1.comp" -o "$MSH/vfi_pw1x1_comp.spv"
+          glslangValidator -V "$MSH/vfi_attn_reduce.comp" -o "$MSH/vfi_attn_reduce_comp.spv"
+          glslangValidator -V "$MSH/vfi_attn_apply.comp" -o "$MSH/vfi_attn_apply_comp.spv"
+          glslangValidator -V "$MSH/vfi_state_warp.comp" -o "$MSH/vfi_state_warp_comp.spv"
+          glslangValidator -V "$MSH/vfi_head_out.comp" -o "$MSH/vfi_head_out_comp.spv"
           glslangValidator -V "$MSH/rgb_to_nv12_uv.frag" -o "$MSH/rgb_to_nv12_uv_frag.spv"
           ls -lh "$SH"/*.spv "$MSH"/*.spv
 
@@ -250,7 +254,7 @@ jobs:
             exit 1
           fi
           "$APKSIGNER" verify --print-certs "$APK"
-          OUT="android/app/build/outputs/apk/release/Tensomic-Magma-M13.5-b${GITHUB_RUN_NUMBER}.apk"
+          OUT="android/app/build/outputs/apk/release/Tensomic-Magma-M14.0-VFI-b${GITHUB_RUN_NUMBER}.apk"
           cp "$APK" "$OUT"
           echo "=== FINAL APK SIZE BREAKDOWN ==="
           ls -lh "$OUT"
@@ -263,6 +267,6 @@ jobs:
       - name: Publish Signed Release APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: m13.5-b${{ github.run_number }}
-          name: Tensomic Magma M13.5 #${{ github.run_number }}
-          files: android/app/build/outputs/apk/release/Tensomic-Magma-M13.5-b${{ github.run_number }}.apk
+          tag_name: m14.0-b${{ github.run_number }}
+          name: Tensomic Magma M14.0 Neural VFI #${{ github.run_number }}
+          files: android/app/build/outputs/apk/release/Tensomic-Magma-M14.0-VFI-b${{ github.run_number }}.apk

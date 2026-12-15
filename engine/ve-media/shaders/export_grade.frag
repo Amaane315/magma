@@ -4,7 +4,8 @@ precision mediump int;
 
 layout(set = 0, binding = 0) uniform sampler2D u_prev;
 layout(set = 0, binding = 1) uniform sampler2D u_curr;
-layout(set = 0, binding = 2) uniform sampler2D u_mv_smooth;
+layout(set = 0, binding = 2) uniform sampler2D u_vfi_flow; // RGBA16F: (f0.x, f0.y, f1.x, f1.y)
+layout(set = 0, binding = 3) uniform sampler2D u_vfi_res;  // RGBA16F: (res.r, res.g, res.b, mask_prob | <0 = cut)
 
 layout(push_constant) uniform ExportPush {
     vec4 uv_crop;    // u_scale, v_scale, fit_x, fit_y
@@ -152,62 +153,28 @@ void main() {
     } else if (bt >= 0.97) {
         col = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
     } else {
-        vec4 mv_data = texture(u_mv_smooth, clamp(ruv, vec2(0.002), vec2(0.998)));
-        vec2 mv = mv_data.xy;
-        mediump float conf_p = mv_data.z;
-        mediump float conf_c = mv_data.w;
-
-        if (conf_p + conf_c < 0.04) {
-            // Global scene cut detected at L2: clean nearest true frame!
+        vec2 nuv = clamp(ruv, vec2(0.001), vec2(0.999));
+        vec4 fl = texture(u_vfi_flow, nuv);
+        vec4 rm = texture(u_vfi_res,  nuv);
+        if (rm.a < -0.5) {
             col = (bt < 0.5)
                 ? sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x)
                 : sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
         } else {
             vec2 lo = vec2(0.001);
             vec2 hi = max(pc.uv_crop.xy - vec2(0.001), lo);
-            vec2 uv_p = clamp((ruv - mv * bt) * pc.uv_crop.xy, lo, hi);
-            vec2 uv_c = clamp((ruv + mv * (1.0 - bt)) * pc.uv_crop.xy, lo, hi);
+            vec2 uv0 = clamp((ruv + fl.xy * (2.0 * bt)) * pc.uv_crop.xy, lo, hi);
+            vec2 uv1 = clamp((ruv + fl.zw * (2.0 * (1.0 - bt))) * pc.uv_crop.xy, lo, hi);
 
-            // Measure photometric error on UNSHARPENED taps so CAS never false-rejects genuine 120fps motion!
-            mediump vec3 wp0 = texture(u_prev, uv_p).rgb;
-            mediump vec3 wc0 = texture(u_curr, uv_c).rgb;
-            mediump float warp_err = dot(abs(wp0 - wc0), vec3(0.3333));
+            mediump vec3 wp0 = sample_prev_sharp(uv0, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
+            mediump vec3 wp1 = sample_curr_sharp(uv1, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
 
-            mediump float interp_sharp = max(pc.fx_extra.x, 0.12);
-            mediump vec3 wp = (interp_sharp > 0.02)
-                ? sample_prev_sharp(uv_p, pc.uv_crop.xy, step_uv, interp_sharp)
-                : wp0;
-            mediump vec3 wc = (interp_sharp > 0.02)
-                ? sample_curr_sharp(uv_c, pc.uv_crop.xy, step_uv, interp_sharp)
-                : wc0;
-
-            mediump float w0 = (1.0 - bt) * conf_p;
-            mediump float w1 = bt * conf_c;
-            mediump vec3 warped = (wp * w0 + wc * w1) / max(w0 + w1, 0.0001);
-
-            // Disocclusion synthesis: when one side is occluded, bias cleanly to the unoccluded warped frame!
-            mediump float mv_conf = max(conf_p, conf_c);
-            mediump float one_sided = smoothstep(0.18, 0.36, warp_err) * smoothstep(0.12, 0.35, abs(conf_p - conf_c));
-            if (one_sided > 0.01) {
-                mediump vec3 best_warped = (conf_p >= conf_c) ? wp : wc;
-                warped = mix(warped, best_warped, one_sided);
-            }
-
-            // Only reject warp when BOTH sides disagree & confidence is genuinely low (popping text / missed cut)
-            mediump float err_ok = 1.0 - smoothstep(0.22, 0.38, warp_err);
-            mediump float conf_ok = smoothstep(0.14, 0.42, mv_conf);
-            mediump float good_warp = max(err_ok * conf_ok, smoothstep(0.45, 0.75, mv_conf) * (1.0 - smoothstep(0.32, 0.52, warp_err)));
-
-            if (good_warp < 0.98) {
-                mediump vec3 p_raw = sample_prev_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
-                mediump vec3 c_raw = sample_curr_sharp(sample_uv, pc.uv_crop.xy, step_uv, pc.fx_extra.x);
-                mediump float raw_diff = dot(abs(p_raw - c_raw), vec3(0.3333));
-                mediump float snap = smoothstep(0.24, 0.42, raw_diff);
-                mediump vec3 unwarped = mix(mix(p_raw, c_raw, bt), (bt < 0.5) ? p_raw : c_raw, snap);
-                col = mix(unwarped, warped, good_warp);
-            } else {
-                col = warped;
-            }
+            mediump float m = clamp(rm.a, 0.0, 1.0);
+            mediump float w0 = m * (1.0 - bt);
+            mediump float w1 = (1.0 - m) * bt;
+            mediump float alpha = w0 / max(w0 + w1, 0.0001);
+            mediump float res_w = sin(3.14159265 * bt);
+            col = clamp(mix(wp1, wp0, alpha) + rm.rgb * res_w, 0.0, 1.0);
         }
     }
 

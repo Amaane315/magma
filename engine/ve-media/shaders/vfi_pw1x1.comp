@@ -1,0 +1,57 @@
+#version 450
+precision highp float;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Weights { float w[]; };
+layout(std430, set = 0, binding = 1) buffer Arena { float a[]; };
+
+layout(push_constant) uniform Push {
+    uint w_off;
+    uint b_off;
+    uint in_off;
+    uint res_off;
+    uint out_off;
+    uint in_c;
+    uint out_c;
+    uint width;
+    uint height;
+    uint flags; // bit0=leaky_relu(0.1), bit1=add_res, bit2=append_coord4
+    uint pad0;
+    uint pad1;
+} pc;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint oc = gl_GlobalInvocationID.z;
+    if (x >= pc.width || y >= pc.height || oc >= pc.out_c) return;
+
+    uint plane = pc.width * pc.height;
+    uint pix = y * pc.width + x;
+    uint wb = pc.w_off + oc * pc.in_c;
+    bool has_coord = (pc.flags & 4u) != 0u;
+    uint feat_c = has_coord ? (pc.in_c - 4u) : pc.in_c;
+
+    float sum = w[pc.b_off + oc];
+    for (uint ic = 0u; ic < feat_c; ic++) {
+        sum += a[pc.in_off + ic * plane + pix] * w[wb + ic];
+    }
+
+    if (has_coord) {
+        float gx = ((float(x) + 0.5) / float(pc.width)) * 2.0 - 1.0;
+        float gy = ((float(y) + 0.5) / float(pc.height)) * 2.0 - 1.0;
+        sum += gx * w[wb + feat_c];
+        sum += gy * w[wb + feat_c + 1u];
+        sum += sin(3.14159265 * gx) * w[wb + feat_c + 2u];
+        sum += cos(3.14159265 * gy) * w[wb + feat_c + 3u];
+    }
+
+    if ((pc.flags & 2u) != 0u) {
+        sum += a[pc.res_off + oc * plane + pix];
+    }
+    if ((pc.flags & 1u) != 0u && sum < 0.0) {
+        sum *= 0.1;
+    }
+    a[pc.out_off + oc * plane + pix] = sum;
+}

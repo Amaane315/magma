@@ -1,0 +1,55 @@
+#version 450
+precision highp float;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Weights { float w[]; };
+layout(std430, set = 0, binding = 1) buffer Arena { float a[]; };
+
+layout(push_constant) uniform Push {
+    uint w_off;
+    uint b_off;
+    uint in_off;
+    uint out_off;
+    uint in_c;
+    uint out_c;
+    uint in_w;
+    uint in_h;
+    uint out_w;
+    uint out_h;
+    uint stride;
+    uint act;
+} pc;
+
+void main() {
+    uint ox = gl_GlobalInvocationID.x;
+    uint oy = gl_GlobalInvocationID.y;
+    uint oc = gl_GlobalInvocationID.z;
+    if (ox >= pc.out_w || oy >= pc.out_h || oc >= pc.out_c) return;
+
+    int ix0 = int(ox * pc.stride) - 1;
+    int iy0 = int(oy * pc.stride) - 1;
+    uint in_plane = pc.in_w * pc.in_h;
+    uint w_oc_base = pc.w_off + oc * (pc.in_c * 9u);
+    float sum = w[pc.b_off + oc];
+
+    for (uint ic = 0u; ic < pc.in_c; ic++) {
+        uint ib = pc.in_off + ic * in_plane;
+        uint wb = w_oc_base + ic * 9u;
+        for (int ky = 0; ky < 3; ky++) {
+            int iy = iy0 + ky;
+            if (iy < 0 || iy >= int(pc.in_h)) continue;
+            uint row = ib + uint(iy) * pc.in_w;
+            uint wrow = wb + uint(ky * 3);
+            for (int kx = 0; kx < 3; kx++) {
+                int ix = ix0 + kx;
+                if (ix >= 0 && ix < int(pc.in_w)) {
+                    sum += a[row + uint(ix)] * w[wrow + uint(kx)];
+                }
+            }
+        }
+    }
+
+    if (pc.act == 1u && sum < 0.0) sum *= 0.1;
+    a[pc.out_off + (oc * pc.out_h + oy) * pc.out_w + ox] = sum;
+}

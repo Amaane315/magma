@@ -1,0 +1,53 @@
+#version 450
+precision highp float;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Weights { float w[]; };
+layout(std430, set = 0, binding = 1) buffer Arena { float a[]; };
+layout(set = 0, binding = 2) uniform sampler2D u_rgb;
+
+layout(push_constant) uniform Push {
+    uint w_off;
+    uint b_off;
+    uint out_off;
+    uint out_c;
+    uint width;
+    uint height;
+    uint pad0;
+    uint pad1;
+} pc;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) return;
+
+    vec3 p[9];
+    for (int ky = -1; ky <= 1; ky++) {
+        int iy = int(y) + ky;
+        for (int kx = -1; kx <= 1; kx++) {
+            int ix = int(x) + kx;
+            int idx = (ky + 1) * 3 + (kx + 1);
+            if (ix >= 0 && ix < int(pc.width) && iy >= 0 && iy < int(pc.height)) {
+                p[idx] = texelFetch(u_rgb, ivec2(ix, iy), 0).rgb;
+            } else {
+                p[idx] = vec3(0.0);
+            }
+        }
+    }
+
+    uint plane = pc.width * pc.height;
+    uint pix = y * pc.width + x;
+    for (uint oc = 0u; oc < pc.out_c; oc++) {
+        float sum = w[pc.b_off + oc];
+        uint wb = pc.w_off + oc * 36u;
+        for (uint k = 0u; k < 9u; k++) {
+            sum += p[k].r * w[wb + k]
+                 + p[k].g * w[wb + 9u + k]
+                 + p[k].b * w[wb + 18u + k];
+        }
+        if (sum < 0.0) sum *= 0.1;
+        a[pc.out_off + oc * plane + pix] = sum;
+    }
+}

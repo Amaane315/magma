@@ -1,0 +1,47 @@
+#version 450
+precision highp float;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Weights { float w[]; };
+layout(std430, set = 0, binding = 1) buffer Arena { float a[]; };
+
+layout(push_constant) uniform Push {
+    uint q_off;
+    uint kv_off;
+    uint ks_off;
+    uint out_off;
+    uint width;
+    uint height;
+    uint heads;
+    uint dim;
+} pc;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint h = gl_GlobalInvocationID.z;
+    if (x >= pc.width || y >= pc.height || h >= pc.heads) return;
+
+    uint n_pix = pc.width * pc.height;
+    uint pix = y * pc.width + x;
+    float qv[24];
+    float den = 1e-4;
+
+    for (uint kd = 0u; kd < 24u; kd++) {
+        float qr = clamp(a[pc.q_off + (h * 24u + kd) * n_pix + pix], -6.0, 6.0);
+        float qp = (qr > 0.0) ? (qr + 1.0) : exp(qr);
+        qv[kd] = qp;
+        den += qp * a[pc.ks_off + h * 24u + kd];
+    }
+
+    float inv_den = 1.0 / den;
+    uint kv_h = pc.kv_off + h * 576u;
+    for (uint vd = 0u; vd < 24u; vd++) {
+        float num = 0.0;
+        for (uint kd = 0u; kd < 24u; kd++) {
+            num += qv[kd] * a[kv_h + kd * 24u + vd];
+        }
+        a[pc.out_off + (h * 24u + vd) * n_pix + pix] = num * inv_den;
+    }
+}

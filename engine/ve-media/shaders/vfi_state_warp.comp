@@ -1,0 +1,83 @@
+#version 450
+precision highp float;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Weights { float w[]; };
+layout(std430, set = 0, binding = 1) buffer Arena { float a[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;       // 0=L2 head, 1=bilinear up, 2=feature warp_uv, 3=L1 state refine
+    uint in_off;
+    uint aux_off;
+    uint out_off;
+    uint ch;
+    uint src_w;
+    uint src_h;
+    uint dst_w;
+    uint dst_h;
+    uint aux_ch_off; // 0 for flow0, 2 for flow1
+    uint pad0;
+    uint pad1;
+} pc;
+
+float bilerp_border(uint base, uint sw, uint sh, float px, float py) {
+    float cx = clamp(px, 0.0, float(sw - 1u));
+    float cy = clamp(py, 0.0, float(sh - 1u));
+    uint x0 = uint(floor(cx));
+    uint y0 = uint(floor(cy));
+    uint x1 = min(x0 + 1u, sw - 1u);
+    uint y1 = min(y0 + 1u, sh - 1u);
+    float fx = cx - float(x0);
+    float fy = cy - float(y0);
+    float v00 = a[base + y0 * sw + x0];
+    float v10 = a[base + y0 * sw + x1];
+    float v01 = a[base + y1 * sw + x0];
+    float v11 = a[base + y1 * sw + x1];
+    return mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint c = gl_GlobalInvocationID.z;
+    if (x >= pc.dst_w || y >= pc.dst_h) return;
+
+    uint dst_plane = pc.dst_w * pc.dst_h;
+    uint pix = y * pc.dst_w + x;
+
+    if (pc.mode == 0u) {
+        if (c > 0u) return;
+        for (uint k = 0u; k < 4u; k++) {
+            a[pc.out_off + k * dst_plane + pix] = 0.25 * tanh(a[pc.in_off + k * dst_plane + pix]);
+        }
+        for (uint k = 4u; k < 8u; k++) {
+            a[pc.out_off + k * dst_plane + pix] = a[pc.in_off + k * dst_plane + pix];
+        }
+    } else if (pc.mode == 1u) {
+        if (c >= pc.ch) return;
+        float sx = (float(x) + 0.5) * (float(pc.src_w) / float(pc.dst_w)) - 0.5;
+        float sy = (float(y) + 0.5) * (float(pc.src_h) / float(pc.dst_h)) - 0.5;
+        uint s_base = pc.in_off + c * (pc.src_w * pc.src_h);
+        a[pc.out_off + c * dst_plane + pix] = bilerp_border(s_base, pc.src_w, pc.src_h, sx, sy);
+    } else if (pc.mode == 2u) {
+        if (c >= pc.ch) return;
+        float fx = a[pc.aux_off + pc.aux_ch_off * dst_plane + pix];
+        float fy = a[pc.aux_off + (pc.aux_ch_off + 1u) * dst_plane + pix];
+        float px = float(x) + fx * float(pc.dst_w);
+        float py = float(y) + fy * float(pc.dst_h);
+        uint s_base = pc.in_off + c * dst_plane;
+        a[pc.out_off + c * dst_plane + pix] = bilerp_border(s_base, pc.dst_w, pc.dst_h, px, py);
+    } else if (pc.mode == 3u) {
+        if (c > 0u) return;
+        for (uint k = 0u; k < 4u; k++) {
+            float prev_v = a[pc.aux_off + k * dst_plane + pix];
+            float delta = 0.10 * tanh(a[pc.in_off + k * dst_plane + pix]);
+            a[pc.out_off + k * dst_plane + pix] = clamp(prev_v + delta, -0.25, 0.25);
+        }
+        for (uint k = 4u; k < 8u; k++) {
+            a[pc.out_off + k * dst_plane + pix] =
+                a[pc.aux_off + k * dst_plane + pix] + a[pc.in_off + k * dst_plane + pix];
+        }
+    }
+}

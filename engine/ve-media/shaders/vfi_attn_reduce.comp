@@ -1,0 +1,43 @@
+#version 450
+precision highp float;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Weights { float w[]; };
+layout(std430, set = 0, binding = 1) buffer Arena { float a[]; };
+
+layout(push_constant) uniform Push {
+    uint k_off;
+    uint v_off;
+    uint kv_off;
+    uint ks_off;
+    uint n_pix;
+    uint heads;
+    uint dim;
+    uint pad0;
+} pc;
+
+void main() {
+    uint vd = gl_GlobalInvocationID.x;
+    uint kd = gl_GlobalInvocationID.y;
+    uint h  = gl_GlobalInvocationID.z;
+    if (vd >= pc.dim || kd >= pc.dim || h >= pc.heads) return;
+
+    uint kb = pc.k_off + (h * pc.dim + kd) * pc.n_pix;
+    uint vb = pc.v_off + (h * pc.dim + vd) * pc.n_pix;
+    float kv_sum = 0.0;
+    float ks_sum = 0.0;
+
+    for (uint i = 0u; i < pc.n_pix; i++) {
+        float kr = clamp(a[kb + i], -6.0, 6.0);
+        float kp = (kr > 0.0) ? (kr + 1.0) : exp(kr);
+        kv_sum += kp * a[vb + i];
+        if (vd == 0u) ks_sum += kp;
+    }
+
+    float inv_n = 1.0 / float(pc.n_pix);
+    a[pc.kv_off + (h * pc.dim + kd) * pc.dim + vd] = kv_sum * inv_n;
+    if (vd == 0u) {
+        a[pc.ks_off + h * pc.dim + kd] = ks_sum * inv_n;
+    }
+}

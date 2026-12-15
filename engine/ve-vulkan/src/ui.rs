@@ -680,11 +680,12 @@ impl TimelineState {
     ) -> String {
         let (fx, segments, eff_audio) = if let Ok(mut g) = self.doc.lock() {
             g.playing = false;
-            let a_trk_muted = g
-                .tracks
-                .iter()
-                .filter(|t| t.kind == TrackKind::Audio)
-                .all(|t| t.muted);
+            let has_a_trk = g.tracks.iter().any(|t| t.kind == TrackKind::Audio);
+            let a_trk_muted = has_a_trk
+                && g.tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Audio)
+                    .all(|t| t.muted);
             let eff_aud = include_audio && !g.fx.audio_muted && !a_trk_muted;
             let mut vclips: Vec<&TimelineClip> = g
                 .clips
@@ -865,11 +866,12 @@ impl TimelineState {
     pub fn sync_video_and_get_frame(&self) -> Option<Arc<DecodedVideoFrame>> {
         let pxy_busy = self.is_proxy_building();
         let (src_sec_opt, playing, scrubbing, gain, muted) = if let Ok(g) = self.doc.lock() {
-            let a_trk_muted = g
-                .tracks
-                .iter()
-                .filter(|t| t.kind == TrackKind::Audio)
-                .all(|t| t.muted);
+            let has_a_trk = g.tracks.iter().any(|t| t.kind == TrackKind::Audio);
+            let a_trk_muted = has_a_trk
+                && g.tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Audio)
+                    .all(|t| t.muted);
             let m = g.fx.audio_muted || a_trk_muted;
             if let Some(c) = g.active_video_clip_under_playhead() {
                 let local = (g.playhead_sec - c.start_sec).max(0.0) + c.trim_in_sec;

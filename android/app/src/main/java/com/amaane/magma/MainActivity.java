@@ -456,9 +456,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     ? (expFps > 60 ? 120 : 64)
                     : (expFps > 60 ? (expHevc ? 95 : 110) : 55);
             int effMbps = Math.max(4, Math.min(expBitrateMbps, maxPlayMbps));
-            String optFlow = expFps > 60
-                    ? "3-Level Chroma Optical Flow (40x22->80x45->160x90, " + expFps + "fps | Disocclusion Warp)"
-                    : "Native Cadence (Optical Flow bypassed for max speed) + GPU CAS/ACES/LUT";
+            String optFlow = "MagmaFlow-Nano v1 Neural VFI (Offline FP16 Vulkan Compute, 256x144 | Auto-Bypass on Native FPS)";
             String capNote = isSwPath
                     ? "SW Codec2 (>1080p) | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP"
                     : "HW Venus VPU | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP | BT.709";
@@ -1331,8 +1329,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         presetRow.setOrientation(LinearLayout.HORIZONTAL);
         presetRow.setPadding(0, 6, 0, 6);
         presetRow.addView(makeFlexBtn("1080p 60 HW", "#CC243044", v -> { expHevc = false; expShortSide = 1080; expFps = 60; expBitrateMbps = 24; refreshDeliverConfigLabel(); }));
-        presetRow.addView(makeFlexBtn("1080p 90 OPTFLOW", "#CC243844", v -> { expHevc = false; expShortSide = 1080; expFps = 90; expBitrateMbps = 50; refreshDeliverConfigLabel(); }));
-        presetRow.addView(makeFlexBtn("1080p 120 OPTFLOW", "#CC204248", v -> { expHevc = false; expShortSide = 1080; expFps = 120; expBitrateMbps = 50; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("1080p 90 AI-VFI", "#CC243844", v -> { expHevc = false; expShortSide = 1080; expFps = 90; expBitrateMbps = 50; refreshDeliverConfigLabel(); }));
+        presetRow.addView(makeFlexBtn("1080p 120 AI-VFI", "#CC204248", v -> { expHevc = false; expShortSide = 1080; expFps = 120; expBitrateMbps = 50; refreshDeliverConfigLabel(); }));
         presetRow.addView(makeFlexBtn("2K 60 HEVC", "#CC34283C", v -> { expHevc = true; expShortSide = 1440; expFps = 60; expBitrateMbps = 50; refreshDeliverConfigLabel(); }));
         presetRow.addView(makeFlexBtn("4K 60 MASTER", "#CC3E241A", v -> { expHevc = true; expShortSide = 2160; expFps = 60; expBitrateMbps = 50; refreshDeliverConfigLabel(); }));
         dBot.addView(presetRow);

@@ -272,7 +272,7 @@ fn open_best_bytebuffer_encoder(
     let hw_cfg_fps = target_fps.min(60);
 
     let mut attempts: Vec<(Option<&str>, &str, u32, &str)> = vec![
-        (None, pref_mime, hw_cfg_fps, if target_fps > 60 { "HW-OPTFLOW" } else { "HW-NV12" }),
+        (None, pref_mime, hw_cfg_fps, if target_fps > 60 { "HW-VFI-NN" } else { "HW-NV12" }),
         (None, alt_mime, hw_cfg_fps, "HW-ALT"),
     ];
     if codec_hevc {
@@ -751,7 +751,7 @@ fn run_export_job(
         let mut render_err: Option<String> = None;
         let mut pending_slot: Option<(usize, i64, u64)> = None;
         let mut next_slot: usize = 0;
-        let allow_interp = target_fps > 60;
+        let interp_span_thresh = (frame_step_us * 112) / 100;
 
         let mut drain_encoder = |mux_started: &mut bool,
                                  v_mux_track: &mut usize,
@@ -938,15 +938,8 @@ fn run_export_job(
                                 drain: &mut dyn FnMut(&mut VecDeque<i64>, i64) -> bool|
          -> Result<(), String> {
             let cur_s = *next_slot;
-            let eff_t = if allow_interp {
-                blend_t
-            } else if blend_t < 0.5 {
-                0.0
-            } else {
-                1.0
-            };
             // 1. Kick off Adreno GPU render for Frame N asynchronously (~0.3ms)
-            vk.submit_render(cur_s, prev, curr, eff_t, &fx_copy)?;
+            vk.submit_render(cur_s, prev, curr, blend_t, &fx_copy)?;
             // 2. While GPU renders Frame N, copy + encode Frame N-1 in parallel!
             if let Some((ps, pmux, pidx)) = pending_slot.take() {
                 encode_completed_slot(vk, ps, pmux, pidx, pts_fifo, drain)?;
@@ -1071,9 +1064,11 @@ fn run_export_job(
                     }
                     if let Some((ref prev, prev_tl_pts)) = prev_item {
                         let span = (curr_tl_pts - prev_tl_pts).max(1);
+                        let pair_needs_interp = span > interp_span_thresh;
                         let mut emitted = 0u32;
                         while next_out_pts_us <= curr_tl_pts + (frame_step_us / 3) && emitted < 8 {
-                            let t = ((next_out_pts_us - prev_tl_pts) as f32 / span as f32).clamp(0.0, 1.0);
+                            let raw_t = ((next_out_pts_us - prev_tl_pts) as f32 / span as f32).clamp(0.0, 1.0);
+                            let t = if pair_needs_interp { raw_t } else if raw_t < 0.5 { 0.0 } else { 1.0 };
                             let res = submit_pipelined(
                                 &mut vk,
                                 &mut pending_slot,
