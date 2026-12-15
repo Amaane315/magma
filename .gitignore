@@ -18,3 +18,10 @@
 *.apk
 *.aab
 *.tmp
+
+# RIFE large binary weights & local build/clone caches (fetched & cached in CI)
+/.ci-cache/
+/third_party/rife-ncnn-vulkan/
+/native/rife_magma/build/
+/android/app/src/main/assets/rife-v4.25-lite/flownet.bin
+/android/app/src/main/assets/rife-v4.25-heavy/flownet.bin

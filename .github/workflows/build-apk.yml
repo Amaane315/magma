@@ -45,7 +45,7 @@ jobs:
       - name: Ensure Required Host Tools (Check-Before-Install)
         run: |
           set -euo pipefail
-          REQUIRED_PKGS=(binutils file glslang-tools)
+          REQUIRED_PKGS=(binutils file glslang-tools cmake ninja-build)
           MISSING_PKGS=()
           for pkg in "${REQUIRED_PKGS[@]}"; do
             if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
@@ -62,7 +62,7 @@ jobs:
             echo "All required host packages already installed."
           fi
 
-          for bin in readelf file glslangValidator; do
+          for bin in readelf file glslangValidator cmake ninja; do
             if ! command -v "$bin" >/dev/null; then
               echo "FATAL: Missing host tool $bin"
               exit 1
@@ -211,6 +211,107 @@ jobs:
 
           ls -lh "$SO"
           echo "All ELF, 16KB alignment, NEEDED, and JNI symbol gates PASSED!"
+
+      - name: Cache RIFE v4.25 Models (LITE + MAX)
+        uses: actions/cache@v4
+        with:
+          path: |
+            android/app/src/main/assets/rife-v4.25-lite
+            android/app/src/main/assets/rife-v4.25-heavy
+          key: magma-rife-models-v4.25-lite-heavy-v1
+
+      - name: Ensure RIFE v4.25-lite & v4.25-heavy Model Assets
+        run: |
+          set -euo pipefail
+          COMMIT="13338e38debe2e400b3eeecf6792312d01a692f9"
+          for entry in "rife-v4.25-lite:10000000" "rife-v4.25-heavy:40000000"; do
+            MODEL="${entry%%:*}"
+            MIN_BIN="${entry##*:}"
+            DIR="android/app/src/main/assets/$MODEL"
+            mkdir -p "$DIR"
+            BASE="https://raw.githubusercontent.com/TNTwise/rife-ncnn-vulkan/$COMMIT/models/$MODEL"
+            if [ ! -s "$DIR/flownet.param" ]; then
+              curl -fsSL "$BASE/flownet.param" -o "$DIR/flownet.param"
+            fi
+            BIN_SZ=$(stat -c%s "$DIR/flownet.bin" 2>/dev/null || echo 0)
+            if [ "$BIN_SZ" -lt "$MIN_BIN" ]; then
+              curl -fsSL "$BASE/flownet.bin" -o "$DIR/flownet.bin"
+            fi
+            ls -lh "$DIR"
+          done
+
+      - name: Cache NCNN Source & RIFE Build
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ci-cache/ncnn
+            .ci-cache/rife-build
+          key: magma-ncnn-rife-arm64-v1-${{ hashFiles('native/rife_magma/CMakeLists.txt', 'native/rife_magma/rife_c_api.*') }}
+          restore-keys: |
+            magma-ncnn-rife-arm64-v1-
+
+      - name: Build librife_magma.so (arm64-v8a Vulkan FP16, 16KB Aligned)
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ ! -d "$NDK_DIR" ]; then
+            echo "FATAL: Android NDK not found"
+            exit 1
+          fi
+
+          mkdir -p .ci-cache
+          NCNN_DIR="$PWD/.ci-cache/ncnn"
+          if [ ! -f "$NCNN_DIR/CMakeLists.txt" ] || [ ! -f "$NCNN_DIR/glslang/CMakeLists.txt" ]; then
+            rm -rf "$NCNN_DIR"
+            git clone --depth 1 https://github.com/Tencent/ncnn.git "$NCNN_DIR"
+            git -C "$NCNN_DIR" submodule update --init --depth 1 glslang || git -C "$NCNN_DIR" submodule update --init glslang
+          fi
+
+          BUILD_DIR="$PWD/.ci-cache/rife-build"
+          if [ -f "$BUILD_DIR/CMakeCache.txt" ] && ! grep -q "$PWD/native/rife_magma" "$BUILD_DIR/CMakeCache.txt"; then
+            rm -rf "$BUILD_DIR"
+          fi
+
+          cmake -S "$PWD/native/rife_magma" -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNCNN_SRC_DIR="$NCNN_DIR"
+          cmake --build "$BUILD_DIR" --target rife_magma -j"$(nproc)"
+
+          RIFE_SO="android/app/src/main/jniLibs/arm64-v8a/librife_magma.so"
+          mkdir -p "$(dirname "$RIFE_SO")"
+          cp "$BUILD_DIR/librife_magma.so" "$RIFE_SO"
+
+          STRIP_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          "$STRIP_BIN" --strip-unneeded "$RIFE_SO"
+
+          echo "=== librife_magma.so 16KB Alignment, NEEDED & Symbol Gate ==="
+          file "$RIFE_SO" | grep -q "ARM aarch64"
+          python3 -c 'import subprocess,sys; ls=[l.split() for l in subprocess.check_output(["readelf","-lW",sys.argv[1]],text=True).splitlines() if l.lstrip().startswith("LOAD")]; assert ls and all(int(s[-1],16)>=16384 and int(s[-1],16)%16384==0 for s in ls), f"Not 16KB aligned: {ls}"; print(f"OK: librife_magma.so {len(ls)} LOAD segments >= 16KB aligned.")' "$RIFE_SO"
+          readelf -d "$RIFE_SO" | grep NEEDED || true
+          for lib in $(readelf -d "$RIFE_SO" | awk -F'[][]' '/NEEDED/{print $2}'); do
+            case "$lib" in
+              libc.so|libm.so|libdl.so|liblog.so|libandroid.so|libvulkan.so) ;;
+              *)
+                echo "FATAL: Forbidden dependency in librife_magma.so: $lib"
+                exit 1
+                ;;
+            esac
+          done
+          for sym in rife_get_gpu_count rife_create rife_process_rgb rife_destroy; do
+            if ! readelf -W --dyn-syms "$RIFE_SO" | grep -Eq "[[:space:]]${sym}($|@)"; then
+              echo "FATAL: Missing exported symbol $sym in librife_magma.so"
+              exit 1
+            fi
+          done
+          ls -lh "$RIFE_SO"
+          echo "librife_magma.so gate PASSED!"
 
       - name: Setup Gradle 8.9 (Built-in Caching)
         uses: gradle/actions/setup-gradle@v4
