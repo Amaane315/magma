@@ -2,17 +2,14 @@
 precision highp float;
 precision mediump int;
 
-layout(set = 0, binding = 0) uniform sampler2D u_prev;
-layout(set = 0, binding = 1) uniform sampler2D u_curr;
-layout(set = 0, binding = 2) uniform sampler2D u_vfi_flow;
-layout(set = 0, binding = 3) uniform sampler2D u_vfi_res;
+layout(set = 0, binding = 0) uniform sampler2D u_src;
 
 layout(push_constant) uniform ExportPush {
-    vec4 uv_crop;
-    vec4 fx_color;
-    vec4 fx_geom;
-    vec4 fx_extra;
-    vec4 fx_xform;
+    vec4 uv_crop;   // u_scale, v_scale, fit_x, fit_y
+    vec4 fx_color;  // exposure, contrast, saturation, vignette
+    vec4 fx_geom;   // zoom, tilt_x, vrot_mode, uv_flag
+    vec4 fx_extra;  // cas_sharpness, temp, tilt_y, lut_id
+    vec4 fx_xform;  // pan_x, pan_y, rot_rad, downscale_ratio
     uvec4 fx_wheels;
 } pc;
 
@@ -46,30 +43,6 @@ mediump vec3 cas_filter(mediump vec3 c, mediump vec3 n, mediump vec3 s, mediump 
     mediump float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 0.001), 0.0, 1.0));
     mediump float wt = amp * (-1.0 / mix(8.0, 4.4, sharpness));
     return clamp((c + (n + s + w + e) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);
-}
-
-mediump vec3 sample_prev_sharp_c(mediump vec3 c, vec2 uv, vec2 lo, vec2 hi, vec2 step_uv, mediump float sharpness) {
-    if (sharpness <= 0.02) return c;
-    return cas_filter(
-        c,
-        texture(u_prev, clamp(uv + vec2(0.0, -step_uv.y), lo, hi)).rgb,
-        texture(u_prev, clamp(uv + vec2(0.0,  step_uv.y), lo, hi)).rgb,
-        texture(u_prev, clamp(uv + vec2(-step_uv.x, 0.0), lo, hi)).rgb,
-        texture(u_prev, clamp(uv + vec2( step_uv.x, 0.0), lo, hi)).rgb,
-        sharpness
-    );
-}
-
-mediump vec3 sample_curr_sharp_c(mediump vec3 c, vec2 uv, vec2 lo, vec2 hi, vec2 step_uv, mediump float sharpness) {
-    if (sharpness <= 0.02) return c;
-    return cas_filter(
-        c,
-        texture(u_curr, clamp(uv + vec2(0.0, -step_uv.y), lo, hi)).rgb,
-        texture(u_curr, clamp(uv + vec2(0.0,  step_uv.y), lo, hi)).rgb,
-        texture(u_curr, clamp(uv + vec2(-step_uv.x, 0.0), lo, hi)).rgb,
-        texture(u_curr, clamp(uv + vec2( step_uv.x, 0.0), lo, hi)).rgb,
-        sharpness
-    );
 }
 
 mediump vec3 aces_filmic(mediump vec3 x) {
@@ -131,10 +104,14 @@ void main() {
     else if (vrot == 2) ruv = vec2(1.0 - suv.x, 1.0 - suv.y);
     else if (vrot == 3) ruv = vec2(1.0 - suv.y, suv.x);
 
-    vec2 lo = vec2(0.001);
-    vec2 hi = max(pc.uv_crop.xy - vec2(0.001), lo);
+    vec2 lo = vec2(0.0005);
+    vec2 hi = max(pc.uv_crop.xy - vec2(0.0005), lo);
     vec2 sample_uv = clamp(ruv * pc.uv_crop.xy, lo, hi);
-    vec2 step_uv = clamp(max(abs(dFdx(sample_uv)), abs(dFdy(sample_uv))), vec2(0.0002), vec2(0.003));
+
+    // Uniform control flow derivatives (Adreno-safe)
+    vec2 duv_dx = dFdx(sample_uv);
+    vec2 duv_dy = dFdy(sample_uv);
+    vec2 step_uv = clamp(max(abs(duv_dx), abs(duv_dy)), vec2(0.0002), vec2(0.003));
 
     if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
         out_color = vec4(0.0, 0.0, 0.0, 1.0);
@@ -143,92 +120,37 @@ void main() {
     }
 
     mediump float sharp = pc.fx_extra.x;
-    mediump float bt = pc.fx_xform.w;
     mediump vec3 col;
-
-    if (bt <= 0.05) {
-        mediump vec3 c = texture(u_prev, sample_uv).rgb;
-        col = sample_prev_sharp_c(c, sample_uv, lo, hi, step_uv, sharp);
-    } else if (bt >= 0.95) {
-        mediump vec3 c = texture(u_curr, sample_uv).rgb;
-        col = sample_curr_sharp_c(c, sample_uv, lo, hi, step_uv, sharp);
-    } else {
-        vec2 nuv = clamp(ruv, vec2(0.001), vec2(0.999));
-        vec4 fl = texture(u_vfi_flow, nuv);
-        vec4 rm = texture(u_vfi_res,  nuv); // x=fb_err, y=static_w, z=nn_warp_err, a=mask_p
-
-        if (rm.a < -0.5) {
-            if (bt < 0.5) {
-                col = sample_prev_sharp_c(texture(u_prev, sample_uv).rgb, sample_uv, lo, hi, step_uv, sharp);
-            } else {
-                col = sample_curr_sharp_c(texture(u_curr, sample_uv).rgb, sample_uv, lo, hi, step_uv, sharp);
-            }
-        } else if (rm.y > 0.97) {
-            mediump vec3 pc0 = texture(u_prev, sample_uv).rgb;
-            mediump vec3 cc0 = texture(u_curr, sample_uv).rgb;
-            if (dot(abs(pc0 - cc0), vec3(0.3333)) < 0.010) {
-                col = sample_prev_sharp_c(pc0, sample_uv, lo, hi, step_uv, sharp);
-            } else {
-                mediump vec3 p_sh = sample_prev_sharp_c(pc0, sample_uv, lo, hi, step_uv, sharp);
-                mediump vec3 c_sh = sample_curr_sharp_c(cc0, sample_uv, lo, hi, step_uv, sharp);
-                col = mix(p_sh, c_sh, bt);
-            }
-        } else {
-            vec2 uv0 = clamp((ruv + fl.xy * (2.0 * bt)) * pc.uv_crop.xy, lo, hi);
-            vec2 uv1 = clamp((ruv + fl.zw * (2.0 * (1.0 - bt))) * pc.uv_crop.xy, lo, hi);
-
-            mediump vec3 p0 = texture(u_prev, uv0).rgb;
-            mediump vec3 c1 = texture(u_curr, uv1).rgb;
-            mediump float warp_err = dot(abs(p0 - c1), vec3(0.3333));
-            mediump float m = clamp(rm.a, 0.0, 1.0);
-
-            // Trust metrics: FB consistency (rm.x), NN-grid warp match (rm.z), full-res warp match (warp_err)
-            mediump float fb_bad    = smoothstep(0.85, 2.40, rm.x);
-            mediump float err_bad   = smoothstep(0.055, 0.16, warp_err);
-            mediump float nn_bad    = smoothstep(0.050, 0.14, rm.z);
-            mediump float mask_conf = smoothstep(0.18, 0.36, abs(m - 0.5));
-
-            // Only sharpen occlusion mask when the network is genuinely confident which side is unoccluded
-            mediump float occ = max(smoothstep(0.035, 0.12, warp_err), smoothstep(0.9, 2.2, rm.x)) * mask_conf;
-            mediump float m_eff = mix(m, smoothstep(0.28, 0.72, m), occ);
-            mediump float w0 = m_eff * (1.0 - bt);
-            mediump float w1 = (1.0 - m_eff) * bt;
-            mediump float alpha = w0 / max(w0 + w1, 0.0001);
-
-            mediump float blend_mix = 1.0 - abs(2.0 * alpha - 1.0);
-            mediump float warp_sharp = clamp(sharp + 0.08 * blend_mix, 0.0, 0.85);
-            mediump vec3 warped;
-            if (alpha >= 0.94) {
-                warped = sample_prev_sharp_c(p0, uv0, lo, hi, step_uv, warp_sharp);
-            } else if (alpha <= 0.06) {
-                warped = sample_curr_sharp_c(c1, uv1, lo, hi, step_uv, warp_sharp);
-            } else {
-                mediump vec3 wp0 = sample_prev_sharp_c(p0, uv0, lo, hi, step_uv, warp_sharp);
-                mediump vec3 wp1 = sample_curr_sharp_c(c1, uv1, lo, hi, step_uv, warp_sharp);
-                warped = mix(wp1, wp0, alpha);
-            }
-
-            // Broken-flow rejection: NEVER stamp a broken warp onto faces, pillar edges, or fast fingers!
-            mediump float bad_flow = max(
-                fb_bad * smoothstep(0.035, 0.11, warp_err),
-                max(err_bad * nn_bad, err_bad * (1.0 - mask_conf))
+    if (pc.fx_xform.w > 1.35) {
+        // Exact 4-tap hardware bilinear (16 source pixels Nyquist box filter for 4K -> 1080p)
+        vec2 ox = clamp(duv_dx * 0.25, vec2(-0.004), vec2(0.004));
+        vec2 oy = clamp(duv_dy * 0.25, vec2(-0.004), vec2(0.004));
+        mediump vec3 c0 = texture(u_src, clamp(sample_uv - ox - oy, lo, hi)).rgb;
+        mediump vec3 c1 = texture(u_src, clamp(sample_uv + ox - oy, lo, hi)).rgb;
+        mediump vec3 c2 = texture(u_src, clamp(sample_uv - ox + oy, lo, hi)).rgb;
+        mediump vec3 c3 = texture(u_src, clamp(sample_uv + ox + oy, lo, hi)).rgb;
+        col = (c0 + c1 + c2 + c3) * 0.25;
+        if (sharp > 0.02) {
+            col = cas_filter(
+                col,
+                texture(u_src, clamp(sample_uv + vec2(0.0, -step_uv.y), lo, hi)).rgb,
+                texture(u_src, clamp(sample_uv + vec2(0.0,  step_uv.y), lo, hi)).rgb,
+                texture(u_src, clamp(sample_uv + vec2(-step_uv.x, 0.0), lo, hi)).rgb,
+                texture(u_src, clamp(sample_uv + vec2( step_uv.x, 0.0), lo, hi)).rgb,
+                sharp * 0.70
             );
-            // Reject severe FB blowups even on flat gray concrete/skin where warp_err looks small
-            bad_flow = max(bad_flow, smoothstep(2.6, 4.8, rm.x));
-
-            if (bad_flow > 0.01) {
-                mediump vec3 p_raw = texture(u_prev, sample_uv).rgb;
-                mediump vec3 c_raw = texture(u_curr, sample_uv).rgb;
-                mediump float raw_diff = dot(abs(p_raw - c_raw), vec3(0.3333));
-                // High-contrast moving edge -> crisp nearest real frame (zero ghost/tear); smooth area -> clean mix
-                mediump float edge_snap = smoothstep(0.06, 0.18, raw_diff);
-                mediump vec3 p_sh = sample_prev_sharp_c(p_raw, sample_uv, lo, hi, step_uv, sharp);
-                mediump vec3 c_sh = sample_curr_sharp_c(c_raw, sample_uv, lo, hi, step_uv, sharp);
-                mediump vec3 safe_col = mix(mix(p_sh, c_sh, bt), (bt < 0.5) ? p_sh : c_sh, edge_snap);
-                col = mix(warped, safe_col, bad_flow);
-            } else {
-                col = warped;
-            }
+        }
+    } else {
+        col = texture(u_src, sample_uv).rgb;
+        if (sharp > 0.02) {
+            col = cas_filter(
+                col,
+                texture(u_src, clamp(sample_uv + vec2(0.0, -step_uv.y), lo, hi)).rgb,
+                texture(u_src, clamp(sample_uv + vec2(0.0,  step_uv.y), lo, hi)).rgb,
+                texture(u_src, clamp(sample_uv + vec2(-step_uv.x, 0.0), lo, hi)).rgb,
+                texture(u_src, clamp(sample_uv + vec2( step_uv.x, 0.0), lo, hi)).rgb,
+                sharp
+            );
         }
     }
 
