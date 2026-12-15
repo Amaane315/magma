@@ -201,21 +201,27 @@ impl MagmaVfiWeights {
             Ok(LayerSpan { w_off, b_off })
         };
 
-        let mut pack_ds = |p: &str, ch: usize| -> Result<DsBlockSpans, String> {
-            let dw = pack_dw(&mut data_u32, &format!("{p}.dw"), ch)?;
-            let pw = pack_pw(&mut data_u32, &format!("{p}.pw"), ch, ch)?;
+        let pack_ds = |data: &mut Vec<u32>, p: &str, ch: usize| -> Result<DsBlockSpans, String> {
+            let dw = pack_dw(data, &format!("{p}.dw"), ch)?;
+            let pw = pack_pw(data, &format!("{p}.pw"), ch, ch)?;
             Ok(DsBlockSpans { dw, pw })
         };
 
         let enc_l0_in = pack_c3(&mut data_u32, "enc_l0_in", 24, 4)?;
-        let enc_l0_b = [pack_ds("enc_l0_b0", 24)?, pack_ds("enc_l0_b1", 24)?];
+        let enc_l0_b = [
+            pack_ds(&mut data_u32, "enc_l0_b0", 24)?,
+            pack_ds(&mut data_u32, "enc_l0_b1", 24)?,
+        ];
         let enc_l1_in = pack_c3(&mut data_u32, "enc_l1_in", 48, 24)?;
-        let enc_l1_b = [pack_ds("enc_l1_b0", 48)?, pack_ds("enc_l1_b1", 48)?];
+        let enc_l1_b = [
+            pack_ds(&mut data_u32, "enc_l1_b0", 48)?,
+            pack_ds(&mut data_u32, "enc_l1_b1", 48)?,
+        ];
         let enc_l2_in = pack_c3(&mut data_u32, "enc_l2_in", 96, 48)?;
         let enc_l2_b = [
-            pack_ds("enc_l2_b0", 96)?,
-            pack_ds("enc_l2_b1", 96)?,
-            pack_ds("enc_l2_b2", 96)?,
+            pack_ds(&mut data_u32, "enc_l2_b0", 96)?,
+            pack_ds(&mut data_u32, "enc_l2_b1", 96)?,
+            pack_ds(&mut data_u32, "enc_l2_b2", 96)?,
         ];
         let attn_q = pack_pw(&mut data_u32, "attn.q", 96, 100)?;
         let attn_k = pack_pw(&mut data_u32, "attn.k", 96, 100)?;
@@ -223,24 +229,24 @@ impl MagmaVfiWeights {
         let attn_out = pack_pw(&mut data_u32, "attn.out", 48, 96)?;
         let dec_l2_in = pack_pw(&mut data_u32, "dec_l2_in", 96, 288)?;
         let dec_l2_b = [
-            pack_ds("dec_l2_b0", 96)?,
-            pack_ds("dec_l2_b1", 96)?,
-            pack_ds("dec_l2_b2", 96)?,
-            pack_ds("dec_l2_b3", 96)?,
+            pack_ds(&mut data_u32, "dec_l2_b0", 96)?,
+            pack_ds(&mut data_u32, "dec_l2_b1", 96)?,
+            pack_ds(&mut data_u32, "dec_l2_b2", 96)?,
+            pack_ds(&mut data_u32, "dec_l2_b3", 96)?,
         ];
         let dec_l2_head = pack_pw(&mut data_u32, "dec_l2_head", 8, 96)?;
         let dec_l1_in = pack_pw(&mut data_u32, "dec_l1_in", 64, 104)?;
         let dec_l1_b = [
-            pack_ds("dec_l1_b0", 64)?,
-            pack_ds("dec_l1_b1", 64)?,
-            pack_ds("dec_l1_b2", 64)?,
+            pack_ds(&mut data_u32, "dec_l1_b0", 64)?,
+            pack_ds(&mut data_u32, "dec_l1_b1", 64)?,
+            pack_ds(&mut data_u32, "dec_l1_b2", 64)?,
         ];
         let dec_l1_head = pack_pw(&mut data_u32, "dec_l1_head", 8, 64)?;
         let dec_l0_in = pack_pw(&mut data_u32, "dec_l0_in", 32, 56)?;
         let dec_l0_b = [
-            pack_ds("dec_l0_b0", 32)?,
-            pack_ds("dec_l0_b1", 32)?,
-            pack_ds("dec_l0_b2", 32)?,
+            pack_ds(&mut data_u32, "dec_l0_b0", 32)?,
+            pack_ds(&mut data_u32, "dec_l0_b1", 32)?,
+            pack_ds(&mut data_u32, "dec_l0_b2", 32)?,
         ];
         let dec_l0_head = pack_pw(&mut data_u32, "dec_l0_head", 8, 32)?;
 
