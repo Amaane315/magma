@@ -5,6 +5,9 @@
 #if NCNN_fp16_storage
 #extension GL_EXT_shader_16bit_storage: require
 #endif
+#if NCNN_fp16_arithmetic
+#extension GL_EXT_shader_explicit_arithmetic_types_float16: require
+#endif
 
 #if NCNN_int8_storage
 #extension GL_EXT_shader_8bit_storage: require
@@ -39,17 +42,17 @@ void main()
     if (gx >= p.outw || gy >= p.outh || gz >= 3)
         return;
 
-    float v = float(bottom_blob_data[gz * p.cstep + gy * p.w + gx]);
+    float v = float(buffer_ld1(bottom_blob_data, gz * p.cstep + gy * p.w + gx));
 
     const float denorm_val = 255.f;
     const float clip_eps = 0.5f;
 
-    v = v * denorm_val + clip_eps;
+    v = clamp(v * denorm_val + clip_eps, 0.f, 255.f);
 
 #if NCNN_int8_storage
     int v_offset = gy * p.outw + gx;
 
-    uint v32 = clamp(uint(floor(v)), 0, 255);
+    uint v32 = clamp(uint(floor(v)), 0u, 255u);
 
     if (bgr == 0)
         top_blob_data[v_offset * 3 + gz] = uint8_t(v32);

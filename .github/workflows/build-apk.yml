@@ -248,7 +248,7 @@ jobs:
           path: |
             .ci-cache/ncnn
             .ci-cache/rife-build
-          key: magma-ncnn-rife-arm64-v2-${{ hashFiles('native/rife_magma/CMakeLists.txt', 'native/rife_magma/rife_c_api.*', 'native/rife_magma/rife_src/*.cpp') }}
+          key: magma-ncnn-rife-arm64-v3-${{ hashFiles('native/rife_magma/CMakeLists.txt', 'native/rife_magma/rife_c_api.*', 'native/rife_magma/rife_src/*.cpp', 'native/rife_magma/rife_src/*.comp') }}
           restore-keys: |
             magma-ncnn-rife-arm64-v1-
 

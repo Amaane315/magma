@@ -1133,6 +1133,7 @@ fn run_export_job(
                     }
                     prev_item = None;
                     prev_rgb_valid = false;
+                    if let Some(ref mut eng) = rife_eng { eng.invalidate_cache(); }
                     if enc_frames == 0 {
                         base_out_pts_us = tl_start_us;
                         seg_out_idx = 0;
@@ -1180,6 +1181,7 @@ fn run_export_job(
                     if is_cut {
                         prev_item = None;
                         prev_rgb_valid = false;
+                        if let Some(ref mut eng) = rife_eng { eng.invalidate_cache(); }
                     }
                     // Reject duplicate / non-monotonic decoded PTS so RIFE never sees zero-span frames
                     if let Some((_, prev_tl_pts)) = prev_item {
@@ -1253,9 +1255,9 @@ fn run_export_job(
                                 let raw_t = ((next_out_pts_us - prev_tl_pts) as f32 / span as f32).clamp(0.0, 1.0);
                                 let t = if !pair_needs_interp {
                                     if raw_t < 0.5 { 0.0 } else { 1.0 }
-                                } else if raw_t <= 0.04 {
+                                } else if raw_t <= 0.18 {
                                     0.0
-                                } else if raw_t >= 0.96 {
+                                } else if raw_t >= 0.82 {
                                     1.0
                                 } else {
                                     raw_t
@@ -1327,6 +1329,7 @@ fn run_export_job(
                             enc_frames += 1;
                         }
                         std::mem::swap(&mut prev_rgb, &mut curr_rgb);
+                        eng.advance_pair_cache();
                         prev_rgb_valid = true;
                         prev_item = Some((curr, curr_tl_pts));
                         ui_tl_pts = curr_tl_pts;

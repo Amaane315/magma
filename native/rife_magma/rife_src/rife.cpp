@@ -137,7 +137,7 @@ int RIFE::load(const std::string& modeldir)
     opt.use_fp16_packed = (vkdev && vkdev->info.support_fp16_packed()) ? true : false;
     opt.use_fp16_storage = (vkdev && vkdev->info.support_fp16_storage()) ? true : false;
     opt.use_fp16_arithmetic = false;
-    opt.use_int8_storage = (vkdev && vkdev->info.support_int8_storage()) ? true : false;
+    opt.use_int8_storage = false;
 
     flownet.opt = opt;
     contextnet.opt = opt;
@@ -3154,7 +3154,13 @@ int RIFE::process_v4(const ncnn::Mat& in0image, const ncnn::Mat& in1image, float
             ex.input("in0", in0_gpu_padded);
             ex.input("in1", in1_gpu_padded);
             ex.input("in2", timestep_gpu_padded);
-            ex.extract("out0", out_gpu_padded, cmd);
+            int ex_rc = ex.extract("out0", out_gpu_padded, cmd);
+            if (ex_rc != 0 || out_gpu_padded.empty())
+            {
+                vkdev->reclaim_blob_allocator(blob_vkallocator);
+                vkdev->reclaim_staging_allocator(staging_vkallocator);
+                return -20;
+            }
         }
 
         if (opt.use_fp16_storage && opt.use_int8_storage)
@@ -3195,7 +3201,13 @@ int RIFE::process_v4(const ncnn::Mat& in0image, const ncnn::Mat& in1image, float
 
         cmd.record_clone(out_gpu, out, opt);
 
-        cmd.submit_and_wait();
+        int sub_rc = cmd.submit_and_wait();
+        if (sub_rc != 0)
+        {
+            vkdev->reclaim_blob_allocator(blob_vkallocator);
+            vkdev->reclaim_staging_allocator(staging_vkallocator);
+            return -21;
+        }
 
         if (!(opt.use_fp16_storage && opt.use_int8_storage))
         {
