@@ -92,6 +92,31 @@ impl Default for ExportStatus {
     }
 }
 
+static EXPORT_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn is_export_active() -> bool {
+    EXPORT_ACTIVE.load(Ordering::Relaxed)
+}
+
+fn sample_rgb24_luma(rgb: &[u8]) -> f32 {
+    let px = rgb.len() / 3;
+    if px == 0 {
+        return 0.0;
+    }
+    let step = (px / 64).max(1);
+    let mut sum = 0.0f32;
+    let mut cnt = 0u32;
+    let mut i = 0usize;
+    while i < px && cnt < 64 {
+        let o = i * 3;
+        sum += 0.2126 * (rgb[o] as f32) + 0.7152 * (rgb[o + 1] as f32) + 0.0722 * (rgb[o + 2] as f32);
+        cnt += 1;
+        i += step;
+    }
+    sum / cnt.max(1) as f32
+}
+
 pub struct ExportManager {
     cancel: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
@@ -177,6 +202,7 @@ impl ExportManager {
             };
         }
 
+        EXPORT_ACTIVE.store(true, Ordering::Release);
         let cancel = Arc::clone(&self.cancel);
         let running = Arc::clone(&self.running);
         let status = Arc::clone(&self.status);
@@ -212,6 +238,7 @@ impl ExportManager {
                     g.message = e;
                 }
             }
+            EXPORT_ACTIVE.store(false, Ordering::Release);
             running.store(false, Ordering::Release);
         });
 
@@ -513,11 +540,13 @@ fn run_export_job(
     let mut src_w = 1920i32;
     let mut src_h = 1080i32;
     let mut rot_deg = 0i32;
+    let mut src_fps_i32 = 0i32;
     let mut file_dur_us = 10_000_000i64;
     unsafe {
         let _ = (api.format_get_int32)(v_fmt, c"width".as_ptr(), &mut src_w);
         let _ = (api.format_get_int32)(v_fmt, c"height".as_ptr(), &mut src_h);
         let _ = (api.format_get_int32)(v_fmt, c"rotation-degrees".as_ptr(), &mut rot_deg);
+        let _ = (api.format_get_int32)(v_fmt, c"frame-rate".as_ptr(), &mut src_fps_i32);
         let _ = (api.format_get_int64)(v_fmt, c"durationUs".as_ptr(), &mut file_dur_us);
         let _ = (api.extractor_select_track)(v_ext, tidx);
         (api.format_set_int32)(v_fmt, c"operating-rate".as_ptr(), 1000);
@@ -545,15 +574,28 @@ fn run_export_job(
 
     let (dst_w, dst_h) = compute_export_dims(src_w as u32, src_h as u32, rot_deg, req.short_side);
     let target_fps = req.target_fps.clamp(24, 120);
+    let allow_rife = if src_fps_i32 > 0 {
+        target_fps > (src_fps_i32 as u32).saturating_add(2)
+    } else {
+        target_fps > 32
+    };
     let est_total = ((total_tl_dur_us as f64 / 1e6) * target_fps as f64).round().max(1.0) as u64;
+    let (init_priv, init_swap, init_fds) = ve_diag::sensors::quick_mem_fd();
+    klog::export_audit_begin(
+        target_fps,
+        if allow_rife { RifeModel::from_u8(req.vfi_model).tag() } else { "DIRECT-BYPASS" },
+        init_priv,
+        init_swap,
+        init_fds,
+    );
 
     klog::log(
         KLevel::Info,
         "EXPORT",
         &format!(
-            "START Full-Sequence {}x{} -> {}x{} @ {}fps {}Mbps VFI={} ({} segs, dur={:.2}s)",
-            src_w, src_h, dst_w, dst_h, target_fps, req.bitrate_mbps,
-            crate::rife_engine::RifeModel::from_u8(req.vfi_model).tag(),
+            "START Full-Sequence {}x{}({}fps) -> {}x{} @ {}fps {}Mbps VFI={} allow_rife={} ({} segs, dur={:.2}s)",
+            src_w, src_h, src_fps_i32, dst_w, dst_h, target_fps, req.bitrate_mbps,
+            RifeModel::from_u8(req.vfi_model).tag(), allow_rife,
             segments.len(), total_tl_dur_us as f64 / 1e6
         ),
     );
@@ -607,7 +649,7 @@ fn run_export_job(
         }
     };
 
-    // 4. Open Original Source Decoder -> 12-slot AImageReader (headroom for 2-slot async GPU + prev + channel)
+    // 4. Open Original Source Decoder -> 8-slot AImageReader (bounded VRAM/FD headroom)
     let mut reader: *mut c_void = core::ptr::null_mut();
     if unsafe {
         (api.image_reader_new_with_usage)(
@@ -615,7 +657,7 @@ fn run_export_job(
             src_h.max(64),
             AIMAGE_FORMAT_PRIVATE,
             AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-            12,
+            8,
             &mut reader,
         )
     } != 0
@@ -808,14 +850,16 @@ fn run_export_job(
         let mut render_err: Option<String> = None;
         let mut pending_slot: Option<(usize, i64, u64)> = None;
         let mut next_slot: usize = 0;
-        let interp_span_thresh = (frame_step_us * 112) / 100;
+        let interp_span_thresh = (frame_step_us * 125) / 100;
         let rgb_bytes = (dst_w as usize) * (dst_h as usize) * 3;
         let mut rife_eng: Option<RifeEngine> = None;
-        let mut rife_tried = false;
+        let mut rife_tried = !allow_rife;
         let mut prev_rgb: Vec<u8> = Vec::new();
         let mut curr_rgb: Vec<u8> = Vec::new();
         let mut interp_rgb: Vec<u8> = Vec::new();
         let mut prev_rgb_valid = false;
+        let mut last_real_pts_emitted: i64 = i64::MIN;
+        let mut last_out_luma: f32 = -1.0;
 
         let mut drain_encoder = |mux_started: &mut bool,
                                  v_mux_track: &mut usize,
@@ -1253,22 +1297,42 @@ fn run_export_job(
                             while next_out_pts_us <= curr_tl_pts + (frame_step_us / 3) && emitted < 8 {
                                 if cancel_g.load(Ordering::Relaxed) { break; }
                                 let raw_t = ((next_out_pts_us - prev_tl_pts) as f32 / span as f32).clamp(0.0, 1.0);
-                                let t = if !pair_needs_interp {
+                                let mut t = if !pair_needs_interp {
                                     if raw_t < 0.5 { 0.0 } else { 1.0 }
-                                } else if raw_t <= 0.18 {
+                                } else if raw_t <= 0.035 {
                                     0.0
-                                } else if raw_t >= 0.82 {
+                                } else if raw_t >= 0.965 {
                                     1.0
                                 } else {
                                     raw_t
                                 };
+                                // Prevent accidental consecutive duplicate holds on dynamic motion!
+                                if pair_needs_interp && pair_motion == PairMotionKind::Dynamic {
+                                    if t <= 0.01 && prev_tl_pts == last_real_pts_emitted {
+                                        t = raw_t.clamp(0.05, 0.95);
+                                    } else if t >= 0.99 && curr_tl_pts == last_real_pts_emitted {
+                                        t = raw_t.clamp(0.05, 0.95);
+                                    }
+                                }
 
                                 let enc_res = if t <= 0.01 {
+                                    let is_dup = prev_tl_pts == last_real_pts_emitted;
+                                    last_real_pts_emitted = prev_tl_pts;
+                                    let luma = sample_rgb24_luma(&prev_rgb);
+                                    let lj = if last_out_luma >= 0.0 { (luma - last_out_luma).abs() } else { -1.0 };
+                                    last_out_luma = luma;
+                                    klog::export_audit_frame(if is_dup { 2 } else { 0 }, lj);
                                     encode_rgb_frame(
                                         &prev_rgb, next_out_pts_us, enc_frames, &mut pts_fifo,
                                         &mut |pf, to| drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to),
                                     )
                                 } else if t >= 0.99 {
+                                    let is_dup = curr_tl_pts == last_real_pts_emitted;
+                                    last_real_pts_emitted = curr_tl_pts;
+                                    let luma = sample_rgb24_luma(&curr_rgb);
+                                    let lj = if last_out_luma >= 0.0 { (luma - last_out_luma).abs() } else { -1.0 };
+                                    last_out_luma = luma;
+                                    klog::export_audit_frame(if is_dup { 2 } else { 0 }, lj);
                                     encode_rgb_frame(
                                         &curr_rgb, next_out_pts_us, enc_frames, &mut pts_fifo,
                                         &mut |pf, to| drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to),
@@ -1278,10 +1342,21 @@ fn run_export_job(
                                     let r_res = eng.interpolate_rgb(&prev_rgb, &curr_rgb, t, pair_motion, &mut interp_rgb);
                                     klog::record_stage_us("RIFE_INF", ticks_to_ns(read_ticks().saturating_sub(t_r0)) / 1_000);
                                     match r_res {
-                                        Ok(()) => encode_rgb_frame(
-                                            &interp_rgb, next_out_pts_us, enc_frames, &mut pts_fifo,
-                                            &mut |pf, to| drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to),
-                                        ),
+                                        Ok(()) => {
+                                            let luma = sample_rgb24_luma(&interp_rgb);
+                                            let lj = if last_out_luma >= 0.0 { (luma - last_out_luma).abs() } else { -1.0 };
+                                            last_out_luma = luma;
+                                            let kind = match pair_motion {
+                                                PairMotionKind::Static => 3,
+                                                PairMotionKind::SceneCut => 4,
+                                                PairMotionKind::Dynamic => 1,
+                                            };
+                                            klog::export_audit_frame(kind, lj);
+                                            encode_rgb_frame(
+                                                &interp_rgb, next_out_pts_us, enc_frames, &mut pts_fifo,
+                                                &mut |pf, to| drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to),
+                                            )
+                                        }
                                         Err(e) => Err(e),
                                     }
                                 };
@@ -1317,6 +1392,9 @@ fn run_export_job(
                             let out_pts = if enc_frames == 0 { curr_tl_pts } else { next_out_pts_us.max(curr_tl_pts) };
                             base_out_pts_us = out_pts;
                             seg_out_idx = 0;
+                            last_real_pts_emitted = curr_tl_pts;
+                            last_out_luma = sample_rgb24_luma(&curr_rgb);
+                            klog::export_audit_frame(0, -1.0);
                             if let Err(e) = encode_rgb_frame(
                                 &curr_rgb, out_pts, enc_frames, &mut pts_fifo,
                                 &mut |pf, to| drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to),
@@ -1357,10 +1435,15 @@ fn run_export_job(
                                     render_err = Some(e);
                                     break;
                                 }
+                                klog::export_audit_frame(0, -1.0);
                                 seg_out_idx += 1;
                                 next_out_pts_us = base_out_pts_us + pts_for_step(seg_out_idx);
                                 enc_frames += 1;
                                 emitted += 1;
+                                if enc_frames % 20 == 0 {
+                                    let (pm, _, pf) = ve_diag::sensors::quick_mem_fd();
+                                    klog::export_audit_sample_mem(pm, pf);
+                                }
                                 if cancel_g.load(Ordering::Relaxed) { break; }
                             }
                         } else {
@@ -1396,6 +1479,8 @@ fn run_export_job(
             let now_t = read_ticks();
             if enc_frames == 1 || ticks_to_ns(now_t.saturating_sub(last_ui_ticks)) >= 200_000_000 {
                 last_ui_ticks = now_t;
+                let (pm, _, pf) = ve_diag::sensors::quick_mem_fd();
+                klog::export_audit_sample_mem(pm, pf);
                 let elapsed = ticks_to_ns(now_t.saturating_sub(t0)) as f32 / 1e9;
                 let pct = ((ui_tl_pts * 100) / total_tl_dur_us.max(1)).clamp(1, 99) as u8;
                 if let Ok(mut g) = status_g.lock() {
@@ -1659,11 +1744,16 @@ fn run_export_job(
     };
     let elapsed = ticks_to_ns(read_ticks().saturating_sub(t0)) as f32 / 1e9;
     let avg_fps = enc_frames as f32 / elapsed.max(0.05);
+    let (end_priv, end_swap, end_fds) = ve_diag::sensors::quick_mem_fd();
+    let audit_line = klog::export_audit_finish(avg_fps, end_priv, end_swap, end_fds);
     let done_msg = format!(
         "DONE! {enc_label} {}x{}@{}fps | {enc_frames}f ({out_mb:.1}MB) in {elapsed:.1}s ({avg_fps:.1} fps)",
         dst_w, dst_h, target_fps
     );
     klog::log(KLevel::Info, "EXPORT", &done_msg);
+    if !audit_line.is_empty() {
+        klog::log(KLevel::Info, "EXPORT", &audit_line);
+    }
     if let Ok(mut g) = status.lock() {
         *g = ExportStatus {
             state: 2,

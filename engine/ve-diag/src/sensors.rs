@@ -244,7 +244,7 @@ fn sample_sensors_blocking(little_core: usize, big_core: usize, sc: &mut SmapsCa
     if sc.tick == 2 && open_fds > 0 {
         sc.base_fd = open_fds;
     }
-    if sc.base_fd > 0 && open_fds > sc.base_fd + 350 && open_fds > sc.last_fd_warn + 40 {
+    if sc.base_fd > 0 && open_fds > sc.base_fd + 160 && open_fds > sc.last_fd_warn + 30 {
         sc.last_fd_warn = open_fds;
         klog::log(
             KLevel::Warn,
@@ -345,4 +345,10 @@ pub fn sample_sensors(little_core: usize, big_core: usize) -> HardwareSensors {
         m
     });
     cache.lock().map(|g| *g).unwrap_or_default()
+}
+
+pub fn quick_mem_fd() -> (f32, f32, u32) {
+    let (foot, _pss, swap) = read_smaps_footprint();
+    let priv_mb = if foot > 0.1 { foot } else { read_rss_mb() };
+    (priv_mb, swap, read_open_fds())
 }

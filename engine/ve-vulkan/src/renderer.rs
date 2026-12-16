@@ -685,6 +685,11 @@ pub fn run_m2_loop(
     };
 
     while !stop.load(Ordering::Relaxed) {
+        if ve_media::is_export_active() {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            prev_frame_ticks = read_ticks();
+            continue;
+        }
         let active = timeline.is_actively_rendering();
         if !active && !timeline.dirty.swap(false, Ordering::AcqRel) {
             timeline.wait_dirty_timeout(8);

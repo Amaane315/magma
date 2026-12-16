@@ -641,9 +641,10 @@ pub extern "system" fn Java_com_amaane_magma_MainActivity_nativeDumpDiagnostics<
                 frames_tail.join("\n")
             };
             let dump = format!(
-                "{}\n{}--- LAST {} EXACT PER-FRAME FLIGHT RECORDS ---\n{}\n--- MAGMA KERNEL v8 KTRACE CONSOLE ---\n{}",
+                "{}\n{}{}\n--- LAST {} EXACT PER-FRAME FLIGHT RECORDS ---\n{}\n--- MAGMA KERNEL v9 KTRACE CONSOLE ---\n{}",
                 fps_mon().format_hud(),
                 klog::format_stage_summary(),
+                klog::format_export_audit(),
                 frames_tail.len(),
                 frames_block,
                 klog::format_console(KLevel::Info, 256)

@@ -753,6 +753,10 @@ impl VideoPlayer {
                     continue;
                 }
 
+                if crate::exporter::is_export_active() {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    continue;
+                }
                 let Some(pipe) = active.as_mut() else {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     continue;
@@ -791,8 +795,8 @@ impl VideoPlayer {
 
                 let jump_thresh = if pipe.is_sw_fallback { 6_000_000 } else { 2_500_000 };
                 let wrapped_after_eos = pipe.eos_out && !near_end;
-                let backward_jump = (target_us + 45_000 < pipe.last_pts_us
-                    && target_us + 20_000 < pipe.last_req_us)
+                let backward_jump = (target_us + 180_000 < pipe.last_pts_us
+                    && target_us + 60_000 < pipe.last_req_us)
                     || (!playing && target_us + 20_000 < pipe.last_pts_us && req_moved >= 20_000);
                 let scrub_jump = scrubbing && scrub_ready && req_moved > 120_000 && delta_us.abs() > 150_000;
                 let need_seek = wrapped_after_eos || backward_jump || delta_us > jump_thresh || scrub_jump;

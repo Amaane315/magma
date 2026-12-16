@@ -1454,6 +1454,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             Toast.makeText(this, "Stopping render cleanly...", Toast.LENGTH_SHORT).show();
         }));
         actionRow.addView(makeFlexBtn("8-CORE STRESS", "#CC3B1D10", v -> nativeRunStressTest()));
+        actionRow.addView(makeFlexBtn("SILICON BENCH", "#CC1B3A4A", v -> {
+            deliverProbeText.setText("Running Kernel v9 Silicon Benchmark...");
+            new Thread(() -> {
+                String res = nativeExecKernelCmd("bench");
+                runOnUiThread(() -> {
+                    deliverProbeText.setText(res);
+                    Toast.makeText(this, "Kernel v9 Silicon Benchmark complete", Toast.LENGTH_SHORT).show();
+                });
+            }, "magma-bench").start();
+        }));
         actionRow.addView(makeFlexBtn("SAVE DUMP", "#CC18442C", v -> {
             nativeDumpDiagnostics(getCacheDir().getAbsolutePath());
             syncSessionLogsToDownloadsAsync(true);
@@ -1553,7 +1563,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         kShellBar.setGravity(Gravity.CENTER_VERTICAL);
         kShellBar.setPadding(0, 6, 0, 4);
         final EditText cmdInput = new EditText(this);
-        cmdInput.setHint("kshell> top | frames | spikes | proxy | audio | ls | rmtmp | rmall");
+        cmdInput.setHint("kshell> bench | vfi | top | frames | spikes | health | ls | rmtmp");
         cmdInput.setHintTextColor(Color.parseColor("#777078"));
         cmdInput.setTextColor(Color.parseColor("#7CFFB2"));
         cmdInput.setTypeface(Typeface.MONOSPACE);
@@ -1571,6 +1581,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             consoleScroll.post(() -> consoleScroll.fullScroll(View.FOCUS_UP));
         };
         kShellBar.addView(makeBtn("RUN", "#CC225036", v -> runShell.accept(cmdInput.getText().toString())));
+        kShellBar.addView(makeBtn("BENCH", "#CC1B3A4A", v -> runShell.accept("bench")));
+        kShellBar.addView(makeBtn("VFI", "#CC2A3E22", v -> runShell.accept("vfi")));
         kShellBar.addView(makeBtn("TOP", "#CC2E223A", v -> runShell.accept("top")));
         kShellBar.addView(makeBtn("FRAMES", "#CC223244", v -> runShell.accept("frames 30")));
         kShellBar.addView(makeBtn("SPIKES", "#CC4A2018", v -> runShell.accept("spikes 30")));

@@ -10,7 +10,7 @@ const EXP_VERT_SPV: &[u8] = include_bytes!("../shaders/export_grade_vert.spv");
 const EXP_FRAG_SPV: &[u8] = include_bytes!("../shaders/export_grade_frag.spv");
 const NV12_UV_SPV: &[u8] = include_bytes!("../shaders/rgb_to_nv12_uv_frag.spv");
 
-const MAX_AHB_CACHE: usize = 16;
+const MAX_AHB_CACHE: usize = 8;
 const SLOTS: usize = 2;
 
 #[repr(C)]
@@ -941,7 +941,7 @@ impl VulkanExportRenderer {
                 .cache
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.last_frame.saturating_add(4) <= self.frame_seq)
+                .filter(|(_, e)| e.last_frame.saturating_add(3) <= self.frame_seq)
                 .min_by_key(|(_, e)| e.last_frame)
                 .map(|(i, _)| i);
             if let Some(idx) = oldest {

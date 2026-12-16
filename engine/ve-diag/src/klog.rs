@@ -274,7 +274,7 @@ pub fn record_stage_us(stage_name: &str, dt_us: u64) {
 
 pub fn format_stage_summary() -> String {
     let mut out = String::with_capacity(1024);
-    out.push_str("--- MAGMA KERNEL v8 KTRACE BOTTLENECK PROFILER ---\n");
+    out.push_str("--- MAGMA KERNEL v9 KTRACE BOTTLENECK PROFILER ---\n");
     if let Ok(g) = ring().lock() {
         let mut active: Vec<StageStat> = g
             .stages
@@ -454,4 +454,220 @@ pub fn snapshot_last_raw(max_entries: usize) -> Vec<String> {
         }
     }
     res
+}
+
+#[derive(Clone, Copy)]
+pub struct ExportAudit {
+    pub valid: bool,
+    pub target_fps: u32,
+    pub model_tag: [u8; 16],
+    pub real_frames: u64,
+    pub rife_frames: u64,
+    pub dup_frames: u64,
+    pub static_skips: u64,
+    pub cut_skips: u64,
+    pub luma_samples: u64,
+    pub sum_luma_jump: f64,
+    pub max_luma_jump: f32,
+    pub start_priv_mb: f32,
+    pub peak_priv_mb: f32,
+    pub end_priv_mb: f32,
+    pub start_swap_mb: f32,
+    pub end_swap_mb: f32,
+    pub start_fds: u32,
+    pub peak_fds: u32,
+    pub end_fds: u32,
+    pub total_fps: f32,
+}
+
+impl Default for ExportAudit {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            target_fps: 0,
+            model_tag: *b"NONE            ",
+            real_frames: 0,
+            rife_frames: 0,
+            dup_frames: 0,
+            static_skips: 0,
+            cut_skips: 0,
+            luma_samples: 0,
+            sum_luma_jump: 0.0,
+            max_luma_jump: 0.0,
+            start_priv_mb: 0.0,
+            peak_priv_mb: 0.0,
+            end_priv_mb: 0.0,
+            start_swap_mb: 0.0,
+            end_swap_mb: 0.0,
+            start_fds: 0,
+            peak_fds: 0,
+            end_fds: 0,
+            total_fps: 0.0,
+        }
+    }
+}
+
+static EXPORT_AUDIT: std::sync::OnceLock<Mutex<ExportAudit>> = std::sync::OnceLock::new();
+
+fn export_audit_lock() -> &'static Mutex<ExportAudit> {
+    EXPORT_AUDIT.get_or_init(|| Mutex::new(ExportAudit::default()))
+}
+
+pub fn export_audit_begin(target_fps: u32, model_tag: &str, priv_mb: f32, swap_mb: f32, fds: u32) {
+    let mut tag = [b' '; 16];
+    let tb = model_tag.as_bytes();
+    let tl = tb.len().min(16);
+    tag[..tl].copy_from_slice(&tb[..tl]);
+    if let Ok(mut g) = export_audit_lock().lock() {
+        *g = ExportAudit {
+            valid: true,
+            target_fps,
+            model_tag: tag,
+            start_priv_mb: priv_mb,
+            peak_priv_mb: priv_mb,
+            end_priv_mb: priv_mb,
+            start_swap_mb: swap_mb,
+            end_swap_mb: swap_mb,
+            start_fds: fds,
+            peak_fds: fds,
+            end_fds: fds,
+            ..ExportAudit::default()
+        };
+    }
+}
+
+/// kind: 0=real, 1=rife, 2=dup, 3=static_skip, 4=cut_skip
+pub fn export_audit_frame(kind: u8, luma_jump: f32) {
+    if let Ok(mut g) = export_audit_lock().lock() {
+        match kind {
+            0 => g.real_frames += 1,
+            1 => g.rife_frames += 1,
+            2 => g.dup_frames += 1,
+            3 => g.static_skips += 1,
+            _ => g.cut_skips += 1,
+        }
+        if luma_jump >= 0.0 {
+            g.luma_samples += 1;
+            g.sum_luma_jump += luma_jump as f64;
+            if luma_jump > g.max_luma_jump {
+                g.max_luma_jump = luma_jump;
+            }
+        }
+    }
+}
+
+pub fn export_audit_sample_mem(priv_mb: f32, fds: u32) {
+    if let Ok(mut g) = export_audit_lock().lock() {
+        if priv_mb > g.peak_priv_mb {
+            g.peak_priv_mb = priv_mb;
+        }
+        if fds > g.peak_fds {
+            g.peak_fds = fds;
+        }
+    }
+}
+
+pub fn export_audit_finish(total_fps: f32, end_priv_mb: f32, end_swap_mb: f32, end_fds: u32) -> String {
+    if let Ok(mut g) = export_audit_lock().lock() {
+        g.total_fps = total_fps;
+        g.end_priv_mb = end_priv_mb;
+        g.end_swap_mb = end_swap_mb;
+        g.end_fds = end_fds;
+        if end_priv_mb > g.peak_priv_mb {
+            g.peak_priv_mb = end_priv_mb;
+        }
+        if end_fds > g.peak_fds {
+            g.peak_fds = end_fds;
+        }
+        let d_priv = g.end_priv_mb - g.start_priv_mb;
+        let d_swp = g.end_swap_mb - g.start_swap_mb;
+        let d_fd = g.end_fds as i64 - g.start_fds as i64;
+        let avg_lj = if g.luma_samples > 0 {
+            g.sum_luma_jump / g.luma_samples as f64
+        } else {
+            0.0
+        };
+        let mtag = core::str::from_utf8(&g.model_tag).unwrap_or("NONE").trim();
+        return format!(
+            "V9-AUDIT [{mtag} @{}fps | {:.2}fps] real={} rife={} dup={} stat={} cut={} | LumaJump avg={:.2} max={:.2} | Priv {:.1}->{:.1}(pk {:.1})MB ({:+.1}) Swp {:+.1}MB FD {}->{}(pk {}, {:+})",
+            g.target_fps,
+            g.total_fps,
+            g.real_frames,
+            g.rife_frames,
+            g.dup_frames,
+            g.static_skips,
+            g.cut_skips,
+            avg_lj,
+            g.max_luma_jump,
+            g.start_priv_mb,
+            g.end_priv_mb,
+            g.peak_priv_mb,
+            d_priv,
+            d_swp,
+            g.start_fds,
+            g.end_fds,
+            g.peak_fds,
+            d_fd
+        );
+    }
+    String::new()
+}
+
+pub fn format_export_audit() -> String {
+    if let Ok(g) = export_audit_lock().lock() {
+        if !g.valid {
+            return "--- MAGMA KERNEL v9 EXPORT / FLICKER / LEAK AUDIT ---
+  (no export recorded yet)
+".to_string();
+        }
+        let mtag = core::str::from_utf8(&g.model_tag).unwrap_or("NONE").trim();
+        let avg_lj = if g.luma_samples > 0 {
+            g.sum_luma_jump / g.luma_samples as f64
+        } else {
+            0.0
+        };
+        let d_priv = g.end_priv_mb - g.start_priv_mb;
+        let d_swp = g.end_swap_mb - g.start_swap_mb;
+        let d_fd = g.end_fds as i64 - g.start_fds as i64;
+        let leak_flag = if d_priv > 25.0 || d_fd > 30 {
+            "WARN:RESIDUAL_LEAK"
+        } else {
+            "OK:CLEAN"
+        };
+        let dup_flag = if g.dup_frames > 2 {
+            "WARN:STUTTER_DUPS"
+        } else {
+            "OK:SMOOTH"
+        };
+        return format!(
+            "--- MAGMA KERNEL v9 EXPORT / FLICKER / LEAK AUDIT ---
+               Model={mtag} Target={}fps Speed={:.2}fps | Frames: real={} rife={} dup={} stat={} cut={} [{dup_flag}]
+               Temporal Luma Jump: avg={:.2} max={:.2} (samples={})
+               Memory Delta: Priv {:.1} -> {:.1}MB (peak {:.1}MB, delta {:+.1}MB) | Swap {:.1} -> {:.1}MB ({:+.1}MB)
+               FD Delta    : {} -> {} (peak {}, delta {:+}) | Status: [{leak_flag}]
+",
+            g.target_fps,
+            g.total_fps,
+            g.real_frames,
+            g.rife_frames,
+            g.dup_frames,
+            g.static_skips,
+            g.cut_skips,
+            avg_lj,
+            g.max_luma_jump,
+            g.luma_samples,
+            g.start_priv_mb,
+            g.end_priv_mb,
+            g.peak_priv_mb,
+            d_priv,
+            g.start_swap_mb,
+            g.end_swap_mb,
+            d_swp,
+            g.start_fds,
+            g.end_fds,
+            g.peak_fds,
+            d_fd
+        );
+    }
+    String::new()
 }
