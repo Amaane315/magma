@@ -300,27 +300,34 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void cleanPublicMagmaLogsAsync() {
         new Thread(() -> {
+            int delOk = 0;
+            int delFail = 0;
             try {
                 if (Build.VERSION.SDK_INT >= 29) {
                     Uri[] roots = new Uri[]{
                             MediaStore.Downloads.EXTERNAL_CONTENT_URI,
                             MediaStore.Files.getContentUri("external")
                     };
-                    String[] proj = new String[]{MediaStore.MediaColumns._ID};
-                    String sel = MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?";
-                    String[] args = new String[]{"%MagmaLogs%"};
+                    String[] proj = new String[]{MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME};
+                    String sel = "(" + MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?) OR ("
+                            + MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ? AND " + MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?)";
+                    String[] args = new String[]{"%MagmaLogs%", "%Download%", "magma_%"};
                     for (Uri rootUri : roots) {
                         try (Cursor c = getContentResolver().query(rootUri, proj, sel, args, null)) {
                             if (c != null) {
                                 while (c.moveToNext()) {
                                     long id = c.getLong(0);
                                     try {
-                                        getContentResolver().delete(
+                                        int rows = getContentResolver().delete(
                                                 android.content.ContentUris.withAppendedId(rootUri, id),
                                                 null,
                                                 null
                                         );
-                                    } catch (Throwable ignored) {}
+                                        if (rows > 0) delOk += rows;
+                                        else delFail++;
+                                    } catch (Throwable ignored) {
+                                        delFail++;
+                                    }
                                 }
                             }
                         } catch (Throwable ignored) {}
@@ -328,11 +335,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 } else {
                     File d = new File(getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "MagmaLogs");
                     File[] old = d.listFiles();
-                    if (old != null) for (File f : old) f.delete();
+                    if (old != null) for (File f : old) { if (f.delete()) delOk++; else delFail++; }
                 }
                 publicLogUris.clear();
                 mirroredLogSizes.clear();
                 lastAutoDumpSeq = -1L;
+                nativeExecKernelCmd("uilog LOGCLEAN: deleted=" + delOk + " blocked=" + delFail);
             } catch (Throwable ignored) {
             } finally {
                 publicLogsCleaned = true;
@@ -375,8 +383,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                                 if (uri != null) publicLogUris.put(name, uri);
                             }
                             if (uri != null) {
+                                boolean wrote = false;
                                 try (FileInputStream in = new FileInputStream(src);
-                                     OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                                     OutputStream out = getContentResolver().openOutputStream(uri, "rwt")) {
                                     if (out != null) {
                                         byte[] buf = new byte[32 * 1024];
                                         int n;
@@ -384,7 +393,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                                         out.flush();
                                         mirroredLogSizes.put(name, len);
                                         synced++;
+                                        wrote = true;
                                     }
+                                } catch (Throwable ignored) {}
+                                if (!wrote) {
+                                    try { getContentResolver().delete(uri, null, null); } catch (Throwable ignored) {}
+                                    publicLogUris.remove(name);
                                 }
                             }
                         } else {
@@ -547,8 +561,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     : (expFps > 60 ? (expHevc ? 100 : 120) : 100);
             int effMbps = Math.max(8, Math.min(expBitrateMbps, maxPlayMbps));
             String optFlow = (expVfiModel == 1)
-                    ? "RIFE v4.25-HEAVY [MAX · 42MB · Pad64 · Ultra HQ · Full-Res Vulkan FP16]"
-                    : "RIFE v4.25-LITE  [LITE · 11MB · Pad128 · Fast · Full-Res Vulkan FP16]";
+                    ? "RIFE v4.25-HEAVY [MAX · 384x640 FP16 Flow -> Native 1080p/4K GPU Warp]"
+                    : "RIFE v4.25-LITE  [LITE · 256x512 FP16 Flow -> Native 1080p/4K GPU Warp]";
             String capNote = isSwPath
                     ? "SW Codec2 (>1080p) | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP"
                     : "HW Venus VPU | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP | BT.709";

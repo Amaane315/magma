@@ -26,6 +26,14 @@ public:
 
     int process_v4(const ncnn::Mat& in0image, const ncnn::Mat& in1image, float timestep, ncnn::Mat& outimage) const;
 
+    int process_v4_flow(
+        const ncnn::Mat& in0image,
+        const ncnn::Mat& in1image,
+        float timestep,
+        uint16_t* out_flow_rgba16f,
+        uint8_t* out_mask_u8
+    ) const;
+
     int process_v4_cpu(const ncnn::Mat& in0image, const ncnn::Mat& in1image, float timestep, ncnn::Mat& outimage) const;
 
 private:
@@ -39,6 +47,14 @@ private:
     ncnn::Pipeline* rife_flow_tta_temporal_avg;
     ncnn::Pipeline* rife_out_tta_temporal_avg;
     ncnn::Pipeline* rife_v4_timestep;
+    ncnn::Pipeline* rife_pack_flow;
+    ncnn::VkBlobAllocator* local_blob_vkallocator;
+    ncnn::VkStagingAllocator* local_staging_vkallocator;
+    std::string flow0_blob_name;
+    std::string flow1_blob_name;
+    std::string mask_blob_name;
+    void* model_mmap_ptr;
+    size_t model_mmap_len;
     ncnn::Layer* rife_uhd_downscale_image;
     ncnn::Layer* rife_uhd_upscale_flow;
     ncnn::Layer* rife_uhd_double_flow;

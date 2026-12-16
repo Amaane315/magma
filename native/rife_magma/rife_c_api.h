@@ -28,6 +28,16 @@ RIFE_API int rife_process_rgb(
     float timestep,
     uint8_t* out_rgb
 );
+RIFE_API int rife_process_flow(
+    RifeHandle* handle,
+    const uint8_t* in0_rgb,
+    const uint8_t* in1_rgb,
+    int width,
+    int height,
+    float timestep,
+    uint16_t* out_flow_rgba16f,
+    uint8_t* out_mask_u8
+);
 RIFE_API void rife_destroy(RifeHandle* handle);
 
 #ifdef __cplusplus

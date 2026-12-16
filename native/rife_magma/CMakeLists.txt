@@ -94,6 +94,7 @@ rife_add_shader(rife_v4_timestep_tta.comp)
 rife_add_shader(warp.comp)
 rife_add_shader(warp_pack4.comp)
 rife_add_shader(warp_pack8.comp)
+rife_add_shader(rife_pack_flow.comp)
 
 add_library(rife_magma SHARED
     rife_c_api.cpp

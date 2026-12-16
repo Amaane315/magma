@@ -117,6 +117,7 @@ jobs:
           glslangValidator -V "$MSH/vfi_state_warp.comp" -o "$MSH/vfi_state_warp_comp.spv"
           glslangValidator -V "$MSH/vfi_head_out.comp" -o "$MSH/vfi_head_out_comp.spv"
           glslangValidator -V "$MSH/rgb_to_nv12_uv.frag" -o "$MSH/rgb_to_nv12_uv_frag.spv"
+          glslangValidator -V "$MSH/rife_flow_warp.frag" -o "$MSH/rife_flow_warp_frag.spv"
           ls -lh "$SH"/*.spv "$MSH"/*.spv
 
       - name: Compile Magma Native Engine (Android 9–17+ arm64-v8a, 16KB Aligned)
@@ -248,7 +249,7 @@ jobs:
           path: |
             .ci-cache/ncnn
             .ci-cache/rife-build
-          key: magma-ncnn-rife-arm64-v3-${{ hashFiles('native/rife_magma/CMakeLists.txt', 'native/rife_magma/rife_c_api.*', 'native/rife_magma/rife_src/*.cpp', 'native/rife_magma/rife_src/*.comp') }}
+          key: magma-ncnn-rife-arm64-v4-${{ hashFiles('native/rife_magma/CMakeLists.txt', 'native/rife_magma/rife_c_api.*', 'native/rife_magma/rife_src/*.h', 'native/rife_magma/rife_src/*.cpp', 'native/rife_magma/rife_src/*.comp') }}
           restore-keys: |
             magma-ncnn-rife-arm64-v1-
 
@@ -306,7 +307,7 @@ jobs:
                 ;;
             esac
           done
-          for sym in rife_get_gpu_count rife_create rife_process_rgb rife_destroy; do
+          for sym in rife_get_gpu_count rife_create rife_process_rgb rife_process_flow rife_destroy; do
             if ! readelf -W --dyn-syms "$RIFE_SO" | grep -Eq "[[:space:]]${sym}($|@)"; then
               echo "FATAL: Missing exported symbol $sym in librife_magma.so"
               exit 1

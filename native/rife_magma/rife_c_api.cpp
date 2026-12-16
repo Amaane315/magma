@@ -137,6 +137,26 @@ int rife_process_rgb(
     return handle->rife->process(in0, in1, timestep, out);
 }
 
+int rife_process_flow(
+    RifeHandle* handle,
+    const uint8_t* in0_rgb,
+    const uint8_t* in1_rgb,
+    int width,
+    int height,
+    float timestep,
+    uint16_t* out_flow_rgba16f,
+    uint8_t* out_mask_u8
+) {
+    if (!handle || !handle->rife || !in0_rgb || !in1_rgb || !out_flow_rgba16f || !out_mask_u8 || width <= 0 || height <= 0) {
+        return -1;
+    }
+
+    std::lock_guard<std::mutex> lock(handle->proc_mutex);
+    ncnn::Mat in0(width, height, const_cast<uint8_t*>(in0_rgb), static_cast<size_t>(3), 3);
+    ncnn::Mat in1(width, height, const_cast<uint8_t*>(in1_rgb), static_cast<size_t>(3), 3);
+    return handle->rife->process_v4_flow(in0, in1, timestep, out_flow_rgba16f, out_mask_u8);
+}
+
 void rife_destroy(RifeHandle* handle) {
     if (!handle) return;
     {

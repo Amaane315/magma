@@ -1,0 +1,67 @@
+// Magma Flow+Mask GPU Packer (extracts normalized UV flow RGBA16F + mask directly from flownet)
+
+#version 450
+
+#if NCNN_fp16_storage
+#extension GL_EXT_shader_16bit_storage: require
+#endif
+#if NCNN_fp16_arithmetic
+#extension GL_EXT_shader_explicit_arithmetic_types_float16: require
+#endif
+
+layout (binding = 0) readonly buffer flow0_blob { sfp flow0_data[]; };
+layout (binding = 1) readonly buffer flow1_blob { sfp flow1_data[]; };
+layout (binding = 2) readonly buffer mask_blob  { sfp mask_data[];  };
+layout (binding = 3) writeonly buffer out_blob  { uint out_data[];  };
+
+layout (push_constant) uniform parameter
+{
+    int f0_w;
+    int f0_cstep;
+    int f1_w;
+    int f1_cstep;
+    int m_w;
+    int m_cstep;
+    int out_w;
+    int out_h;
+    int out_cstep;
+} p;
+
+float clean_flow(float v, float inv_dim)
+{
+    if (isnan(v) || isinf(v)) return 0.0;
+    return clamp(v * inv_dim, -0.5, 0.5);
+}
+
+void main()
+{
+    int gx = int(gl_GlobalInvocationID.x);
+    int gy = int(gl_GlobalInvocationID.y);
+    int gz = int(gl_GlobalInvocationID.z);
+
+    if (gx >= p.out_w || gy >= p.out_h || gz >= 1)
+        return;
+
+    float inv_w = 1.0 / float(max(p.out_w, 1));
+    float inv_h = 1.0 / float(max(p.out_h, 1));
+
+    int idx0 = gy * p.f0_w + gx;
+    float fx0 = float(buffer_ld1(flow0_data, idx0));
+    float fy0 = float(buffer_ld1(flow0_data, p.f0_cstep + idx0));
+
+    int idx1 = gy * p.f1_w + gx;
+    float fx1 = float(buffer_ld1(flow1_data, idx1));
+    float fy1 = float(buffer_ld1(flow1_data, p.f1_cstep + idx1));
+
+    float m = float(buffer_ld1(mask_data, gy * p.m_w + gx));
+    if (isnan(m) || isinf(m)) m = 0.5;
+    m = clamp(m, 0.0, 1.0);
+
+    vec2 uv0 = vec2(clean_flow(fx0, inv_w), clean_flow(fy0, inv_h));
+    vec2 uv1 = vec2(clean_flow(fx1, inv_w), clean_flow(fy1, inv_h));
+
+    int oi = gy * p.out_w + gx;
+    out_data[oi] = packHalf2x16(uv0);
+    out_data[p.out_cstep + oi] = packHalf2x16(uv1);
+    out_data[2 * p.out_cstep + oi] = floatBitsToUint(m);
+}
