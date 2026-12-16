@@ -1265,11 +1265,11 @@ impl VulkanExportRenderer {
             &self.device, EXP_VERT_SPV, RIFE_WARP_SPV, pl_warp, self.rp_grade_mrt, self.graded_rgb.extent, 2,
         )?;
 
-        // Downscale pipeline: reuses proxy_scale.frag (push constant vec4(u_scale, v_scale, rot, uv))
+        // Downscale pipeline: reuses proxy_scale.frag (ScalePush: vec4 uv_info + vec4 flags = 32 bytes!)
         let pc_down = [vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::FRAGMENT,
             offset: 0,
-            size: 16,
+            size: 32,
         }];
         let pl_rife_down = unsafe {
             self.device.create_pipeline_layout(
@@ -1443,8 +1443,18 @@ impl VulkanExportRenderer {
                 core::mem::size_of::<ExportPushConstants>(),
             )
         };
-        let down_pc: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
-        let dpc_b = unsafe { core::slice::from_raw_parts(down_pc.as_ptr() as *const u8, 16) };
+        // Exact 4x4 Nyquist box-filter taps at +-0.25 output texel, uv_swap_flag = 0.0!
+        let down_pc: [f32; 8] = [
+            1.0,
+            1.0,
+            0.25 / (self.rife_w.max(1) as f32),
+            0.25 / (self.rife_h.max(1) as f32),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let dpc_b = unsafe { core::slice::from_raw_parts(down_pc.as_ptr() as *const u8, 32) };
 
         let cmd = self.cmds[0];
         let fence = self.fences[0];
@@ -1541,6 +1551,8 @@ impl VulkanExportRenderer {
         prev_slot: usize,
         mode: u32, // 0=prev_slot real, 1=curr_slot real, 2=flow_warp
         timestep: f32,
+        flow_scale0: f32,
+        flow_scale1: f32,
         flow_rgba16f: Option<&[u16]>,
         mask_u8: Option<&[u8]>,
         dst_buf: &mut [u8],
@@ -1555,7 +1567,7 @@ impl VulkanExportRenderer {
         let cmd = self.cmds[0];
         let fence = self.fences[0];
         let ds_warp = if prev_slot == 0 { self.ds_warp_01 } else { self.ds_warp_10 };
-        let warp_pc: [f32; 4] = [mode as f32, timestep, 0.0, 0.0];
+        let warp_pc: [f32; 4] = [mode as f32, timestep, flow_scale0, flow_scale1];
         let wpc_b = unsafe { core::slice::from_raw_parts(warp_pc.as_ptr() as *const u8, 16) };
 
         let do_upload = mode == 2 && flow_rgba16f.is_some() && mask_u8.is_some();

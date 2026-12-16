@@ -3,6 +3,7 @@
 #include "gpu.h"
 
 #include <android/log.h>
+#include <malloc.h>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -165,4 +166,7 @@ void rife_destroy(RifeHandle* handle) {
         handle->rife = nullptr;
     }
     delete handle;
+#ifdef M_PURGE
+    mallopt(M_PURGE, 0);
+#endif
 }

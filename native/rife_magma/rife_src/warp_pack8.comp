@@ -31,11 +31,11 @@ void main()
     if (gx >= p.w || gy >= p.h || gz >= p.c)
         return;
 
-    afp flow_x = buffer_ld1(flow_blob_data, gy * p.w + gx);
-    afp flow_y = buffer_ld1(flow_blob_data, p.cstep + gy * p.w + gx);
+    float flow_x = float(buffer_ld1(flow_blob_data, gy * p.w + gx));
+    float flow_y = float(buffer_ld1(flow_blob_data, p.cstep + gy * p.w + gx));
 
-    afp sample_x = afp(gx) + flow_x;
-    afp sample_y = afp(gy) + flow_y;
+    float sample_x = float(gx) + flow_x;
+    float sample_y = float(gy) + flow_y;
 
     // bilinear interpolate
     afpvec8 v;
@@ -50,8 +50,8 @@ void main()
         x1 = clamp(x1, 0, p.w - 1);
         y1 = clamp(y1, 0, p.h - 1);
 
-        afp alpha = sample_x - afp(x0);
-        afp beta = sample_y - afp(y0);
+        afp alpha = afp(clamp(sample_x - float(x0), 0.0, 1.0));
+        afp beta = afp(clamp(sample_y - float(y0), 0.0, 1.0));
 
         afpvec8 v0 = buffer_ld8(image_blob_data, gz * p.cstep + y0 * p.w + x0);
         afpvec8 v1 = buffer_ld8(image_blob_data, gz * p.cstep + y0 * p.w + x1);

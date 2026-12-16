@@ -221,9 +221,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 updateExportUi();
             }
 
-            // Mirror <180KB split session logs to public Download/MagmaLogs/ every ~2.5s
+            // Mirror <180KB split session logs to public Download/MagmaLogs/ every ~2.5s (paused during active export)
             long nowMs = System.currentTimeMillis();
-            if (publicLogsCleaned && nowMs - lastLogSyncMs >= 2500L) {
+            if (publicLogsCleaned && activeExportTmp == null && nowMs - lastLogSyncMs >= 2500L) {
                 lastLogSyncMs = nowMs;
                 syncSessionLogsToDownloadsAsync(false);
             }
@@ -238,7 +238,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 }
             }
             boolean playing = "1".equals(nativeEditorAction(30, 0f));
-            long nextDelay = (playing && !hudOpen && !klogOpen && activePage != 1 && activePage != 5 && activeExportTmp == null) ? 750L : 280L;
+            long nextDelay = (activeExportTmp != null && !hudOpen && !klogOpen)
+                    ? 1000L
+                    : ((playing && !hudOpen && !klogOpen && activePage != 1 && activePage != 5) ? 750L : 280L);
             handler.postDelayed(this, nextDelay);
         }
     };
@@ -561,8 +563,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     : (expFps > 60 ? (expHevc ? 100 : 120) : 100);
             int effMbps = Math.max(8, Math.min(expBitrateMbps, maxPlayMbps));
             String optFlow = (expVfiModel == 1)
-                    ? "RIFE v4.25-HEAVY [MAX · 384x640 FP16 Flow -> Native 1080p/4K GPU Warp]"
-                    : "RIFE v4.25-LITE  [LITE · 256x512 FP16 Flow -> Native 1080p/4K GPU Warp]";
+                    ? "RIFE v4.25-HEAVY [MAX · 320x576 1x-Pair Flow -> Native 1080p/4K GPU Warp]"
+                    : "RIFE v4.25-LITE  [LITE · 256x384 1x-Pair Flow -> Native 1080p/4K GPU Warp]";
             String capNote = isSwPath
                     ? "SW Codec2 (>1080p) | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP"
                     : "HW Venus VPU | Bitrate: " + expBitrateMbps + "M req -> " + effMbps + "M active | 1.0s GOP | BT.709";

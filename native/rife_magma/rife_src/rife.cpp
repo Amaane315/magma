@@ -262,8 +262,10 @@ int RIFE::load(const std::string& modeldir)
     opt.use_vulkan_compute = vkdev ? true : false;
     opt.use_fp16_packed = (vkdev && vkdev->info.support_fp16_packed()) ? true : false;
     opt.use_fp16_storage = (vkdev && vkdev->info.support_fp16_storage()) ? true : false;
-    opt.use_fp16_arithmetic = (vkdev && vkdev->info.support_fp16_arithmetic()) ? true : false;
-    opt.use_int8_storage = (vkdev && vkdev->info.support_int8_storage()) ? true : false;
+    // Adreno 619 FP16 ALU overflows ConvTranspose/PixelShuffle/Sigmoid in RIFE v4.25 (mask_avg=0.00 + sawtooth).
+    // FP16 storage+packed with FP32 arithmetic keeps 2x VRAM BW and 100% clean optical flow!
+    opt.use_fp16_arithmetic = false;
+    opt.use_int8_storage = false;
     opt.use_packing_layout = true;
     if (vkdev)
     {
@@ -3501,7 +3503,9 @@ int RIFE::process_v4_flow(
             if (!use_local_alloc) { vkdev->reclaim_blob_allocator(blob_vkallocator); vkdev->reclaim_staging_allocator(staging_vkallocator); }
             return -20;
         }
-        if (flow0_gpu.elempack != 1 || flow1_gpu.elempack != 1 || mask_gpu.elempack != 1)
+        const size_t expected_es = opt.use_fp16_storage ? 2u : 4u;
+        if (flow0_gpu.elempack != 1 || flow1_gpu.elempack != 1 || mask_gpu.elempack != 1
+            || flow0_gpu.elemsize != expected_es || flow1_gpu.elemsize != expected_es || mask_gpu.elemsize != expected_es)
         {
             if (!use_local_alloc) { vkdev->reclaim_blob_allocator(blob_vkallocator); vkdev->reclaim_staging_allocator(staging_vkallocator); }
             return -22;

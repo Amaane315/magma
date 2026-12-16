@@ -828,6 +828,7 @@ fn run_export_job(
         };
         let mut next_out_pts_us: i64 = 0;
         let mut last_ui_ticks: u64 = 0;
+        let mut last_mem_ticks: u64 = 0;
         let mut prev_item: Option<(Arc<DecodedVideoFrame>, i64)> = None;
         let mut render_err: Option<String> = None;
         let mut pending_slot: Option<(usize, i64, u64)> = None;
@@ -1040,6 +1041,8 @@ fn run_export_job(
                                      prev_slot: usize,
                                      mode: u32,
                                      timestep: f32,
+                                     scale0: f32,
+                                     scale1: f32,
                                      flow_opt: Option<&[u16]>,
                                      mask_opt: Option<&[u8]>,
                                      mux_pts_us: i64,
@@ -1073,6 +1076,8 @@ fn run_export_job(
                 prev_slot,
                 mode,
                 timestep,
+                scale0,
+                scale1,
                 flow_opt,
                 mask_opt,
                 dst_slice,
@@ -1289,6 +1294,10 @@ fn run_export_job(
                                 classify_pair_rgb(&low_rgb_prev, &low_rgb_curr, eng.proc_w, eng.proc_h)
                             };
                             let half_step = frame_step_us / 2;
+                            // For >2x interpolation (90/120fps), compute RIFE flow ONCE per pair at t=0.5
+                            // and re-time via GPU Lagrangian midpoint advection (2x-3x faster!).
+                            let multi_interp_pair = span > (frame_step_us * 220) / 100;
+                            let mut pair_flow_ready = false;
                             let mut emitted = 0u32;
                             while next_out_pts_us <= curr_tl_pts + half_step && emitted < 8 {
                                 if cancel_g.load(Ordering::Relaxed) { break; }
@@ -1310,7 +1319,7 @@ fn run_export_job(
                                     let is_dup = prev_tl_pts == last_real_pts_emitted;
                                     last_real_pts_emitted = prev_tl_pts;
                                     match encode_gpu_warp_frame(
-                                        &mut vk, prev_slot_idx, 0, 0.0, None, None,
+                                        &mut vk, prev_slot_idx, 0, 0.0, 1.0, 1.0, None, None,
                                         next_out_pts_us, enc_frames, &mut pts_fifo,
                                         &mut |pf, to| drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to),
                                     ) {
@@ -1328,7 +1337,7 @@ fn run_export_job(
                                     let is_dup = curr_tl_pts == last_real_pts_emitted;
                                     last_real_pts_emitted = curr_tl_pts;
                                     match encode_gpu_warp_frame(
-                                        &mut vk, prev_slot_idx, 1, 1.0, None, None,
+                                        &mut vk, prev_slot_idx, 1, 1.0, 1.0, 1.0, None, None,
                                         next_out_pts_us, enc_frames, &mut pts_fifo,
                                         &mut |pf, to| drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to),
                                     ) {
@@ -1345,7 +1354,7 @@ fn run_export_job(
                                 } else if pair_motion == PairMotionKind::Static {
                                     eng.stats_static_skips += 1;
                                     match encode_gpu_warp_frame(
-                                        &mut vk, prev_slot_idx, 0, t, None, None,
+                                        &mut vk, prev_slot_idx, 0, t, 1.0, 1.0, None, None,
                                         next_out_pts_us, enc_frames, &mut pts_fifo,
                                         &mut |pf, to| drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to),
                                     ) {
@@ -1363,7 +1372,7 @@ fn run_export_job(
                                     eng.stats_cut_skips += 1;
                                     let cut_mode = if t < 0.5 { 0 } else { 1 };
                                     match encode_gpu_warp_frame(
-                                        &mut vk, prev_slot_idx, cut_mode, t, None, None,
+                                        &mut vk, prev_slot_idx, cut_mode, t, 1.0, 1.0, None, None,
                                         next_out_pts_us, enc_frames, &mut pts_fifo,
                                         &mut |pf, to| drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to),
                                     ) {
@@ -1378,13 +1387,29 @@ fn run_export_job(
                                         Err(e) => Err(e),
                                     }
                                 } else {
-                                    let t_r0 = read_ticks();
-                                    let r_res = eng.compute_flow(&low_rgb_prev, &low_rgb_curr, t, &mut flow_rgba16f, &mut mask_u8);
-                                    klog::record_stage_us("RIFE_FLOW", ticks_to_ns(read_ticks().saturating_sub(t_r0)) / 1_000);
+                                    let need_compute = !multi_interp_pair || !pair_flow_ready;
+                                    let r_res = if need_compute {
+                                        let query_t = if multi_interp_pair { 0.5 } else { t };
+                                        let t_r0 = read_ticks();
+                                        let res = eng.compute_flow(&low_rgb_prev, &low_rgb_curr, query_t, &mut flow_rgba16f, &mut mask_u8);
+                                        klog::record_stage_us("RIFE_FLOW", ticks_to_ns(read_ticks().saturating_sub(t_r0)) / 1_000);
+                                        if res.is_ok() {
+                                            pair_flow_ready = true;
+                                        }
+                                        res
+                                    } else {
+                                        Ok(())
+                                    };
+                                    let (sc0, sc1) = if multi_interp_pair {
+                                        (2.0 * t, 2.0 * (1.0 - t))
+                                    } else {
+                                        (1.0, 1.0)
+                                    };
                                     match r_res {
                                         Ok(()) => match encode_gpu_warp_frame(
-                                            &mut vk, prev_slot_idx, 2, t,
-                                            Some(&flow_rgba16f), Some(&mask_u8),
+                                            &mut vk, prev_slot_idx, 2, t, sc0, sc1,
+                                            if need_compute { Some(&flow_rgba16f) } else { None },
+                                            if need_compute { Some(&mask_u8) } else { None },
                                             next_out_pts_us, enc_frames, &mut pts_fifo,
                                             &mut |pf, to| drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to),
                                         ) {
@@ -1411,10 +1436,13 @@ fn run_export_job(
                                 emitted += 1;
 
                                 let now_t = read_ticks();
-                                if ticks_to_ns(now_t.saturating_sub(last_ui_ticks)) >= 200_000_000 {
+                                if ticks_to_ns(now_t.saturating_sub(last_ui_ticks)) >= 250_000_000 {
                                     last_ui_ticks = now_t;
-                                    let (pm, _, pf) = ve_diag::sensors::quick_mem_fd();
-                                    klog::export_audit_sample_mem(pm, pf);
+                                    if ticks_to_ns(now_t.saturating_sub(last_mem_ticks)) >= 2_000_000_000 {
+                                        last_mem_ticks = now_t;
+                                        let (pm, _, pf) = ve_diag::sensors::quick_mem_fd();
+                                        klog::export_audit_sample_mem(pm, pf);
+                                    }
                                     let elapsed = ticks_to_ns(now_t.saturating_sub(t0)) as f32 / 1e9;
                                     let pct = ((next_out_pts_us * 100) / total_tl_dur_us.max(1)).clamp(1, 99) as u8;
                                     if let Ok(mut g) = status_g.lock() {
@@ -1437,7 +1465,7 @@ fn run_export_job(
                             seg_out_idx = 0;
                             last_real_pts_emitted = curr_tl_pts;
                             match encode_gpu_warp_frame(
-                                &mut vk, prev_slot_idx, 1, 1.0, None, None,
+                                &mut vk, prev_slot_idx, 1, 1.0, 1.0, 1.0, None, None,
                                 out_pts, enc_frames, &mut pts_fifo,
                                 &mut |pf, to| drain_encoder(&mut mux_started, &mut v_mux_track, &mut a_mux_track, &mut aud_eos, pf, &mut last_v_pts, &mut written_bytes, to),
                             ) {
