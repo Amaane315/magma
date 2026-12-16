@@ -1307,7 +1307,7 @@ fn run_export_job(
                                     raw_t
                                 };
                                 // Prevent accidental consecutive duplicate holds on dynamic motion!
-                                if pair_needs_interp && pair_motion == PairMotionKind::Dynamic {
+                                if pair_needs_interp && pair_motion == PairMotionKind::Motion {
                                     if t <= 0.01 && prev_tl_pts == last_real_pts_emitted {
                                         t = raw_t.clamp(0.05, 0.95);
                                     } else if t >= 0.99 && curr_tl_pts == last_real_pts_emitted {
@@ -1349,7 +1349,7 @@ fn run_export_job(
                                             let kind = match pair_motion {
                                                 PairMotionKind::Static => 3,
                                                 PairMotionKind::SceneCut => 4,
-                                                PairMotionKind::Dynamic => 1,
+                                                PairMotionKind::Motion => 1,
                                             };
                                             klog::export_audit_frame(kind, lj);
                                             encode_rgb_frame(
